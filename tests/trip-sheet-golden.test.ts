@@ -63,6 +63,7 @@ vi.mock("@/lib/db-scoped", () => ({
   scopedPrisma: () => ({
     stop: { findMany: async () => [] },
     courierTripSheetInvoice: { findMany: async () => [] },
+    tripDraftDelivery: { findMany: async () => [] },
     appConfig: { findUnique: async () => null },
   }),
 }));

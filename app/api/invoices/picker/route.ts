@@ -51,7 +51,11 @@ export const GET = withAuth(async (request: NextRequest) => {
   // every search: a failed read spends one of an invoice's attempts.
   const opening = !filter.q && !filter.from && !filter.to && !(page > 1);
   const records = await registerListedInvoices(ctx.tenantId, files, pattern, { readHeaders: opening });
-  const rows = await readPickerRows(ctx.tenantId, files, records, pattern);
+  // The draft trip being edited (the builder): its own invoices are not held
+  // against it. Only ever narrows this scope's rows, so a foreign id is inert.
+  const rows = await readPickerRows(ctx.tenantId, files, records, pattern, {
+    exceptDraftId: params.get("draft") || undefined,
+  });
 
   const result = pickerPageOf(
     rows,

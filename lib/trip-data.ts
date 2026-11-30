@@ -315,6 +315,13 @@ export async function saveTripSheet(
     /** The saved import template that read the sheet; absent for the built-in layout. */
     importTemplateId?: string | null;
     mappingSnapshot?: Prisma.InputJsonValue;
+    /** MANUAL for a trip built in Signex; the column's EXCEL default otherwise. */
+    source?: TripSource;
+    /**
+     * A manual trip's vehicle, chosen in the builder. Checked to be this
+     * scope's by the composite FK. Absent, the sheet's REGNO decides.
+     */
+    vehicleId?: string;
   }
 ): Promise<TripSheet> {
   const db = scopedPrisma(tenantId);
@@ -352,7 +359,7 @@ export async function saveTripSheet(
 
   // REGNO stays exactly what the sheet said; when it names one of this scope's
   // vehicles the trip is linked to it as well. Never a warning, never required.
-  const vehicleId = await vehicleIdForRegNo(tenantId, trip.regNo);
+  const vehicleId = trip.vehicleId ?? (await vehicleIdForRegNo(tenantId, trip.regNo));
 
   // The scoped client stamps tenantId on the sheet AND on the nested stops.
   const created = await db.tripSheet.create({
@@ -363,6 +370,7 @@ export async function saveTripSheet(
       regNo: trip.regNo || null,
       vehicleId,
       status,
+      ...(trip.source ? { source: trip.source } : {}),
       importTemplateId: trip.importTemplateId ?? null,
       ...(trip.mappingSnapshot !== undefined ? { mappingSnapshot: trip.mappingSnapshot } : {}),
       stops: {
@@ -946,8 +954,10 @@ export async function completeTripSheet(
     // Move source file to processed/ subfolder — in this scope's own folder or
     // OneDrive connection, never another admin's. This is what backups read as
     // the set of "completed" trip sheets, so a failure here must be visible.
+    // A trip built in Signex has no file — its sourceFilename is its SX number.
+    const hasSourceFile = !!trip.sourceFilename && trip.source !== "MANUAL";
     let archivedFile: string | null = null;
-    if (trip.sourceFilename) {
+    if (hasSourceFile) {
       archivedFile = await moveToProcessed(tenantId, trip.sourceFilename);
       if (!archivedFile) {
         console.warn(
@@ -1091,7 +1101,7 @@ export async function completeTripSheet(
       }${
         settled.removed.length ? `; ${settled.removed.length} settled collection original(s) removed from Pending` : ""
       }; archive ${archive.id})${
-        trip.sourceFilename
+        hasSourceFile
           ? archivedFile
             ? ` — archived ${trip.sourceFilename} to processed/`
             : ` — WARNING: ${trip.sourceFilename} could not be archived to processed/`
@@ -1981,13 +1991,21 @@ export async function renormalizeInvoiceNumbers(
   tenantId: string,
   pattern: InvoiceNoPattern,
   { apply = true }: { apply?: boolean } = {}
-): Promise<{ stops: number; collections: number; invoices: number; invoiceConflicts: number }> {
+): Promise<{
+  stops: number;
+  collections: number;
+  invoices: number;
+  invoiceConflicts: number;
+  draftDeliveries: number;
+  draftConflicts: number;
+}> {
   const db = scopedPrisma(tenantId);
 
-  const [stops, collections, invoices] = await Promise.all([
+  const [stops, collections, invoices, draftDeliveries] = await Promise.all([
     db.stop.findMany({ select: { invoiceNumber: true, invoiceNoNormalized: true } }),
     db.collection.findMany({ select: { originalInvoiceNo: true, invoiceNoNormalized: true } }),
     db.invoice.findMany({ select: { id: true, invoiceNo: true, invoiceNoNormalized: true } }),
+    db.tripDraftDelivery.findMany({ select: { id: true, invoiceNo: true, invoiceNoNormalized: true } }),
   ]);
 
   // The invoice registry is keyed on the normalized number, so a new pattern
@@ -2057,10 +2075,40 @@ export async function renormalizeInvoiceNumbers(
     );
   }
 
+  // A draft's delivery number is its HOLD (unique per scope) and what the
+  // picker and the Excel preview look up, so it must follow the pattern too.
+  // By row id, like the registry: a new pattern can make two drafts' invoices
+  // one number, and that clash is left as it is and counted — the draft
+  // deploy's own re-parse still checks every invoice.
+  const draftChanges = draftDeliveries
+    .map((d) => ({ ...d, next: normalizeInvoiceNo(d.invoiceNo, pattern) }))
+    .filter((d) => d.next && d.next !== d.invoiceNoNormalized);
+  let draftConflicts = 0;
+  if (apply) {
+    await mapWithConcurrency(
+      draftChanges,
+      async (d) => {
+        try {
+          await db.tripDraftDelivery.update({ where: { id: d.id }, data: { invoiceNoNormalized: d.next } });
+        } catch (err) {
+          if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
+            draftConflicts++;
+          } else if (!(err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2025")) {
+            // P2025: the draft was saved or deployed meanwhile — its rows are new.
+            throw err;
+          }
+        }
+      },
+      4
+    );
+  }
+
   return {
     stops: stopChanges.count,
     collections: collectionChanges.count,
     invoices: invoiceChanges.length - invoiceConflicts,
     invoiceConflicts,
+    draftDeliveries: draftChanges.length - draftConflicts,
+    draftConflicts,
   };
 }

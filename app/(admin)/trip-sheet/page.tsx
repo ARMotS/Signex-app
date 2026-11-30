@@ -2,6 +2,8 @@
 
 import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
+import type { ManualPreviewInfo } from "@/lib/trip-draft";
 import { useLiveSync } from "@/hooks/useLiveSync";
 import StatusTabs from "@/components/ui/StatusTabs";
 import { FilterSearch } from "@/components/admin/FilterSearch";
@@ -243,6 +245,8 @@ interface MissingInvoice {
 interface PreviewData {
   success: boolean;
   filename?: string;
+  /** A manual trip's draft behind this preview (POST /api/trip-drafts/[id]/preview). */
+  manual?: ManualPreviewInfo;
   /** The import template that read the sheet — sent back with the deploy so
    *  the server's re-parse reads it the same way. */
   template?: TemplateRef;
@@ -260,6 +264,8 @@ interface PreviewData {
     alreadyOnRun?: AlreadyOnRunInvoice[];
     /** A warning only. Absent when there are none. */
     onCourierSheet?: OnCourierSheetInvoice[];
+    /** Deliveries a draft manual trip holds — a warning, like onCourierSheet. */
+    onDraft?: { invoiceNumber: string; tripNumber: string }[];
     missingInvoices: MissingInvoice[];
   };
 }
@@ -420,6 +426,9 @@ export default function TripSheetPage() {
   const [preview, setPreview] = useState<PreviewData | null>(null);
   const [uploadedFile, setUploadedFile] = useState<File | null>(null);
   const [showUpload, setShowUpload] = useState(false);
+  /** The manual trip being previewed (opened from the builder as ?draft=<id>). */
+  const [draftSource, setDraftSource] = useState<ManualPreviewInfo | null>(null);
+  const router = useRouter();
   const [showActiveTrips, setShowActiveTrips] = useState(true);
 
   // Import templates: a sheet no layout reads, the wizard opened for it, the
@@ -951,6 +960,7 @@ export default function TripSheetPage() {
     setTemplateProblem(null);
     setUploadedFile(file);
     setImportSourceFile(null);
+    leaveDraftIfOpen();
     setUploading(true);
     setInvoiceUploads({});
     setInvoiceConflict(null);
@@ -996,6 +1006,7 @@ export default function TripSheetPage() {
     setCloudImporting(filename);
     setError(null);
     setTemplateProblem(null);
+    leaveDraftIfOpen();
     try {
       const res = await fetch("/api/trip-sheet/folder", {
         method: "POST",
@@ -1024,6 +1035,54 @@ export default function TripSheetPage() {
     } finally {
       setCloudImporting(null);
     }
+  };
+
+  /**
+   * Show a manual trip's draft in the preview — the builder's "Review &
+   * deploy". The draft is turned into trip sheet rows on the server and read
+   * by the same matching as an upload, so everything below works unchanged.
+   */
+  const applyDraftPreview = (data: PreviewData) => {
+    setPreview(data);
+    setDraftSource(data.manual ?? null);
+    setUploadedFile(null);
+    setImportSourceFile(null);
+    setImportPrompts({});
+    setSkippedInvoices(defaultSkips(data.preview));
+    setInvoiceUploads({});
+    setInvoiceConflict(null);
+  };
+
+  // Opened from the builder: /trip-sheet?draft=<id>. Read once, on arrival.
+  useEffect(() => {
+    const draftId = new URLSearchParams(window.location.search).get("draft");
+    if (!draftId) return;
+    fetch(`/api/trip-drafts/${draftId}/preview`, { method: "POST" })
+      .then(async (res) => {
+        const data = await res.json().catch(() => ({}));
+        if (res.ok) applyDraftPreview(data);
+        else setError(data.error || "Could not prepare the trip");
+      })
+      .catch(() => setError("Failed to connect to server"));
+  }, []);
+
+  /**
+   * A sheet previewed while a draft's preview was open replaces it: the
+   * draft must not stay behind it, or Re-check and Deploy would act on the
+   * draft while the screen shows the sheet.
+   */
+  const leaveDraftIfOpen = () => {
+    if (!draftSource) return;
+    setDraftSource(null);
+    router.replace("/trip-sheet");
+  };
+
+  /** Leave a draft's preview: back to the builder, or (after a deploy) to the plain page. */
+  const leaveDraftPreview = (toBuilder: boolean) => {
+    const id = draftSource?.draftId;
+    setDraftSource(null);
+    if (toBuilder && id) router.push(`/trip-sheet/build/${id}`);
+    else router.replace("/trip-sheet");
   };
 
   /** Read the sheet being previewed again — with another template, or new typed-in values. */
@@ -1067,14 +1126,16 @@ export default function TripSheetPage() {
    * dispatcher's choices.
    */
   const refreshPreview = async () => {
-    if (!uploadedFile && !importSourceFile) return;
+    if (!uploadedFile && !importSourceFile && !draftSource) return;
     setRecheckingInvoices(true);
     setError(null);
 
     try {
       let res: Response;
       const templateId = preview?.template?.id;
-      if (uploadedFile) {
+      if (draftSource) {
+        res = await fetch(`/api/trip-drafts/${draftSource.draftId}/preview`, { method: "POST" });
+      } else if (uploadedFile) {
         const formData = new FormData();
         formData.append("file", uploadedFile);
         if (templateId) formData.append("templateId", templateId);
@@ -1095,6 +1156,7 @@ export default function TripSheetPage() {
       }
 
       setPreview(data);
+      if (data.manual) setDraftSource(data.manual);
       setInvoiceConflict(null);
       // Upload results are deliberately kept: a row that matched has gone from
       // the list, and its "saved" line is the only confirmation of where the
@@ -1214,13 +1276,38 @@ export default function TripSheetPage() {
   };
 
   const handleDeploy = async () => {
-    if (!uploadedFile && !importSourceFile) return;
+    if (!uploadedFile && !importSourceFile && !draftSource) return;
     setDeploying(true);
     setError(null);
 
     try {
-      // Cloud import deploy path
-      if (importSourceFile && !uploadedFile) {
+      // A manual trip: the same gates on the server, plus its courier block.
+      if (draftSource) {
+        const res = await fetch(`/api/trip-drafts/${draftSource.draftId}/deploy`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ skipInvoices: Array.from(skippedInvoices), basedOn: draftSource.version }),
+        });
+        const data = await res.json();
+        if (res.status === 409 && data.code === "MISSING_INVOICES") {
+          await handleMissingInvoiceRejection(data.error);
+        } else if (res.status === 409 && data.code === "ALREADY_ON_RUN") {
+          await handleAlreadyOnRunRejection(data);
+        } else if (res.status === 409 && (data.code === "ON_COURIER_SHEET" || data.code === "DRAFT_CHANGED")) {
+          // The screen is behind the server (a courier sheet took an invoice,
+          // or a colleague edited the draft): show what would deploy now.
+          await refreshPreview();
+          setError(data.error || "This trip changed — check the preview again.");
+        } else if (!res.ok) {
+          setError(data.error || "Deploy failed");
+        } else {
+          setPreview(null);
+          setSkippedInvoices(new Set());
+          setInvoiceUploads({});
+          leaveDraftPreview(false);
+          fetchTripSheets();
+        }
+      } else if (importSourceFile && !uploadedFile) {
         const bodyPayload: Record<string, unknown> = {
           filename: importSourceFile,
           action: "deploy",
@@ -1722,6 +1809,17 @@ export default function TripSheetPage() {
             </svg>
             Template
           </a>
+          <Link
+            href="/trip-sheet/build"
+            className="flex items-center gap-2 px-4 py-2.5 font-mono text-sm font-medium rounded border border-ink-border text-ink-black bg-ink-card hover:bg-ink-surface hover:border-ink-muted-light transition-all"
+            title="Build a trip in Signex: pick the driver, the vehicle and the invoices"
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <line x1="12" y1="5" x2="12" y2="19" />
+              <line x1="5" y1="12" x2="19" y2="12" />
+            </svg>
+            Build Trip
+          </Link>
           <button
             onClick={() => setShowUpload(!showUpload)}
             className={`flex items-center gap-2 px-4 py-2.5 font-mono text-sm font-medium rounded transition-all ${
@@ -2245,11 +2343,13 @@ export default function TripSheetPage() {
             <div className="flex items-center justify-between mb-4">
               <div>
                 <h3 className="font-mono text-sm font-medium text-ink-black flex items-center gap-2">
-                  Upload Preview
-                  {hasManualTrips && <TripSourceBadge source="EXCEL" />}
+                  {draftSource ? "Manual Trip Preview" : "Upload Preview"}
+                  {draftSource ? <TripSourceBadge source="MANUAL" /> : hasManualTrips && <TripSourceBadge source="EXCEL" />}
                 </h3>
                 <p className="text-xs text-ink-muted mt-0.5">
-                  {uploadedFile?.name} — {preview.preview.totalRows} rows parsed
+                  {draftSource
+                    ? `${draftSource.tripNumber} · ${draftSource.driverName} · ${draftSource.registration} — ${preview.preview.totalRows} invoice${preview.preview.totalRows === 1 ? "" : "s"}`
+                    : `${uploadedFile?.name ?? importSourceFile ?? ""} — ${preview.preview.totalRows} rows parsed`}
                 </p>
               </div>
               <div className="flex items-center gap-3">
@@ -2293,14 +2393,32 @@ export default function TripSheetPage() {
               </div>
             </div>
 
-            <ReadWithBar
+            {draftSource && draftSource.courierBlocked.length > 0 && (
+              <div className="mb-4 flex items-start gap-3 px-4 py-3 rounded border border-ink-red/30 bg-ink-red/5" role="alert">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="text-ink-red shrink-0 mt-0.5">
+                  <circle cx="12" cy="12" r="10" />
+                  <line x1="12" y1="8" x2="12" y2="12" />
+                  <line x1="12" y1="16" x2="12.01" y2="16" />
+                </svg>
+                <div className="text-sm">
+                  <p className="font-medium text-ink-black">
+                    {draftSource.courierBlocked.join(", ")} {draftSource.courierBlocked.length === 1 ? "is" : "are"} on a courier sheet
+                  </p>
+                  <p className="text-xs text-ink-muted mt-1">
+                    A manual trip cannot carry an invoice a courier sheet holds. Skip {draftSource.courierBlocked.length === 1 ? "it" : "them"} below, or take {draftSource.courierBlocked.length === 1 ? "it" : "them"} off the trip in the builder.
+                  </p>
+                </div>
+              </div>
+            )}
+
+            {!draftSource && <ReadWithBar
               key={`${preview.template?.id}:${JSON.stringify(importPrompts)}`}
               template={preview.template}
               templates={tripTemplates}
               prompts={importPrompts}
               busy={uploading || cloudImporting !== null}
               onReread={rereadWith}
-            />
+            />}
 
             {/* A missing collection document is a note, not a blocker. The
                 missing-INVOICE gate below is the hard one: the signature is
@@ -2395,6 +2513,36 @@ export default function TripSheetPage() {
                       <span className="text-ink-muted flex-1 truncate">
                         {inv.completed ? "Sent by courier" : "On courier sheet"} · {inv.courierSheetNo}
                       </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* On a draft manual trip: a warning only. Deploying it here
+                leaves the draft unable to deploy it (already on a run). */}
+            {preview.preview.onDraft && preview.preview.onDraft.length > 0 && (
+              <div className="mb-4 border border-ink-amber/40 rounded overflow-hidden" role="status">
+                <div className="flex items-start gap-3 px-4 py-3 bg-ink-amber-dim/40">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="text-ink-amber shrink-0 mt-0.5">
+                    <circle cx="12" cy="12" r="10" />
+                    <line x1="12" y1="8" x2="12" y2="12" />
+                    <line x1="12" y1="16" x2="12.01" y2="16" />
+                  </svg>
+                  <div className="flex-1">
+                    <p className="text-sm font-medium text-ink-black">
+                      {preview.preview.onDraft.length} invoice{preview.preview.onDraft.length !== 1 ? "s are" : " is"} also on a draft trip
+                    </p>
+                    <p className="text-xs text-ink-muted mt-0.5">
+                      Not skipped. If this sheet deploys {preview.preview.onDraft.length !== 1 ? "them" : "it"}, the draft cannot. Skip {preview.preview.onDraft.length !== 1 ? "them" : "it"} here, or take {preview.preview.onDraft.length !== 1 ? "them" : "it"} off the draft in Build Trip.
+                    </p>
+                  </div>
+                </div>
+                <div className="divide-y divide-ink-border">
+                  {preview.preview.onDraft.map((inv) => (
+                    <div key={inv.invoiceNumber} className="flex items-center gap-3 px-4 py-2.5 text-xs">
+                      <span className="font-mono font-medium text-ink-black min-w-[100px]">{inv.invoiceNumber}</span>
+                      <span className="text-ink-muted flex-1 truncate">Draft trip · {inv.tripNumber}</span>
                     </div>
                   ))}
                 </div>
@@ -2918,10 +3066,11 @@ export default function TripSheetPage() {
                 setInvoiceUploads({});
                 setInvoiceConflict(null);
                 setError(null);
+                if (draftSource) leaveDraftPreview(true);
               }}
               className="px-5 py-2.5 text-sm font-mono text-ink-muted hover:text-ink-black transition-colors"
             >
-              Cancel
+              {draftSource ? "Back to builder" : "Cancel"}
             </button>
             <button
               onClick={handleDeploy}
@@ -2930,6 +3079,7 @@ export default function TripSheetPage() {
                 recheckingInvoices ||
                 missingBlocksDeploy ||
                 allStopsSkipped ||
+                (!!draftSource && draftSource.courierBlocked.some((n) => !skippedInvoices.has(n))) ||
                 ((!assignedResults || assignedResults.length === 0) && !assignToDriverId)
               }
               className="flex items-center gap-2 px-6 py-2.5 bg-ink-green text-white font-mono text-sm font-medium rounded hover:bg-ink-green-hover active:scale-[0.98] transition-all disabled:opacity-50"

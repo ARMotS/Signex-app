@@ -72,6 +72,8 @@ export async function resetDatabase() {
   await p.reallocatedStop.deleteMany();
   await p.stop.deleteMany();
   await p.tripSheet.deleteMany();
+  // Drafts Restrict-reference drivers and vehicles; their rows cascade.
+  await p.tripDraft.deleteMany();
   // After the trip sheets, which Restrict-reference it.
   await p.vehicle.deleteMany();
   await p.courierCompany.deleteMany();

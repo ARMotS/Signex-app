@@ -1,10 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
-import {
-  parseTripSheet,
-  collectMissingInvoices,
-  collectAlreadyOnRun,
-  alreadyOnRunRefusal,
-} from "@/lib/trip-parser";
+import { parseTripSheet } from "@/lib/trip-parser";
+import { deployGates, deploysSomething, NOTHING_TO_DEPLOY, saveDeployedTrips } from "@/lib/trip-deploy";
 import {
   listTripSheetFiles,
   readTripSheetFile,
@@ -12,13 +8,9 @@ import {
   deleteTripSheetFiles,
   findDuplicateTripSheetFiles,
 } from "@/lib/trip-sheet-folder";
-import {
-  saveTripSheet,
-} from "@/lib/trip-data";
 import { describeCloudProvider } from "@/lib/cloud-detect";
 import { getScope, requireOffice } from "@/lib/tenant";
 import { withAuth } from "@/lib/api-handler";
-import { matchStopsToContacts, applyContactMatches } from "@/lib/contact-matcher";
 import { chooseTemplate, readPrompts, templateRef, templateSnapshot } from "@/lib/sheet-templates";
 
 /** Cloud imports list a remote folder and parse a spreadsheet — see the note
@@ -128,103 +120,27 @@ export const POST = withAuth(async (request: NextRequest) => {
       resolvedAssignTo = { driverId: target.id, driverName: target.name };
     }
 
-    // A delivery already out on a live run is never deployed a second time
-    // (ts-103573 went to the same driver twice, 51s apart). Checked on this
-    // re-parse, so a run deployed from another tab since the preview counts.
-    const alreadyOnRun = collectAlreadyOnRun(parseResult, skipInvoices, {
-      includeUnassigned: !!resolvedAssignTo,
-    });
-    if (alreadyOnRun.length > 0) {
-      return NextResponse.json(alreadyOnRunRefusal(alreadyOnRun), { status: 409 });
-    }
+    // The same gates as every deploy path (lib/trip-deploy.ts), checked on
+    // this re-parse, so a run deployed from another tab since the preview counts.
+    const refusal = deployGates(parseResult, skipInvoices, resolvedAssignTo);
+    if (refusal) return NextResponse.json(refusal.body, { status: refusal.status });
 
-    // Same gate as the direct upload path, and equally unconditional — see the
-    // note in ../route.ts.
-    const missingInvoices = collectMissingInvoices(
-      parseResult.driverResults,
-      skipInvoices,
-      { includeUnassigned: !!resolvedAssignTo }
-    );
-
-    if (missingInvoices.length > 0) {
-      return NextResponse.json(
-        {
-          error: `${missingInvoices.length} invoice${missingInvoices.length !== 1 ? "s have" : " has"} no PDF in the invoice folder`,
-          code: "MISSING_INVOICES",
-          missingInvoices,
-        },
-        { status: 409 }
-      );
-    }
-
-    // A deploy that would write no trip sheet (every stop skipped, or only
-    // unassigned rows with no driver chosen) is refused rather than answered
+    // A deploy that would write no trip sheet is refused rather than answered
     // "success": it used to mark the file imported anyway, leaving a file that
     // read "Imported" with no run behind it.
-    const deploysSomething = parseResult.driverResults.some((result) => {
-      if (result.driverId === "__unassigned__" && !resolvedAssignTo) return false;
-      return result.stops.some((s) => !skipInvoices.has(s.invoiceNumber.toUpperCase()));
+    if (!deploysSomething(parseResult, skipInvoices, resolvedAssignTo)) {
+      return NextResponse.json(NOTHING_TO_DEPLOY.body, { status: NOTHING_TO_DEPLOY.status });
+    }
+
+    // Stops are linked to contacts as on the upload path — this path used to
+    // skip it, leaving every folder-imported stop with no address.
+    const { savedTrips, totalStops } = await saveDeployedTrips(ctx.tenantId, parseResult, {
+      skipInvoices,
+      assignTo: resolvedAssignTo,
+      uploadedBy: ctx.userId,
+      sourceFilename: filename,
+      ...readWith,
     });
-    if (!deploysSomething) {
-      return NextResponse.json(
-        { error: "Nothing to deploy — every stop is skipped or has no driver", code: "NOTHING_TO_DEPLOY" },
-        { status: 400 }
-      );
-    }
-
-    const savedTrips = [];
-
-    for (const result of parseResult.driverResults) {
-      const stops = skipInvoices.size > 0
-        ? result.stops.filter((s) => !skipInvoices.has(s.invoiceNumber.toUpperCase()))
-        : result.stops;
-
-      if (stops.length === 0) continue;
-
-      const renumberedStops = stops.map((s, idx) => ({ ...s, stopNumber: idx + 1 }));
-
-      if (result.driverId === "__unassigned__") {
-        if (resolvedAssignTo) {
-          const trip = await saveTripSheet(ctx.tenantId, {
-            driverId: resolvedAssignTo.driverId,
-            driverName: resolvedAssignTo.driverName,
-            regNo: result.regNo,
-            uploadedBy: ctx.userId,
-            sourceFilename: filename,
-            stops: renumberedStops,
-            ...readWith,
-          });
-          savedTrips.push(trip);
-        }
-        continue;
-      }
-
-      const trip = await saveTripSheet(ctx.tenantId, {
-        driverId: result.driverId,
-        driverName: result.driverName,
-        regNo: result.regNo,
-        uploadedBy: ctx.userId,
-        sourceFilename: filename,
-        stops: renumberedStops,
-        ...readWith,
-      });
-      savedTrips.push(trip);
-    }
-
-    // Link stops to contacts exactly as the upload deploy does. This path used
-    // to skip it, so every stop imported from the cloud folder started with no
-    // contact: no delivery confirmation and no collection receipt could find an
-    // address, and a manual Send failed the same way.
-    const savedStops = savedTrips.flatMap((t) =>
-      t.stops.map((s) => ({ id: s.id, customerName: s.customerName }))
-    );
-    if (savedStops.length > 0) {
-      const matchResults = await matchStopsToContacts(ctx.tenantId, savedStops);
-      const autoMatches = matchResults
-        .filter((m) => m.status === "auto" && m.contactId)
-        .map((m) => ({ stopId: m.stopId, contactId: m.contactId! }));
-      if (autoMatches.length) await applyContactMatches(ctx.tenantId, autoMatches);
-    }
 
     const tripSheetId = savedTrips.length > 0 ? savedTrips[0].id : null;
     // Note: the source file is NOT archived to processed/ here. That happens
@@ -236,7 +152,7 @@ export const POST = withAuth(async (request: NextRequest) => {
       success: true,
       deployed: true,
       tripSheets: savedTrips.length,
-      totalStops: savedTrips.reduce((sum, t) => sum + t.stops.length, 0),
+      totalStops,
     });
   }
 

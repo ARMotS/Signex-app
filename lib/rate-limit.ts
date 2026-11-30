@@ -127,6 +127,7 @@ const SHARED_LIMIT_ROUTES: RegExp[] = [
   /^\/api\/invoices\/upload$/,
   /^\/api\/trip-sheet$/,
   /^\/api\/trip-sheet\/folder$/,
+  /^\/api\/trip-drafts\/[^/]+\/(preview|deploy)$/,
   /^\/api\/contacts\/import$/,
   /^\/api\/courier$/,
   /^\/api\/courier\/inbox$/,

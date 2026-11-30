@@ -591,6 +591,9 @@ export const DELETE = withAuth(async (request: NextRequest) => {
       await tx.collection.deleteMany({ where: { tenantId } });
       await tx.stop.deleteMany({ where: { tenantId } });
       await tx.tripSheet.deleteMany({ where: { tenantId } });
+      // Draft manual trips Restrict-reference drivers and vehicles; their
+      // stops and deliveries cascade with them.
+      await tx.tripDraft.deleteMany({ where: { tenantId } });
       // Configuration, like templates — after the trip sheets, which
       // Restrict-reference them.
       await tx.vehicle.deleteMany({ where: { tenantId } });
@@ -644,6 +647,9 @@ export const DELETE = withAuth(async (request: NextRequest) => {
         // scope holding only those skips the purge above — and they would
         // block the Tenant delete on its foreign key.
         await tx.importTemplate.deleteMany({ where: { tenantId } });
+        // Draft manual trips are not counted as workspace data either; they
+        // Restrict-reference vehicles, so they go first.
+        await tx.tripDraft.deleteMany({ where: { tenantId } });
         // Vehicles are configuration too (no trip sheets are left to hold them).
         await tx.vehicle.deleteMany({ where: { tenantId } });
         // So are courier companies and the manual trip number counters.

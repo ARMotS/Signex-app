@@ -102,6 +102,9 @@ model Tenant {
   vehicles                 Vehicle[]
   tripNumberCounters       TripNumberCounter[]
   courierCompanies         CourierCompany[]
+  tripDrafts               TripDraft[]
+  tripDraftStops           TripDraftStop[]
+  tripDraftDeliveries      TripDraftDelivery[]
 
   // Composite-FK target: an allocation names a branch together with its
   // company and kind, so allocating across companies, or allocating anything
@@ -235,6 +238,7 @@ model Driver {
   updatedAt    DateTime      @updatedAt
   tripSheets   TripSheet[]
   collections  Collection[]
+  tripDrafts   TripDraft[]
   login        LoginName?
 
   // Driver names are unique WITHIN a scope only. A global unique constraint
@@ -270,6 +274,7 @@ model Vehicle {
   tenantId          String      @default("")
   tenant            Tenant      @relation(fields: [tenantId], references: [id])
   tripSheets        TripSheet[]
+  tripDrafts        TripDraft[]
   createdAt         DateTime    @default(now())
   updatedAt         DateTime    @updatedAt
 
@@ -277,6 +282,92 @@ model Vehicle {
   // Composite-FK target so a TripSheet cannot reference another scope's vehicle.
   @@unique([tenantId, id])
   @@index([tenantId])
+}
+
+/// A manual trip being built (Trip Sheets → Build trip), before it is
+/// deployed. Deliberately its own table, not a DRAFT TripSheet status: the
+/// driver's run, the sync cursor, the nav badges and completion all read
+/// TripSheet, and none of them may ever see a draft. Deploying one turns it
+/// into the same rows an Excel sheet parses to and sends them through the
+/// existing preview → deploy (lib/trip-draft.ts); the draft is then deleted.
+model TripDraft {
+  id              String              @id @default(cuid())
+  tenantId        String              @default("")
+  tenant          Tenant              @relation(fields: [tenantId], references: [id])
+  /// The manual trip number (SX-…, lib/trip-number.ts), issued when the
+  /// draft is created. It becomes the trip's sourceFilename on deploy.
+  tripNumber      String
+  /// The day the trip is for (reference, as the sheet's Date column).
+  tripDate        DateTime            @db.Date
+  /// Required to deploy, not to save.
+  driverId        String?
+  /// Required to deploy, and never pre-filled — not from the driver, not from
+  /// the last trip — so nothing is ever attributed to a vehicle by default.
+  vehicleId       String?
+  createdBy       String
+  updatedBy       String
+  /// A deploy in progress: a lease, not a lock (2 minutes), so a double click
+  /// deploys once and a crashed deploy never strands the draft.
+  deployClaimedAt DateTime?
+  stops           TripDraftStop[]
+  deliveries      TripDraftDelivery[]
+  createdAt       DateTime            @default(now())
+  updatedAt       DateTime            @updatedAt
+
+  // Restrict: deleting a driver or vehicle first clears it from drafts
+  // (a composite SET NULL would null tenantId too).
+  driver  Driver?  @relation(fields: [tenantId, driverId], references: [tenantId, id], onDelete: Restrict, onUpdate: NoAction)
+  vehicle Vehicle? @relation(fields: [tenantId, vehicleId], references: [tenantId, id], onDelete: Restrict, onUpdate: NoAction)
+
+  @@unique([tenantId, tripNumber])
+  @@unique([tenantId, id])
+  @@index([tenantId])
+}
+
+/// One customer visit on a draft, in run order. Deliveries (and, from
+/// session 8, collection jobs) hang off it. Two invoices at one visit deploy
+/// as two consecutive stops — exactly what an Excel sheet with those two rows
+/// gives, since a Stop carries one invoice.
+model TripDraftStop {
+  id           String              @id @default(cuid())
+  tenantId     String              @default("")
+  tenant       Tenant              @relation(fields: [tenantId], references: [id])
+  draftId      String
+  position     Int
+  customerName String
+  deliveries   TripDraftDelivery[]
+
+  draft TripDraft @relation(fields: [tenantId, draftId], references: [tenantId, id], onDelete: Cascade, onUpdate: NoAction)
+
+  // Composite-FK target: a delivery's stop is on the delivery's own draft.
+  @@unique([tenantId, draftId, id])
+  @@unique([tenantId, id])
+  @@index([tenantId, draftId])
+}
+
+/// An invoice to deliver on a draft. The unique [tenantId,
+/// invoiceNoNormalized] is the allocation: an invoice can sit on one draft
+/// at most, and while it does the picker shows it ON_DRAFT to everyone else.
+/// Deleting the draft cascades these away, which releases them.
+model TripDraftDelivery {
+  id                  String @id @default(cuid())
+  tenantId            String @default("")
+  tenant              Tenant @relation(fields: [tenantId], references: [id])
+  draftId             String
+  stopId              String
+  position            Int
+  /// As the file names it (the stem), and what becomes the row's INVOICENO.
+  invoiceNo           String
+  invoiceNoNormalized String
+  pdfFilename         String
+  nop                 Int    @default(0)
+
+  draft TripDraft     @relation(fields: [tenantId, draftId], references: [tenantId, id], onDelete: Cascade, onUpdate: NoAction)
+  stop  TripDraftStop @relation(fields: [tenantId, draftId, stopId], references: [tenantId, draftId, id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@unique([tenantId, invoiceNoNormalized])
+  @@index([tenantId, draftId])
+  @@index([stopId])
 }
 
 /// The last manual trip number issued in a scope on one day. One row per
@@ -1375,6 +1466,8 @@ enum AuditAction {
   COURIER_COMPANY_CREATE
   COURIER_COMPANY_UPDATE
   COURIER_COMPANY_DELETE
+  TRIP_DRAFT_CREATE
+  TRIP_DRAFT_DELETE
 }
 
 // Append-only: a trigger in the migration (20261025090000_audit_log_actor)
