@@ -20,7 +20,8 @@
 import { getInvoiceFolderPath, listInvoiceFiles, InvoiceFolderUnreadable, type InvoiceFile } from "./invoices";
 import { getCloudAccountStatus } from "./microsoft-graph";
 import { readInvoiceIndex, type InvoiceIndexStatus } from "./invoice-index";
-import { scheduleInvoiceIndexSync } from "./invoice-index-sync";
+import { after } from "next/server";
+import { INVOICE_INDEX_SYNC_LEASE_MS, scheduleInvoiceIndexSync, syncInvoiceIndex } from "./invoice-index-sync";
 import { readInvoiceNoPattern } from "./config";
 import { normalizeInvoiceNo, type InvoiceNoPattern } from "./invoice-number";
 import { ensureInvoices, scheduleInvoiceHeaders } from "./invoice-registry";
@@ -36,6 +37,57 @@ export interface InvoiceFolderListing {
 }
 
 /**
+ * How long a screen that asked for a fresh listing waits for OneDrive's
+ * "what changed" before answering from the index as it stands. Usually one
+ * small request well under a second; the wait only caps a slow Graph.
+ */
+export const FRESH_CHECK_WAIT_MS = 4_000;
+
+/**
+ * Ask OneDrive what changed, now, before the index is read — so a PDF the
+ * accounting software saved a moment ago is in the list the office is
+ * building a trip from, not two minutes later.
+ *
+ * Only for an index whose first pass is complete (until then the screens list
+ * the folder itself, which is already current, and a first pass belongs to
+ * the background with its longer budget). Claimed with the Sync button's short
+ * lease, so a picker's searches cost at most one request per few seconds per
+ * scope. A slow check is left to finish after the response; the index is read
+ * as it stands. Never throws: a failed check is recorded on the account (the
+ * tab shows "Last check failed") and the last-seen list is still served.
+ */
+async function checkFolderBeforeRead(tenantId: string): Promise<void> {
+  const account = await scopedPrisma(tenantId).cloudAccount.findFirst({
+    where: { provider: "onedrive" },
+    select: { invoiceFolderItemId: true, invoiceIndexFolderId: true, invoiceIndexReadyAt: true },
+  });
+  const ready =
+    !!account?.invoiceFolderItemId &&
+    !!account.invoiceIndexReadyAt &&
+    account.invoiceIndexFolderId === account.invoiceFolderItemId;
+  if (!ready) return;
+
+  const look = syncInvoiceIndex(tenantId, { minIntervalMs: INVOICE_INDEX_SYNC_LEASE_MS, budgetMs: FRESH_CHECK_WAIT_MS }).catch(
+    (err) => console.error(`Invoice folder check before read failed for scope ${tenantId}:`, err)
+  );
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = await Promise.race([
+    look.then(() => false),
+    new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => resolve(true), FRESH_CHECK_WAIT_MS);
+    }),
+  ]);
+  clearTimeout(timer);
+  if (late) {
+    try {
+      after(() => look); // let it finish, and save its progress
+    } catch {
+      // No request scope.
+    }
+  }
+}
+
+/**
  * The invoice folder's files. `startedAt` is when the request began: what is
  * left of a 60s function after the listing is the index catch-up's budget.
  */
@@ -47,10 +99,22 @@ export async function readInvoiceFolderListing(
    * tab's automatic reload passes it — the look that moved its stamp has
    * just run (lib/invoice-folder-autosync.ts).
    */
-  { background = true }: { background?: boolean } = {}
+  {
+    background = true,
+    fresh = false,
+  }: {
+    background?: boolean;
+    /**
+     * Bring a complete index up to date before reading it (checkFolderBeforeRead):
+     * the screens a trip is built from — the invoice picker, the Invoices tab
+     * opening or Sync — must show what is in OneDrive now.
+     */
+    fresh?: boolean;
+  } = {}
 ): Promise<InvoiceFolderListing> {
   const cloudStatus = await getCloudAccountStatus(tenantId);
   const isOneDrive = !!cloudStatus?.invoiceFolderItemId;
+  if (isOneDrive && fresh) await checkFolderBeforeRead(tenantId);
 
   // The folder as the index last saw it — no Graph at all. Until the index
   // has finished its first pass, or after another folder is chosen, the
