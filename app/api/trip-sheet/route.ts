@@ -1,12 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
+import { parseTripSheet } from "@/lib/trip-parser";
+import { deployGates, saveDeployedTrips } from "@/lib/trip-deploy";
 import {
-  parseTripSheet,
-  collectMissingInvoices,
-  collectAlreadyOnRun,
-  alreadyOnRunRefusal,
-} from "@/lib/trip-parser";
-import {
-  saveTripSheet,
   getAllTripSheets,
   hasManualTrips,
   deleteTripSheet,
@@ -15,7 +10,6 @@ import {
   completeTripSheets,
   getTripStats,
 } from "@/lib/trip-data";
-import { matchStopsToContacts, applyContactMatches } from "@/lib/contact-matcher";
 import { saveUploadedFile, markFileImported } from "@/lib/trip-sheet-folder";
 import { getScope, requireOffice } from "@/lib/tenant";
 import { withAuth } from "@/lib/api-handler";
@@ -130,94 +124,23 @@ export const POST = withAuth(async (request: NextRequest) => {
       }
     }
 
-    // A delivery already out on a live run is never deployed a second time —
-    // see the same gate in ./folder/route.ts.
-    const alreadyOnRun = collectAlreadyOnRun(parseResult, skipInvoices, {
-      includeUnassigned: !!assignTo,
-    });
-    if (alreadyOnRun.length > 0) {
-      return NextResponse.json(alreadyOnRunRefusal(alreadyOnRun), { status: 409 });
-    }
-
-    // A stop is never deployed without its invoice PDF. The PDF is the physical
-    // record the signature is embedded on — sign a stop that has none and the
-    // delivery exists only as a database row, with nothing to hand back to the
-    // customer or file against the invoice. There is no override: the two ways
-    // past this are to upload the invoice or to drop the stop.
-    //
-    // Re-checked here rather than trusted from the preview, because this parse
-    // listed the invoice folder again — a PDF uploaded since the preview now
-    // counts, and one deleted since does not.
-    const missingInvoices = collectMissingInvoices(
-      parseResult.driverResults,
-      skipInvoices,
-      { includeUnassigned: !!assignTo }
-    );
-
-    if (missingInvoices.length > 0) {
-      return NextResponse.json(
-        {
-          error: `${missingInvoices.length} invoice${missingInvoices.length !== 1 ? "s have" : " has"} no PDF in the invoice folder`,
-          code: "MISSING_INVOICES",
-          missingInvoices,
-        },
-        { status: 409 }
-      );
-    }
+    // The same gates as every deploy path (lib/trip-deploy.ts), on this
+    // re-parse rather than the preview: it listed the invoice folder again, so
+    // a PDF uploaded since the preview now counts, and one deleted since does not.
+    const refusal = deployGates(parseResult, skipInvoices, assignTo);
+    if (refusal) return NextResponse.json(refusal.body, { status: refusal.status });
 
     // Archived only once the deploy is going ahead — a sheet bounced back for
     // missing invoices should not leave a copy in the trip sheet folder.
     await saveUploadedFile(ctx.tenantId, file.name, buffer);
 
-    const savedTrips = [];
-    for (const result of parseResult.driverResults) {
-      const stops = skipInvoices.size > 0
-        ? result.stops.filter((s) => !skipInvoices.has(s.invoiceNumber.toUpperCase()))
-        : result.stops;
-
-      if (stops.length === 0) continue;
-
-      const renumberedStops = stops.map((s, idx) => ({ ...s, stopNumber: idx + 1 }));
-
-      if (result.driverId === "__unassigned__") {
-        if (assignTo) {
-          const trip = await saveTripSheet(ctx.tenantId, {
-            driverId: assignTo.driverId,
-            driverName: assignTo.driverName,
-            regNo: result.regNo,
-            uploadedBy: ctx.userId,
-            sourceFilename: file.name,
-            stops: renumberedStops,
-            ...readWith,
-          });
-          savedTrips.push(trip);
-        }
-        continue;
-      }
-
-      const trip = await saveTripSheet(ctx.tenantId, {
-        driverId: result.driverId,
-        driverName: result.driverName,
-        regNo: result.regNo,
-        uploadedBy: ctx.userId,
-        sourceFilename: file.name,
-        stops: renumberedStops,
-        ...readWith,
-      });
-      savedTrips.push(trip);
-    }
-
-    const savedStops = savedTrips.flatMap((t) =>
-      t.stops.map((s) => ({ id: s.id, customerName: s.customerName }))
-    );
-    let matchResults = undefined;
-    if (savedStops.length > 0) {
-      matchResults = await matchStopsToContacts(ctx.tenantId, savedStops);
-      const autoMatches = matchResults
-        .filter((m) => m.status === "auto" && m.contactId)
-        .map((m) => ({ stopId: m.stopId, contactId: m.contactId! }));
-      if (autoMatches.length) await applyContactMatches(ctx.tenantId, autoMatches);
-    }
+    const { savedTrips, matchResults, totalStops } = await saveDeployedTrips(ctx.tenantId, parseResult, {
+      skipInvoices,
+      assignTo,
+      uploadedBy: ctx.userId,
+      sourceFilename: file.name,
+      ...readWith,
+    });
 
     // The upload was just saved into the trip sheet folder under this name, so
     // record it as imported there too. Without this the folder listed the file
@@ -230,7 +153,7 @@ export const POST = withAuth(async (request: NextRequest) => {
       success: true,
       deployed: true,
       tripSheets: savedTrips.length,
-      totalStops: savedTrips.reduce((sum, t) => sum + t.stops.length, 0),
+      totalStops,
       matchResults,
     });
   }

@@ -9013,4 +9013,361 @@ suite("cross-ADMIN isolation", () => {
       expect(await db().tenant.count({ where: { id: tenantId } })).toBe(0);
     });
   });
+
+  // ── Manual trips (drafts) ────────────────────────────────────────────
+  //
+  // A draft is a branch's own, holds its invoices against the branch's other
+  // drafts and the picker, and deploys through the same gates as a sheet.
+  // Both scopes use the same invoice numbers, so only scoping can tell them apart.
+  describe("manual trips (drafts)", () => {
+    const createDraft = async (fx: typeof f.a) => {
+      const { POST } = await import("@/app/api/trip-drafts/route");
+      useSession(adminSession(fx));
+      const res = await POST(req("/api/trip-drafts", { method: "POST" }));
+      expect(res.status).toBe(201);
+      return (await res.json()).draft as { id: string; tripNumber: string; updatedAt: string };
+    };
+    const putDraft = async (fx: typeof f.a, id: string, body: Record<string, unknown>) => {
+      const { PUT } = await import("@/app/api/trip-drafts/[id]/route");
+      useSession(adminSession(fx));
+      return PUT(req(`/api/trip-drafts/${id}`, { method: "PUT", body }), params({ id }));
+    };
+    const vehicleIn = (fx: typeof f.a, registration: string) =>
+      db().vehicle.create({
+        data: { registration, registrationKey: registration.replace(/[^A-Z0-9]/gi, "").toUpperCase(), tenantId: fx.tenantId },
+        select: { id: true, registration: true },
+      });
+    const stopsWith = (...invoiceNos: string[]) => [
+      {
+        customerName: "Acme Trading",
+        deliveries: invoiceNos.map((n) => ({ invoiceNo: n, pdfFilename: `${n}.pdf`, nop: 2 })),
+      },
+    ];
+
+    /** Scope A's invoice folder over Graph, holding these PDFs. */
+    const withInvoiceFolderA = async <T>(files: string[], run: () => Promise<T>): Promise<T> => {
+      const fetchMock = vi.mocked(fetch);
+      const original = fetchMock.getMockImplementation()!;
+      fetchMock.mockImplementation(async (url: any, init: any) => {
+        const u = String(url);
+        if ((init?.method ?? "GET") === "GET" && u.includes("/items/invoice-folder-A/children")) {
+          graphCalls.push({ url: u, token: null });
+          return new Response(
+            JSON.stringify({
+              value: files.map((name) => ({ id: `item-${name}`, name, size: 900, file: {}, lastModifiedDateTime: "2026-11-30T08:00:00Z" })),
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        return original(url, init);
+      });
+      try {
+        return await run();
+      } finally {
+        fetchMock.mockImplementation(original);
+      }
+    };
+
+    it("a draft is its own scope's: listed, read, saved, previewed, deployed and deleted only there", async () => {
+      const { GET: list } = await import("@/app/api/trip-drafts/route");
+      const { GET, DELETE } = await import("@/app/api/trip-drafts/[id]/route");
+      const { POST: preview } = await import("@/app/api/trip-drafts/[id]/preview/route");
+      const { POST: deploy } = await import("@/app/api/trip-drafts/[id]/deploy/route");
+
+      const draft = await createDraft(f.a);
+      expect(draft.tripNumber).toMatch(/^SX-\d{6}-\d{2}$/);
+
+      useSession(adminSession(f.b));
+      expect((await (await list(req("/api/trip-drafts"))).json()).drafts).toEqual([]);
+      const id = params({ id: draft.id });
+      expect((await GET(req(`/api/trip-drafts/${draft.id}`), id)).status).toBe(404);
+      expect((await putDraft(f.b, draft.id, { tripDate: "2026-12-01", stops: [], basedOn: draft.updatedAt })).status).toBe(404);
+      useSession(adminSession(f.b));
+      expect((await preview(req(`/api/trip-drafts/${draft.id}/preview`, { method: "POST" }), id)).status).toBe(404);
+      expect((await deploy(req(`/api/trip-drafts/${draft.id}/deploy`, { method: "POST", body: {} }), id)).status).toBe(404);
+      expect((await DELETE(req(`/api/trip-drafts/${draft.id}`, { method: "DELETE" }), id)).status).toBe(404);
+
+      // Still A's, untouched.
+      useSession(adminSession(f.a));
+      const mine = await (await list(req("/api/trip-drafts"))).json();
+      expect(mine.drafts.map((d: { id: string }) => d.id)).toEqual([draft.id]);
+      expect((await DELETE(req(`/api/trip-drafts/${draft.id}`, { method: "DELETE" }), id)).status).toBe(200);
+    });
+
+    it("another scope's driver or vehicle cannot be chosen", async () => {
+      const draft = await createDraft(f.a);
+      const bVehicle = await vehicleIn(f.b, "CA 900-001");
+      try {
+        const driver = await putDraft(f.a, draft.id, { tripDate: "2026-12-01", driverId: f.b.driver.id, stops: [], basedOn: draft.updatedAt });
+        expect(driver.status).toBe(404);
+        const vehicle = await putDraft(f.a, draft.id, { tripDate: "2026-12-01", vehicleId: bVehicle.id, stops: [], basedOn: draft.updatedAt });
+        expect(vehicle.status).toBe(404);
+        expect(await db().tripDraft.findUnique({ where: { id: draft.id }, select: { driverId: true, vehicleId: true } })).toEqual({
+          driverId: null,
+          vehicleId: null,
+        });
+      } finally {
+        await db().tripDraft.delete({ where: { id: draft.id } });
+        await db().vehicle.delete({ where: { id: bVehicle.id } });
+      }
+    });
+
+    it("holds its invoices against the branch's other drafts — never against another branch", async () => {
+      const { readInvoiceAllocations } = await import("@/lib/invoice-allocation");
+      const first = await createDraft(f.a);
+      const second = await createDraft(f.a);
+      const inB = await createDraft(f.b);
+      try {
+        expect((await putDraft(f.a, first.id, { tripDate: "2026-12-01", stops: stopsWith("IV-8801"), basedOn: first.updatedAt })).status).toBe(200);
+
+        // A's other draft cannot take it…
+        const taken = await putDraft(f.a, second.id, { tripDate: "2026-12-01", stops: stopsWith("IV-8801"), basedOn: second.updatedAt });
+        expect(taken.status).toBe(409);
+        expect((await taken.json()).code).toBe("INVOICE_NOT_AVAILABLE");
+
+        // …B's can: the same number in another branch is another invoice.
+        expect((await putDraft(f.b, inB.id, { tripDate: "2026-12-01", stops: stopsWith("IV-8801"), basedOn: inB.updatedAt })).status).toBe(200);
+
+        const forA = await readInvoiceAllocations(f.a.tenantId, ["8801"]);
+        expect(forA.get("8801")).toMatchObject({ state: "ON_DRAFT", draft: { id: first.id } });
+        // The draft being edited does not hold its own invoices against itself.
+        expect((await readInvoiceAllocations(f.a.tenantId, ["8801"], { exceptDraftId: first.id })).get("8801")?.state).toBe("AVAILABLE");
+        const forB = await readInvoiceAllocations(f.b.tenantId, ["8801"]);
+        expect(forB.get("8801")).toMatchObject({ state: "ON_DRAFT", draft: { id: inB.id } });
+        expect(JSON.stringify(forB.get("8801"))).not.toContain(first.id);
+
+        // Deleting the draft releases it.
+        const { DELETE } = await import("@/app/api/trip-drafts/[id]/route");
+        useSession(adminSession(f.a));
+        await DELETE(req(`/api/trip-drafts/${first.id}`, { method: "DELETE" }), params({ id: first.id }));
+        expect((await readInvoiceAllocations(f.a.tenantId, ["8801"])).get("8801")?.state).toBe("AVAILABLE");
+      } finally {
+        await db().tripDraft.deleteMany({ where: { id: { in: [first.id, second.id, inB.id] } } });
+      }
+    });
+
+    it("a stale save is refused with the draft as it is now", async () => {
+      const draft = await createDraft(f.a);
+      try {
+        const saved = await putDraft(f.a, draft.id, { tripDate: "2026-12-02", stops: [], basedOn: draft.updatedAt });
+        expect(saved.status).toBe(200);
+        const stale = await putDraft(f.a, draft.id, { tripDate: "2026-12-03", stops: [], basedOn: draft.updatedAt });
+        expect(stale.status).toBe(409);
+        const body = await stale.json();
+        expect(body.code).toBe("DRAFT_CHANGED");
+        expect(body.draft.tripDate).toBe("2026-12-02");
+      } finally {
+        await db().tripDraft.delete({ where: { id: draft.id } });
+      }
+    });
+
+    it("deploys through the sheet's gates as a MANUAL trip under its SX number, with the chosen vehicle", async () => {
+      const { POST: preview } = await import("@/app/api/trip-drafts/[id]/preview/route");
+      const { POST: deploy } = await import("@/app/api/trip-drafts/[id]/deploy/route");
+      const vehicle = await vehicleIn(f.a, "CA 800-123");
+      const draft = await createDraft(f.a);
+      const id = params({ id: draft.id });
+      let tripId: string | null = null;
+      try {
+        // Not ready: no driver or vehicle.
+        await putDraft(f.a, draft.id, { tripDate: "2026-12-01", stops: stopsWith("IV-8811", "IV-8812"), basedOn: draft.updatedAt });
+        useSession(adminSession(f.a));
+        const incomplete = await deploy(req(`/api/trip-drafts/${draft.id}/deploy`, { method: "POST", body: {} }), id);
+        expect(incomplete.status).toBe(400);
+        expect((await incomplete.json()).code).toBe("DRAFT_INCOMPLETE");
+
+        const current = await db().tripDraft.findUniqueOrThrow({ where: { id: draft.id } });
+        expect(
+          (
+            await putDraft(f.a, draft.id, {
+              tripDate: "2026-12-01",
+              driverId: f.a.driver.id,
+              vehicleId: vehicle.id,
+              stops: stopsWith("IV-8811", "IV-8812"),
+              basedOn: current.updatedAt.toISOString(),
+            })
+          ).status
+        ).toBe(200);
+
+        // No PDF for IV-8812: the missing-invoice gate, exactly as for a sheet.
+        await withInvoiceFolderA(["IV-8811.pdf"], async () => {
+          useSession(adminSession(f.a));
+          const res = await deploy(req(`/api/trip-drafts/${draft.id}/deploy`, { method: "POST", body: {} }), id);
+          expect(res.status).toBe(409);
+          expect((await res.json()).code).toBe("MISSING_INVOICES");
+        });
+        // Refused: the draft stays, its claim released.
+        expect((await db().tripDraft.findUniqueOrThrow({ where: { id: draft.id } })).deployClaimedAt).toBeNull();
+
+        await withInvoiceFolderA(["IV-8811.pdf", "IV-8812.pdf"], async () => {
+          useSession(adminSession(f.a));
+          const shown = await (await preview(req(`/api/trip-drafts/${draft.id}/preview`, { method: "POST" }), id)).json();
+          expect(shown.manual).toMatchObject({ draftId: draft.id, tripNumber: draft.tripNumber, registration: "CA 800-123", courierBlocked: [] });
+          expect(shown.preview.driverResults).toHaveLength(1);
+          expect(shown.preview.driverResults[0]).toMatchObject({ driverId: f.a.driver.id, regNo: "CA 800-123" });
+          expect(shown.preview.missingInvoices).toEqual([]);
+
+          const res = await deploy(req(`/api/trip-drafts/${draft.id}/deploy`, { method: "POST", body: {} }), id);
+          expect(res.status).toBe(200);
+          expect(await res.json()).toMatchObject({ deployed: true, tripSheets: 1, totalStops: 2 });
+        });
+
+        const trip = await db().tripSheet.findFirstOrThrow({
+          where: { tenantId: f.a.tenantId, sourceFilename: draft.tripNumber },
+          include: { stops: { orderBy: { stopNumber: "asc" } } },
+        });
+        tripId = trip.id;
+        expect(trip).toMatchObject({ source: "MANUAL", vehicleId: vehicle.id, regNo: "CA 800-123", driverId: f.a.driver.id });
+        expect(trip.stops.map((s) => [s.stopNumber, s.invoiceNumber, s.customerName, s.nop])).toEqual([
+          [1, "IV-8811", "Acme Trading", 2],
+          [2, "IV-8812", "Acme Trading", 2],
+        ]);
+        // The draft is gone; deploying it again finds nothing.
+        expect(await db().tripDraft.count({ where: { id: draft.id } })).toBe(0);
+        useSession(adminSession(f.a));
+        expect((await deploy(req(`/api/trip-drafts/${draft.id}/deploy`, { method: "POST", body: {} }), id)).status).toBe(404);
+        // Scope B saw nothing of it.
+        expect(await db().tripSheet.count({ where: { tenantId: f.b.tenantId, sourceFilename: draft.tripNumber } })).toBe(0);
+      } finally {
+        if (tripId) {
+          await db().stop.deleteMany({ where: { tripSheetId: tripId } });
+          await db().tripSheet.delete({ where: { id: tripId } });
+        }
+        await db().tripDraft.deleteMany({ where: { id: draft.id } });
+        await db().vehicle.delete({ where: { id: vehicle.id } });
+      }
+    });
+
+    it("the Excel preview warns about an invoice on a draft — the uploader's own branch only, never on the draft's own preview", async () => {
+      const { POST: upload } = await import("@/app/api/trip-sheet/route");
+      const { POST: preview } = await import("@/app/api/trip-drafts/[id]/preview/route");
+      const vehicle = await vehicleIn(f.a, "CA 600-777");
+      const draft = await createDraft(f.a);
+      try {
+        expect(
+          (
+            await putDraft(f.a, draft.id, {
+              tripDate: "2026-12-01",
+              driverId: f.a.driver.id,
+              vehicleId: vehicle.id,
+              stops: stopsWith("INV-8821"),
+              basedOn: draft.updatedAt,
+            })
+          ).status
+        ).toBe(200);
+
+        const sheet = (driverName: string) => {
+          const form = new FormData();
+          form.append("file", tripSheetCsv(driverName, "INV-8821"));
+          return form;
+        };
+
+        useSession(adminSession(f.a));
+        const forA = await (await upload(formReq("/api/trip-sheet", sheet(f.a.driver.name)))).json();
+        expect(forA.preview.onDraft).toEqual([{ invoiceNumber: "INV-8821", tripNumber: draft.tripNumber }]);
+        // A warning, not a skip: the stop is still in the preview.
+        expect(forA.preview.driverResults[0].stops.map((s: { invoiceNumber: string }) => s.invoiceNumber)).toContain("INV-8821");
+
+        // B's sheet with the same number: B has no such draft.
+        useSession(adminSession(f.b));
+        const forB = await (await upload(formReq("/api/trip-sheet", sheet(f.b.driver.name)))).json();
+        expect(forB.preview.onDraft).toBeUndefined();
+
+        // The draft's own preview does not warn about itself.
+        useSession(adminSession(f.a));
+        const own = await (await preview(req(`/api/trip-drafts/${draft.id}/preview`, { method: "POST" }), params({ id: draft.id }))).json();
+        expect(own.preview.onDraft).toBeUndefined();
+      } finally {
+        await db().tripDraft.deleteMany({ where: { id: draft.id } });
+        await db().vehicle.delete({ where: { id: vehicle.id } });
+      }
+    });
+
+    it("a refused driver delete leaves the drafts that chose them as they were", async () => {
+      const { deleteDriver } = await import("@/lib/accounts");
+      const driver = await db().driver.create({ data: { name: "Has History Driver", tenantId: f.a.tenantId }, select: { id: true } });
+      // An archived collection this driver brought back: the delete is refused (HAS_HISTORY).
+      const collection = await db().collection.create({
+        data: { collectionNo: "COL-H1", type: "CREDIT_RETURN", driverId: driver.id, customerName: "Acme Trading", tenantId: f.a.tenantId },
+        select: { id: true },
+      });
+      const draft = await createDraft(f.a);
+      try {
+        expect((await putDraft(f.a, draft.id, { tripDate: "2026-12-01", driverId: driver.id, stops: [], basedOn: draft.updatedAt })).status).toBe(200);
+        const before = await db().tripDraft.findUniqueOrThrow({ where: { id: draft.id }, select: { driverId: true, updatedAt: true } });
+
+        expect(await deleteDriver(f.a.tenantId, driver.id)).toMatchObject({ success: false, code: "HAS_HISTORY" });
+        // Same driver, same version: an open builder is not told the draft changed.
+        expect(await db().tripDraft.findUniqueOrThrow({ where: { id: draft.id }, select: { driverId: true, updatedAt: true } })).toEqual(before);
+      } finally {
+        await db().tripDraft.deleteMany({ where: { id: draft.id } });
+        await db().collection.delete({ where: { id: collection.id } });
+        await db().driver.deleteMany({ where: { id: driver.id } });
+      }
+    });
+
+    it("the trip goes to the driver chosen, even when another's name differs only in capitals", async () => {
+      const { POST: deploy } = await import("@/app/api/trip-drafts/[id]/deploy/route");
+      const chosen = await db().driver.create({ data: { name: "Case Twin", tenantId: f.a.tenantId }, select: { id: true } });
+      const twin = await db().driver.create({ data: { name: "case twin", tenantId: f.a.tenantId }, select: { id: true } });
+      const vehicle = await vehicleIn(f.a, "CA 500-222");
+      const draft = await createDraft(f.a);
+      let tripId: string | null = null;
+      try {
+        expect(
+          (
+            await putDraft(f.a, draft.id, {
+              tripDate: "2026-12-01",
+              driverId: chosen.id,
+              vehicleId: vehicle.id,
+              stops: stopsWith("IV-8831"),
+              basedOn: draft.updatedAt,
+            })
+          ).status
+        ).toBe(200);
+        await withInvoiceFolderA(["IV-8831.pdf"], async () => {
+          useSession(adminSession(f.a));
+          const res = await deploy(req(`/api/trip-drafts/${draft.id}/deploy`, { method: "POST", body: {} }), params({ id: draft.id }));
+          expect(res.status).toBe(200);
+        });
+        const trip = await db().tripSheet.findFirstOrThrow({
+          where: { tenantId: f.a.tenantId, sourceFilename: draft.tripNumber },
+          select: { id: true, driverId: true },
+        });
+        tripId = trip.id;
+        expect(trip.driverId).toBe(chosen.id);
+      } finally {
+        if (tripId) {
+          await db().stop.deleteMany({ where: { tripSheetId: tripId } });
+          await db().tripSheet.delete({ where: { id: tripId } });
+        }
+        await db().tripDraft.deleteMany({ where: { id: draft.id } });
+        await db().vehicle.delete({ where: { id: vehicle.id } });
+        await db().driver.deleteMany({ where: { id: { in: [chosen.id, twin.id] } } });
+      }
+    });
+
+    it("deleting a driver or vehicle a draft chose clears it from the draft", async () => {
+      const { deleteDriver } = await import("@/lib/accounts");
+      const { deleteVehicle } = await import("@/lib/vehicles");
+      const driver = await db().driver.create({ data: { name: "Draft Only Driver", tenantId: f.a.tenantId }, select: { id: true } });
+      const vehicle = await vehicleIn(f.a, "CA 700-555");
+      const draft = await createDraft(f.a);
+      try {
+        expect(
+          (await putDraft(f.a, draft.id, { tripDate: "2026-12-01", driverId: driver.id, vehicleId: vehicle.id, stops: [], basedOn: draft.updatedAt })).status
+        ).toBe(200);
+        expect((await deleteDriver(f.a.tenantId, driver.id)).success).toBe(true);
+        expect((await deleteVehicle(f.a.tenantId, vehicle.id)).success).toBe(true);
+        expect(await db().tripDraft.findUniqueOrThrow({ where: { id: draft.id }, select: { driverId: true, vehicleId: true } })).toEqual({
+          driverId: null,
+          vehicleId: null,
+        });
+      } finally {
+        await db().tripDraft.deleteMany({ where: { id: draft.id } });
+        await db().driver.deleteMany({ where: { id: driver.id } });
+        await db().vehicle.deleteMany({ where: { id: vehicle.id } });
+      }
+    });
+  });
 });

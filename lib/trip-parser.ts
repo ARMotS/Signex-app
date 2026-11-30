@@ -36,7 +36,12 @@ import {
   type InvoiceNoPattern,
 } from "./invoice-number";
 import type { TripCollection, TripStop } from "./trip-data";
-import { findOnCourierSheet, type OnCourierSheetInvoice } from "./invoice-allocation";
+import {
+  findOnCourierSheet,
+  findOnDraft,
+  type OnCourierSheetInvoice,
+  type OnDraftInvoice,
+} from "./invoice-allocation";
 import { fieldForHeader } from "./import-fields";
 import {
   BUILT_IN_TRIP_SHEET,
@@ -156,6 +161,11 @@ export interface ParseResult {
    * neither skipped nor refused. Absent when there are none.
    */
   onCourierSheet?: OnCourierSheetInvoice[];
+  /**
+   * Deliveries a draft manual trip in this scope holds. A warning only, like
+   * onCourierSheet; absent when there are none.
+   */
+  onDraft?: OnDraftInvoice[];
   /** Every row with no matching PDF, across all drivers */
   missingInvoices: MissingInvoice[];
 }
@@ -364,6 +374,33 @@ export async function parseTripSheet(
           : row
       );
 
+    return await buildTripPreview(tenantId, parsedRows);
+  } catch (err) {
+    return emptyResult(
+      `Failed to parse file: ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+}
+
+/**
+ * Rows → the preview: drivers matched by name, invoices and collection
+ * documents matched by filename, stops grouped, and the already-signed,
+ * already-on-a-run and courier checks. Everything after the sheet is read.
+ *
+ * Shared by the Excel routes (through parseTripSheet) and a manual trip's
+ * draft (lib/trip-draft.ts), which turns itself into the same rows — so a
+ * manual trip is matched, grouped, checked and deployed exactly as a sheet
+ * with those rows would be.
+ */
+export async function buildTripPreview(
+  tenantId: string,
+  parsedRows: ParsedRow[],
+  options: {
+    /** A draft previewing itself: its own invoices are not "on a draft". */
+    exceptDraftId?: string;
+  } = {}
+): Promise<ParseResult> {
+  try {
     // 4. Get this scope's existing invoices, collection documents and drivers.
     //    All three are scoped, and the two folder listings go over Graph, so
     //    they are fetched together rather than one after the other.
@@ -628,7 +665,11 @@ export async function parseTripSheet(
     const alreadyOnRun = await detectAlreadyOnRun(tenantId, deliveryInvoiceNumbers);
 
     // 9. Deliveries a courier sheet already holds — a warning, not a skip.
-    const onCourierSheet = await findOnCourierSheet(tenantId, deliveryInvoiceNumbers, pattern);
+    const [onCourierSheet, onDraft] = await Promise.all([
+      findOnCourierSheet(tenantId, deliveryInvoiceNumbers, pattern),
+      // 10. Deliveries a draft manual trip holds — a warning, not a skip.
+      findOnDraft(tenantId, deliveryInvoiceNumbers, pattern, options.exceptDraftId),
+    ]);
 
     return {
       success: true,
@@ -649,6 +690,7 @@ export async function parseTripSheet(
       // Only when there is something to say, as collectionsFolderError: the
       // golden snapshots hold the whole result, and they stay as recorded.
       ...(onCourierSheet.length > 0 ? { onCourierSheet } : {}),
+      ...(onDraft.length > 0 ? { onDraft } : {}),
       missingInvoices,
     };
   } catch (err) {
@@ -809,7 +851,7 @@ async function detectAlreadyOnRun(
  */
 export function collectAlreadyOnRun(
   parseResult: Pick<ParseResult, "alreadyOnRun" | "driverResults">,
-  skipInvoices: Set<string>,
+  skipInvoices: ReadonlySet<string>,
   options: { includeUnassigned?: boolean } = {}
 ): AlreadyOnRunInvoice[] {
   // Only stops this deploy would write: an unassigned row with no driver
@@ -841,7 +883,7 @@ export function alreadyOnRunRefusal(invoices: AlreadyOnRunInvoice[]) {
 
 export function collectMissingInvoices(
   driverResults: MatchResult[],
-  skipInvoices: Set<string>,
+  skipInvoices: ReadonlySet<string>,
   options: { includeUnassigned?: boolean } = {}
 ): MissingInvoice[] {
   const missing: MissingInvoice[] = [];

@@ -844,7 +844,13 @@ export async function deleteDriver(
     if (liveTrips > 0) return liveTripsRefusal(liveTrips);
 
     try {
-      await db.driver.delete({ where: { id } });
+      // A draft manual trip that chose this driver chooses again — in the same
+      // transaction, so a refused delete leaves the drafts as they were.
+      // (Composite FK, RESTRICT: a SET NULL would null tenantId too.)
+      await db.$transaction(async (tx) => {
+        await tx.tripDraft.updateMany({ where: { driverId: id }, data: { driverId: null } });
+        await tx.driver.delete({ where: { id } });
+      });
     } catch (err) {
       if (!(err instanceof Prisma.PrismaClientKnownRequestError) || err.code !== "P2003") throw err;
       // A foreign key kept the row: a run deployed since the count, or

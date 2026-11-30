@@ -315,6 +315,13 @@ export async function saveTripSheet(
     /** The saved import template that read the sheet; absent for the built-in layout. */
     importTemplateId?: string | null;
     mappingSnapshot?: Prisma.InputJsonValue;
+    /** MANUAL for a trip built in Signex; the column's EXCEL default otherwise. */
+    source?: TripSource;
+    /**
+     * A manual trip's vehicle, chosen in the builder. Checked to be this
+     * scope's by the composite FK. Absent, the sheet's REGNO decides.
+     */
+    vehicleId?: string;
   }
 ): Promise<TripSheet> {
   const db = scopedPrisma(tenantId);
@@ -352,7 +359,7 @@ export async function saveTripSheet(
 
   // REGNO stays exactly what the sheet said; when it names one of this scope's
   // vehicles the trip is linked to it as well. Never a warning, never required.
-  const vehicleId = await vehicleIdForRegNo(tenantId, trip.regNo);
+  const vehicleId = trip.vehicleId ?? (await vehicleIdForRegNo(tenantId, trip.regNo));
 
   // The scoped client stamps tenantId on the sheet AND on the nested stops.
   const created = await db.tripSheet.create({
@@ -363,6 +370,7 @@ export async function saveTripSheet(
       regNo: trip.regNo || null,
       vehicleId,
       status,
+      ...(trip.source ? { source: trip.source } : {}),
       importTemplateId: trip.importTemplateId ?? null,
       ...(trip.mappingSnapshot !== undefined ? { mappingSnapshot: trip.mappingSnapshot } : {}),
       stops: {
@@ -946,8 +954,10 @@ export async function completeTripSheet(
     // Move source file to processed/ subfolder — in this scope's own folder or
     // OneDrive connection, never another admin's. This is what backups read as
     // the set of "completed" trip sheets, so a failure here must be visible.
+    // A trip built in Signex has no file — its sourceFilename is its SX number.
+    const hasSourceFile = !!trip.sourceFilename && trip.source !== "MANUAL";
     let archivedFile: string | null = null;
-    if (trip.sourceFilename) {
+    if (hasSourceFile) {
       archivedFile = await moveToProcessed(tenantId, trip.sourceFilename);
       if (!archivedFile) {
         console.warn(
@@ -1091,7 +1101,7 @@ export async function completeTripSheet(
       }${
         settled.removed.length ? `; ${settled.removed.length} settled collection original(s) removed from Pending` : ""
       }; archive ${archive.id})${
-        trip.sourceFilename
+        hasSourceFile
           ? archivedFile
             ? ` — archived ${trip.sourceFilename} to processed/`
             : ` — WARNING: ${trip.sourceFilename} could not be archived to processed/`

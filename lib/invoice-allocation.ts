@@ -12,13 +12,16 @@
  *                    AWAITING_COLLECTION → ON_COURIER_SHEET
  *   CourierTripSheet COLLECTED /
  *                    DELIVERED           → WITH_COURIER      (shown "Completed" on the Courier page)
+ *   TripDraftDelivery                    → ON_DRAFT          (a manual trip being built)
  *   Stop  SIGNED, or a signed copy filed → SIGNED            (the copy outlives the stop)
  *   none of these                        → AVAILABLE
  *
  * A removed stop (RemovedStop: refused at the door, or its PDF deleted) is a
  * deleted row, so its invoice reads AVAILABLE again — today's rule; nothing
- * stops it being deployed again. A draft (session 7, TripDraft) will add an
- * ON_DRAFT state here.
+ * stops it being deployed again. A draft holds its invoices until it is
+ * deployed or deleted (the delivery rows cascade away, which releases them);
+ * the draft being edited passes `exceptDraftId`, so its own picks read as
+ * free to it.
  *
  * Only AVAILABLE is selectable. This is for the screens that offer invoices to
  * choose from (the invoice picker, a manual courier dispatch) and for
@@ -34,12 +37,13 @@ import { normalizeInvoiceNo, type InvoiceNoPattern } from "./invoice-number";
 import { isCourierCompleted } from "./courier-sheet";
 import { WIDE_IN_LIST } from "./invoice-chain";
 
-export type AllocationState = "AVAILABLE" | "ON_RUN" | "ON_COURIER_SHEET" | "WITH_COURIER" | "SIGNED";
+export type AllocationState = "AVAILABLE" | "ON_RUN" | "ON_COURIER_SHEET" | "ON_DRAFT" | "WITH_COURIER" | "SIGNED";
 
 export const ALLOCATION_LABEL: Record<AllocationState, string> = {
   AVAILABLE: "Available",
   ON_RUN: "On a run",
   ON_COURIER_SHEET: "On a courier sheet",
+  ON_DRAFT: "On a draft trip",
   WITH_COURIER: "Sent by courier",
   SIGNED: "Signed",
 };
@@ -51,6 +55,8 @@ export interface AllocationFacts {
   courier: { courierSheetId: string; courierSheetNo: string; status: string }[];
   /** A signed copy is filed (the signed/ folder). */
   signedCopy: boolean;
+  /** Draft manual trips holding it (at most one: the delivery is unique per scope). */
+  drafts?: { draftId: string; tripNumber: string }[];
 }
 
 export interface InvoiceAllocation {
@@ -62,11 +68,14 @@ export interface InvoiceAllocation {
   courierSheet: { id: string; courierSheetNo: string; completed: boolean } | null;
   /** Signed for, by a driver or (once filed) a courier. */
   signed: boolean;
+  /** The draft manual trip holding it. */
+  draft: { id: string; tripNumber: string } | null;
 }
 
 /**
  * The state, in order of what the office can still act on: a run, then an
- * open courier sheet, then a completed one, then a signature.
+ * open courier sheet, then a draft, then a completed courier sheet, then a
+ * signature.
  */
 export function allocationOf(f: AllocationFacts): InvoiceAllocation {
   const live = f.stops.find((s) => s.status !== "SIGNED");
@@ -74,16 +83,19 @@ export function allocationOf(f: AllocationFacts): InvoiceAllocation {
   const doneSheet = f.courier.find((c) => isCourierCompleted(c.status));
   const sheet = openSheet ?? doneSheet;
   const signed = f.signedCopy || f.stops.some((s) => s.status === "SIGNED");
+  const draft = f.drafts?.[0];
 
   const state: AllocationState = live
     ? "ON_RUN"
     : openSheet
       ? "ON_COURIER_SHEET"
-      : doneSheet
-        ? "WITH_COURIER"
-        : signed
-          ? "SIGNED"
-          : "AVAILABLE";
+      : draft
+        ? "ON_DRAFT"
+        : doneSheet
+          ? "WITH_COURIER"
+          : signed
+            ? "SIGNED"
+            : "AVAILABLE";
 
   return {
     state,
@@ -95,6 +107,7 @@ export function allocationOf(f: AllocationFacts): InvoiceAllocation {
       ? { id: sheet.courierSheetId, courierSheetNo: sheet.courierSheetNo, completed: isCourierCompleted(sheet.status) }
       : null,
     signed,
+    draft: draft ? { id: draft.draftId, tripNumber: draft.tripNumber } : null,
   };
 }
 
@@ -155,21 +168,49 @@ async function readStops(tenantId: string, keys: string[]) {
   return by;
 }
 
+async function readDrafts(tenantId: string, keys: string[], exceptDraftId: string | undefined) {
+  const wanted = new Set(keys);
+  const rows = await scopedPrisma(tenantId).tripDraftDelivery.findMany({
+    where: {
+      // A whole folder of keys reads the scope's draft rows (few) instead.
+      ...(keys.length > WIDE_IN_LIST ? {} : { invoiceNoNormalized: { in: keys } }),
+      ...(exceptDraftId ? { draftId: { not: exceptDraftId } } : {}),
+    },
+    select: { invoiceNoNormalized: true, draft: { select: { id: true, tripNumber: true } } },
+  });
+  const by = new Map<string, NonNullable<AllocationFacts["drafts"]>>();
+  for (const r of rows) {
+    if (!wanted.has(r.invoiceNoNormalized)) continue;
+    const list = by.get(r.invoiceNoNormalized) ?? [];
+    list.push({ draftId: r.draft.id, tripNumber: r.draft.tripNumber });
+    by.set(r.invoiceNoNormalized, list);
+  }
+  return by;
+}
+
 /**
- * The allocation of each invoice, by normalized number, in two queries.
+ * The allocation of each invoice, by normalized number, in three queries.
  * `signedKeys` are the numbers with a signed copy filed — the caller has the
  * folder (or its index), as `chainStatuses` is handed `delivered`.
  */
 export async function readInvoiceAllocations(
   tenantId: string,
   keys: string[],
-  opts: { signedKeys?: ReadonlySet<string> } = {}
+  opts: {
+    signedKeys?: ReadonlySet<string>;
+    /** The draft being edited: its own invoices are not held against it. */
+    exceptDraftId?: string;
+  } = {}
 ): Promise<Map<string, InvoiceAllocation>> {
   const wanted = uniqueKeys(keys);
   const result = new Map<string, InvoiceAllocation>();
   if (wanted.length === 0) return result;
 
-  const [stops, courier] = await Promise.all([readStops(tenantId, wanted), readCourierLines(tenantId, wanted)]);
+  const [stops, courier, drafts] = await Promise.all([
+    readStops(tenantId, wanted),
+    readCourierLines(tenantId, wanted),
+    readDrafts(tenantId, wanted, opts.exceptDraftId),
+  ]);
   for (const key of wanted) {
     result.set(
       key,
@@ -177,6 +218,7 @@ export async function readInvoiceAllocations(
         stops: stops.get(key) ?? [],
         courier: courier.get(key) ?? [],
         signedCopy: opts.signedKeys?.has(key) ?? false,
+        drafts: drafts.get(key) ?? [],
       })
     );
   }
@@ -197,6 +239,39 @@ export interface OnCourierSheetInvoice {
   courierSheetNo: string;
   /** The courier driver has signed for it (the Courier page's Completed). */
   completed: boolean;
+}
+
+/**
+ * An invoice on the trip sheet that a draft manual trip in this scope holds
+ * (Trip Sheets → Build trip). A warning on the Excel preview, not a block —
+ * the Excel route's rules stay as they are; the draft's own deploy is what
+ * then refuses it (ALREADY_ON_RUN). `exceptDraftId`: a draft's own preview.
+ */
+export interface OnDraftInvoice {
+  invoiceNumber: string;
+  tripNumber: string;
+}
+
+export async function findOnDraft(
+  tenantId: string,
+  invoiceNumbers: string[],
+  pattern: InvoiceNoPattern,
+  exceptDraftId?: string
+): Promise<OnDraftInvoice[]> {
+  const byKey = new Map<string, string>();
+  for (const n of invoiceNumbers) {
+    const key = normalizeInvoiceNo(n, pattern);
+    if (key && !byKey.has(key)) byKey.set(key, n);
+  }
+  if (byKey.size === 0) return [];
+
+  const drafts = await readDrafts(tenantId, [...byKey.keys()], exceptDraftId);
+  const found: OnDraftInvoice[] = [];
+  for (const [key, invoiceNumber] of byKey) {
+    const held = drafts.get(key)?.[0];
+    if (held) found.push({ invoiceNumber, tripNumber: held.tripNumber });
+  }
+  return found;
 }
 
 export async function findOnCourierSheet(

@@ -3,12 +3,16 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 // The scoped client, as the two readers use it. Each test sets the rows.
 let stopRows: unknown[] = [];
 let courierRows: unknown[] = [];
+let draftRows: unknown[] = [];
 const calls: { model: string; where: unknown }[] = [];
 vi.mock("@/lib/db-scoped", () => ({
   scopedPrisma: () => ({
     stop: { findMany: async (args: { where: unknown }) => (calls.push({ model: "stop", where: args.where }), stopRows) },
     courierTripSheetInvoice: {
       findMany: async (args: { where: unknown }) => (calls.push({ model: "courier", where: args.where }), courierRows),
+    },
+    tripDraftDelivery: {
+      findMany: async (args: { where: unknown }) => (calls.push({ model: "draft", where: args.where }), draftRows),
     },
   }),
 }));
@@ -31,7 +35,20 @@ const sheet = (status: string, courierSheetNo = "200189") => ({ courierSheetId: 
 
 describe("allocationOf", () => {
   it("is available when nothing holds it — the only selectable state", () => {
-    expect(allocationOf(none)).toEqual({ state: "AVAILABLE", selectable: true, run: null, courierSheet: null, signed: false });
+    expect(allocationOf(none)).toEqual({ state: "AVAILABLE", selectable: true, run: null, courierSheet: null, signed: false, draft: null });
+  });
+
+  it("a draft manual trip holds it, after a run and an open courier sheet, before a completed sheet", () => {
+    const drafts = [{ draftId: "d1", tripNumber: "SX-P5-261201-01" }];
+    expect(allocationOf({ ...none, drafts })).toMatchObject({
+      state: "ON_DRAFT",
+      selectable: false,
+      draft: { id: "d1", tripNumber: "SX-P5-261201-01" },
+    });
+    expect(allocationOf({ ...none, drafts, stops: [stop("PENDING")] }).state).toBe("ON_RUN");
+    expect(allocationOf({ ...none, drafts, courier: [sheet("AWAITING_COLLECTION")] }).state).toBe("ON_COURIER_SHEET");
+    expect(allocationOf({ ...none, drafts, courier: [sheet("COLLECTED")] }).state).toBe("ON_DRAFT");
+    expect(allocationOf({ ...none, drafts, signedCopy: true }).state).toBe("ON_DRAFT");
   });
 
   it("a PENDING or IN_PROGRESS stop puts it on a run, named by trip and driver", () => {
@@ -82,6 +99,7 @@ describe("readInvoiceAllocations", () => {
     calls.length = 0;
     stopRows = [];
     courierRows = [];
+    draftRows = [];
   });
 
   it("answers every key asked for, and asks nothing for none", async () => {
@@ -105,7 +123,19 @@ describe("readInvoiceAllocations", () => {
     expect(calls.map((c) => c.where)).toEqual([
       { invoiceNoNormalized: { in: ["1001", "1002", "1003", "1004"] } },
       { invoiceNoNormalized: { in: ["1001", "1002", "1003", "1004"] } },
+      { invoiceNoNormalized: { in: ["1001", "1002", "1003", "1004"] } },
     ]);
+  });
+
+  it("reads drafts holding an invoice, leaving out the draft being edited", async () => {
+    draftRows = [{ invoiceNoNormalized: "1005", draft: { id: "d2", tripNumber: "SX-261201-02" } }];
+    const map = await readInvoiceAllocations("t", ["1005", "1006"], { exceptDraftId: "d1" });
+    expect(map.get("1005")).toMatchObject({ state: "ON_DRAFT", draft: { id: "d2", tripNumber: "SX-261201-02" } });
+    expect(map.get("1006")?.state).toBe("AVAILABLE");
+    expect(calls.find((c) => c.model === "draft")?.where).toEqual({
+      invoiceNoNormalized: { in: ["1005", "1006"] },
+      draftId: { not: "d1" },
+    });
   });
 
   it("reads the scope's rows instead of an IN list for a whole folder, keeping only those asked for", async () => {

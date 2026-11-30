@@ -208,8 +208,14 @@ export async function deleteVehicle(tenantId: string, id: string): Promise<Vehic
   if (live + archived > 0) return inUse;
 
   try {
+    // A draft that chose it chooses again (drafts are not trips) — in the same
+    // transaction, so a refused delete leaves the drafts as they were.
+    // (Composite FK, RESTRICT: a SET NULL would null tenantId too.)
     // deleteMany: a vehicle deleted by someone else meanwhile is a 404, not a throw.
-    const { count } = await db.vehicle.deleteMany({ where: { id } });
+    const count = await db.$transaction(async (tx) => {
+      await tx.tripDraft.updateMany({ where: { vehicleId: id }, data: { vehicleId: null } });
+      return (await tx.vehicle.deleteMany({ where: { id } })).count;
+    });
     if (count === 0) return notFound;
   } catch (err) {
     // A trip linked to it between the count and the delete (RESTRICT FK).

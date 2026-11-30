@@ -55,6 +55,8 @@ export interface PickerInvoice {
   /** What holds it, when something does. */
   run: { tripSheetId: string; tripName: string; driverName: string | null } | null;
   courierSheet: { id: string; courierSheetNo: string; completed: boolean } | null;
+  /** The draft manual trip holding it. */
+  draft: { id: string; tripNumber: string } | null;
   /** Another file in the folder has the same invoice number. */
   duplicate: boolean;
 }
@@ -100,6 +102,7 @@ export function buildPickerRows(
       selectable: state === "AVAILABLE",
       run: a?.run ? { tripSheetId: a.run.tripSheetId, tripName: a.run.tripName, driverName: a.run.driverName } : null,
       courierSheet: a?.courierSheet ?? null,
+      draft: a?.draft ?? null,
       duplicate: !!key && (seen.get(key) ?? 0) > 1,
     };
   });
@@ -171,7 +174,8 @@ export async function readPickerRows(
   tenantId: string,
   files: PickerFile[],
   records: ReadonlyMap<string, InvoiceRecordRow>,
-  pattern: InvoiceNoPattern
+  pattern: InvoiceNoPattern,
+  opts: { exceptDraftId?: string } = {}
 ): Promise<PickerInvoice[]> {
   const keys: string[] = [];
   const signedKeys = new Set<string>();
@@ -181,6 +185,6 @@ export async function readPickerRows(
     keys.push(key);
     if (f.isSigned) signedKeys.add(key);
   }
-  const allocations = await readInvoiceAllocations(tenantId, keys, { signedKeys });
+  const allocations = await readInvoiceAllocations(tenantId, keys, { signedKeys, exceptDraftId: opts.exceptDraftId });
   return buildPickerRows(files, records, allocations, pattern);
 }

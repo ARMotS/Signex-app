@@ -62,6 +62,7 @@ const STATE_TONE: Record<PickerState, Tone> = {
   AVAILABLE: "idle",
   ON_RUN: "amber",
   ON_COURIER_SHEET: "blue",
+  ON_DRAFT: "amber",
   WITH_COURIER: "violet",
   SIGNED: "green",
   NO_NUMBER: "red",
@@ -97,6 +98,7 @@ function heldBy(r: PickerInvoice): string | null {
   if (r.state === "NO_NUMBER") return "Rename the file to its invoice number to use it";
   if (r.run) return [r.run.tripName, r.run.driverName].filter(Boolean).join(" · ");
   if (r.courierSheet) return `Courier sheet ${r.courierSheet.courierSheetNo}`;
+  if (r.draft) return `Draft trip ${r.draft.tripNumber}`;
   return null;
 }
 
@@ -303,9 +305,12 @@ export function InvoicePicker({
   value,
   onChange,
   disabledReason,
+  draftId,
 }: {
   value: PickedInvoice[];
   onChange: (next: PickedInvoice[]) => void;
+  /** The draft trip being built: its own invoices are not shown as held by it. */
+  draftId?: string;
   /** A consumer's own rule on top of availability (a courier dispatch: one customer). */
   disabledReason?: (row: PickerInvoice, picked: PickedInvoice[]) => string | null;
 }) {
@@ -346,9 +351,10 @@ export function InvoicePicker({
       p.set("size", String(size));
       p.set("tzOffset", String(new Date().getTimezoneOffset()));
       for (const n of extra?.names ?? []) p.append("name", n);
+      if (draftId) p.set("draft", draftId);
       return p;
     },
-    [q, from, to, showAll, page, size]
+    [q, from, to, showAll, page, size, draftId]
   );
 
   // Loading = the list shown does not answer the request in force. Derived,
@@ -630,6 +636,7 @@ export default function InvoicePickerDialog({
   confirmLabel = (n: number) => `Add ${n} invoice${n === 1 ? "" : "s"}`,
   initial = [],
   disabledReason,
+  draftId,
   onCancel,
   onConfirm,
 }: {
@@ -639,6 +646,7 @@ export default function InvoicePickerDialog({
   /** Already picked (reopening the picker keeps them). */
   initial?: PickedInvoice[];
   disabledReason?: (row: PickerInvoice, picked: PickedInvoice[]) => string | null;
+  draftId?: string;
   onCancel: () => void;
   onConfirm: (picked: PickedInvoice[]) => void;
 }) {
@@ -683,7 +691,7 @@ export default function InvoicePickerDialog({
         </div>
 
         <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-4">
-          <InvoicePicker value={picked} onChange={setPicked} disabledReason={disabledReason} />
+          <InvoicePicker value={picked} onChange={setPicked} disabledReason={disabledReason} draftId={draftId} />
         </div>
 
         <div className="border-t border-ink-border bg-ink-surface/50 px-4 sm:px-6 py-3 space-y-2">
