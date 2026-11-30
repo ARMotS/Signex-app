@@ -38,7 +38,10 @@ export const GET = withAuth(async (request: NextRequest) => {
   // shown as fact, with every total wrong.
   let listing: Awaited<ReturnType<typeof readInvoiceFolderListing>>;
   try {
-    listing = await readInvoiceFolderListing(ctx.tenantId, startedAt, { background: !live });
+    // Opening the tab (and Sync) asks OneDrive what changed first, so the list
+    // is current the moment it opens; a live reload follows a look that has
+    // just run, so it reads the index as it is.
+    listing = await readInvoiceFolderListing(ctx.tenantId, startedAt, { background: !live, fresh: !live });
   } catch (err) {
     if (err instanceof InvoiceFolderUnreadable) {
       return NextResponse.json({ error: err.message, code: "FOLDER_UNREADABLE" }, { status: 502 });

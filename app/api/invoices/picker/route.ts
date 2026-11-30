@@ -34,7 +34,10 @@ export const GET = withAuth(async (request: NextRequest) => {
   const params = request.nextUrl.searchParams;
   let listing: Awaited<ReturnType<typeof readInvoiceFolderListing>>;
   try {
-    listing = await readInvoiceFolderListing(ctx.tenantId, startedAt);
+    // fresh: a trip is being built from this list, so a PDF the accounting
+    // software saved a moment ago must be in it now, not after the next
+    // automatic look (lib/invoice-folder-listing.ts, checkFolderBeforeRead).
+    listing = await readInvoiceFolderListing(ctx.tenantId, startedAt, { fresh: true });
   } catch (err) {
     if (err instanceof InvoiceFolderUnreadable) {
       return NextResponse.json({ error: err.message, code: "FOLDER_UNREADABLE" }, { status: 502 });
