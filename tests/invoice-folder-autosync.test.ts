@@ -12,6 +12,7 @@ vi.mock("@/lib/invoice-registry", () => ({ fillInvoiceHeaders: vi.fn(async () =>
 
 import {
   AUTO_HEADER_DEADLINE_MS,
+  AUTO_HEADER_STOP_MS,
   AUTO_SCHEDULE_MS,
   FIRST_PASS_BUDGET_MS,
   INVOICE_AUTO_LOOK_MS,
@@ -88,8 +89,14 @@ describe("the three stages", () => {
     await catchUpInvoiceFolder("scope-x", 5_000);
     expect(registerListedInvoices).toHaveBeenCalledWith("scope-x", files, null, { readHeaders: false });
     // No read is started after the deadline, counted from the poll, well inside its 60 s.
-    expect(fillInvoiceHeaders).toHaveBeenCalledWith("scope-x", { limit: expect.any(Number), deadline: 5_000 + AUTO_HEADER_DEADLINE_MS });
+    // …and any still running is abandoned (its attempt handed back) before the 60 s limit.
+    expect(fillInvoiceHeaders).toHaveBeenCalledWith("scope-x", {
+      limit: expect.any(Number),
+      deadline: 5_000 + AUTO_HEADER_DEADLINE_MS,
+      stopBy: 5_000 + AUTO_HEADER_STOP_MS,
+    });
     expect(AUTO_HEADER_DEADLINE_MS).toBeLessThanOrEqual(30_000);
+    expect(AUTO_HEADER_STOP_MS).toBeLessThan(60_000);
 
   });
 
