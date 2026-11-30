@@ -92,6 +92,41 @@ describe("sorting and paging", () => {
     expect(nos(applyFilter(rows, state({ sort: "customer" }), acc))[0]).toBe("IV-900101");
   });
 
+  it("gives the same order however the rows arrive, undated last both ways", () => {
+    const mixed: Row[] = [
+      { no: "IV-1", normalized: "1", date: null, status: "DELIVERED", customer: "B" },
+      { no: "IV-2", normalized: "2", date: "2026-10-02", status: "DELIVERED", customer: null },
+      { no: "IV-3", normalized: "3", date: null, status: "EXCEPTION", customer: "a" },
+      { no: "IV-4", normalized: "4", date: "2026-10-02", status: "AWAITING_CREDIT", customer: "C" },
+      { no: "IV-5", normalized: "5", date: "2026-09-30T23:00:00.000Z", status: "DELIVERED", customer: "b" },
+    ];
+    const orders = (sort: FilterState["sort"]) => {
+      const seen = new Set<string>();
+      for (let i = 0; i < mixed.length; i++) {
+        const rotated = [...mixed.slice(i), ...mixed.slice(0, i)];
+        seen.add(nos(applyFilter(rotated, state({ sort }), acc)).join(","));
+        seen.add(nos(applyFilter([...rotated].reverse(), state({ sort }), acc)).join(","));
+      }
+      return [...seen];
+    };
+    expect(orders("date_desc")).toEqual(["IV-4,IV-2,IV-5,IV-3,IV-1"]);
+    expect(orders("date_asc")).toEqual(["IV-5,IV-2,IV-4,IV-1,IV-3"]);
+    // Blank customer last; case ignored; same customer newest first.
+    expect(orders("customer")).toEqual(["IV-3,IV-5,IV-1,IV-4,IV-2"]);
+    expect(orders("status")).toHaveLength(1);
+  });
+
+  it("sorts numbers numerically and statuses in lifecycle order", () => {
+    const numbered: FilterAccessors<Row> = { ...acc, number: (r) => r.normalized };
+    // By the bare number: 1047 < 130522 < 900101, whatever the prefixes.
+    expect(nos(applyFilter(rows, state({ sort: "number" }), numbered))).toEqual(["INV-2026-1047", "IV-130522", "IV-900101"]);
+    const order = ["DELIVERED", "AWAITING_CREDIT"];
+    const ranked: FilterAccessors<Row> = { ...acc, statusRank: (r) => order.indexOf(r.status) };
+    expect(nos(applyFilter(rows, state({ sort: "status" }), ranked))).toEqual(["INV-2026-1047", "IV-900101", "IV-130522"]);
+    // Without a rank, by status code (the old behaviour, kept for other tabs).
+    expect(nos(applyFilter(rows, state({ sort: "status" }), acc))[0]).toBe("IV-130522");
+  });
+
   it("pages with an opaque cursor", () => {
     const many = Array.from({ length: 30 }, (_, i) => i);
     const first = pageOf(many, null);

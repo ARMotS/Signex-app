@@ -7,6 +7,7 @@ import RecordFilterBar, { Highlight, type FilterBarConfig } from "@/components/a
 import { DocChip, StatusBadge } from "@/components/ui/Chips";
 import { applyFilter, toCsv, type FilterAccessors, type FilterState } from "@/lib/record-filter";
 import { useRecordFilters } from "@/hooks/useRecordFilters";
+import { useLiveSync } from "@/hooks/useLiveSync";
 import Pager from "@/components/ui/Pager";
 
 interface InvoiceFile {
@@ -15,6 +16,8 @@ interface InvoiceFile {
   sizeBytes: number;
   lastModified: string;
   invoiceNumber: string;
+  /** Digits only, under the branch's pattern — what sorting by number uses. Absent from an older server. */
+  invoiceNoNormalized?: string;
   isSigned: boolean;
   signedAt?: string;
   /** The invoice registry row behind this file — what a hand correction edits. */
@@ -59,20 +62,29 @@ const CHAIN_OPTIONS = [
 /** Past delivered, every chain status means a credit collection hangs off the invoice. */
 const NO_COLLECTION = new Set(["NOT_DELIVERED", "DELIVERED"]);
 
+/** The chain in the order work moves along it — the Status sort. */
+const CHAIN_RANK = new Map(CHAIN_OPTIONS.map((o, i) => [o.value, i]));
+
 /**
  * The Invoices tab runs the shared filter rulebook in the browser, not on the
- * server: its list is the invoice folder, listed over Microsoft Graph on every
- * request, so a round trip per filter change would re-list the folder each
- * time. The whole listing already arrives in one response.
+ * server: the whole listing (the folder index, lib/invoice-index.ts) already
+ * arrives in one response, so a round trip per filter change would only send
+ * it again.
  */
 const INVOICE_FILTER: FilterAccessors<InvoiceFile> = {
   search: (inv) => [inv.invoiceNumber, inv.filename, inv.name, inv.customerName, inv.pdfCustomerName, formatInvoiceDate(inv.invoiceDate)],
   date: (inv) => inv.invoiceDate,
   status: (inv) => inv.chainStatus ?? "NOT_DELIVERED",
+  statusRank: (inv) => CHAIN_RANK.get(inv.chainStatus ?? "NOT_DELIVERED") ?? CHAIN_OPTIONS.length,
   customer: (inv) => inv.customerName,
   flag: (inv) => !!inv.chainStatus && !NO_COLLECTION.has(inv.chainStatus),
-  number: (inv) => inv.invoiceNumber,
+  // The bare number, so "IV-365" sorts before "INV-1010" by number, not by
+  // prefix. The filename breaks ties between copies (IV-365-4, IV-365-5).
+  number: (inv) => `${inv.invoiceNoNormalized || inv.invoiceNumber} ${inv.filename}`,
 };
+
+/** The filters with no date range — what a range would otherwise let through. */
+const withoutDates = (f: FilterState): FilterState => ({ ...f, preset: "", from: "", to: "" });
 
 /** DD/MM/YYYY, as the trip sheets write it. */
 function formatInvoiceDate(iso: string | null): string {
@@ -206,6 +218,28 @@ export default function InvoicesPage() {
     { name: string; ok: boolean; message: string }[]
   >([]);
 
+  // Live updates (see useLiveSync below).
+  //   lastStamp  — the stamp the list on screen was built from. Moves ONLY on
+  //                a load that answered (adoptStamp), never on a poll, so a
+  //                reload that fails leaves it behind and is tried again.
+  //   earlyStamp — what the poll answered before any load had, compared when
+  //                one lands.
+  //   loadedOnce — a load has answered, with or without a stamp.
+  const lastStamp = useRef<string | null>(null);
+  const earlyStamp = useRef<string | null>(null);
+  const loadedOnce = useRef(false);
+  const reloadLive = useRef<() => void>(() => {});
+  const adoptStamp = useCallback((json: { stamp?: unknown }) => {
+    loadedOnce.current = true;
+    // A load whose stamp could not be read keeps the one before: dropping it
+    // would leave nothing to compare with, and live updates off for the tab.
+    if (typeof json.stamp === "string") lastStamp.current = json.stamp;
+    const early = earlyStamp.current;
+    earlyStamp.current = null;
+    // At most one extra reload: earlyStamp is cleared, so this cannot repeat.
+    if (early && early !== lastStamp.current) reloadLive.current();
+  }, []);
+
   const fetchInvoices = useCallback(() => {
     setLoading(true);
     fetch("/api/invoices")
@@ -218,21 +252,69 @@ export default function InvoicesPage() {
           setData(json);
           setError(null);
           setErrorCode(null);
+          adoptStamp(json);
         }
       })
       .catch(() => setError("Failed to connect to server"))
       .finally(() => setLoading(false));
-  }, []);
+  }, [adoptStamp]);
 
-  /** Reload without the spinner — the follow-up after a background folder look. */
-  const refreshQuietly = useCallback(() => {
-    fetch("/api/invoices")
-      .then((res) => res.json())
-      .then((json) => {
-        if (!json.error) setData(json);
-      })
-      .catch(() => {});
-  }, []);
+  /**
+   * Reload without the spinner — the follow-up after a background folder
+   * look. `live`: the poll's topic moved, so ask for no background work (the
+   * automatic look that moved it has just run; see app/api/invoices/route.ts).
+   */
+  const refreshQuietly = useCallback(
+    (live = false): Promise<boolean> =>
+      fetch(live ? "/api/invoices?live=1" : "/api/invoices")
+        .then((res) => res.json())
+        .then((json) => {
+          if (json.error) return false;
+          setData(json);
+          adoptStamp(json);
+          return true;
+        })
+        .catch(() => false),
+    [adoptStamp]
+  );
+
+  // One live reload at a time. A poll that answers while one is in flight is
+  // remembered and checked once it lands; a reload that fails is tried again
+  // in 30 s (and on the next poll, since lastStamp did not move).
+  const liveInFlight = useRef(false);
+  const liveAgain = useRef(false);
+  const latestTopicStamp = useRef<string | null>(null);
+  const liveRetry = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    const run = () => {
+      if (liveInFlight.current) {
+        liveAgain.current = true;
+        return;
+      }
+      liveInFlight.current = true;
+      void refreshQuietly(true).then((ok) => {
+        liveInFlight.current = false;
+        if (!ok) {
+          liveRetry.current ??= setTimeout(() => {
+            liveRetry.current = null;
+            run();
+          }, 30_000);
+          return;
+        }
+        // Only when a poll answered during the reload, and only once per such
+        // answer — so a stamp older than the reload's own cannot loop.
+        if (liveAgain.current) {
+          liveAgain.current = false;
+          if (latestTopicStamp.current && latestTopicStamp.current !== lastStamp.current) run();
+        }
+      });
+    };
+    reloadLive.current = run;
+    return () => {
+      if (liveRetry.current) clearTimeout(liveRetry.current);
+      liveRetry.current = null;
+    };
+  }, [refreshQuietly]);
 
   const indexState = data?.index?.state;
   const syncInvoices = useCallback(() => {
@@ -256,11 +338,43 @@ export default function InvoicesPage() {
           setData(json);
           setErrorCode(null);
           setSelectedInvoices(new Set());
+          adoptStamp(json);
         }
       })
       .catch(() => setError("Failed to connect to server"))
       .finally(() => setSyncing(false));
-  }, [indexState]);
+  }, [indexState, adoptStamp]);
+
+  // While the tab is open the folder is looked at every couple of minutes
+  // (lib/invoice-folder-autosync.ts, scheduled by the office's /api/sync
+  // poll). The poll's `invoices` topic says when the list changed — a PDF
+  // added, removed or signed, a date read, a collection or credit note — and
+  // only then is it reloaded; otherwise just the "Checked …" line moves.
+  // Each answer is compared with the stamp the list on screen came with, so a
+  // change landing between this page's load and the first poll (the header
+  // reads the load scheduled) still reloads it.
+  useLiveSync(
+    (value) => {
+      const topic = value as { stamp?: string; checkedAt?: string | null; error?: string | null } | undefined;
+      if (!topic || typeof topic.stamp !== "string") return;
+      latestTopicStamp.current = topic.stamp;
+      if (!loadedOnce.current) {
+        // No load has answered yet: compared when one does.
+        earlyStamp.current = topic.stamp;
+        return;
+      }
+      if (topic.stamp !== lastStamp.current) {
+        reloadLive.current();
+        return;
+      }
+      setData((prev) =>
+        prev?.index?.state === "ready"
+          ? { ...prev, index: { ...prev.index, syncedAt: topic.checkedAt ?? prev.index.syncedAt, error: topic.error ?? null } }
+          : prev
+      );
+    },
+    { topic: "invoices" }
+  );
 
   // Opening the tab answers from the index and starts a look at the folder
   // after the response. When the index was more than a minute old, reload
@@ -271,7 +385,7 @@ export default function InvoicesPage() {
     const synced = data.index.syncedAt ? Date.parse(data.index.syncedAt) : NaN;
     if (Number.isFinite(synced) && Date.now() - synced < 60_000) return;
     followedUp.current = true;
-    const timer = setTimeout(refreshQuietly, 8_000);
+    const timer = setTimeout(() => void refreshQuietly(), 8_000);
     return () => clearTimeout(timer);
   }, [data, refreshQuietly]);
 
@@ -344,6 +458,14 @@ export default function InvoicesPage() {
 
   const filteredInvoices = useMemo(() => applyFilter(statusFiltered, filters, INVOICE_FILTER), [statusFiltered, filters]);
   const filtersOn = filteredInvoices.length !== statusFiltered.length;
+  // An invoice whose date has not been read off its PDF yet cannot be placed
+  // in a date range, so a range leaves it out. Say how many, or a report
+  // for "this month" reads short with nothing to show why.
+  const dateRangeOn = !!(filters.preset || filters.from || filters.to);
+  const undatedLeftOut = useMemo(
+    () => (dateRangeOn ? applyFilter(statusFiltered, withoutDates(filters), INVOICE_FILTER).filter((i) => !i.invoiceDate).length : 0),
+    [dateRangeOn, statusFiltered, filters]
+  );
   const customers = useMemo(
     () => [...new Set((data?.invoices ?? []).map((i) => i.customerName).filter((c): c is string => !!c))].sort((a, b) => a.localeCompare(b)),
     [data]
@@ -689,14 +811,22 @@ export default function InvoicesPage() {
           a query that matches nothing would otherwise take its own clear
           button off the page with it. */}
       {!loading && !error && data && data.count > 0 && (
-        <div className="mb-4">
-          <RecordFilterBar
-            state={filters}
-            onChange={setFilters}
-            config={barConfig}
-            total={filteredInvoices.length}
-            onExport={exportCsv}
-          />
+        <RecordFilterBar
+          state={filters}
+          onChange={setFilters}
+          config={barConfig}
+          total={filteredInvoices.length}
+          onExport={exportCsv}
+        />
+      )}
+
+      {!loading && !error && undatedLeftOut > 0 && (
+        <div className="flex items-start gap-2 mb-4 px-4 py-2.5 bg-ink-amber-dim border border-ink-amber/20 rounded">
+          <p className="text-xs font-mono text-ink-amber flex-1">
+            {undatedLeftOut} invoice{undatedLeftOut === 1 ? " has" : "s have"} no invoice date yet, so{" "}
+            {undatedLeftOut === 1 ? "it is" : "they are"} not counted in this date range. Dates are read from the PDFs in the
+            background; one that cannot be read can be dated by hand with Edit.
+          </p>
         </div>
       )}
 

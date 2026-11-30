@@ -157,7 +157,21 @@ const MAX_HEADER_ATTEMPTS = 3;
  */
 export async function fillInvoiceHeaders(
   tenantId: string,
-  { ids, limit = 20 }: { ids?: string[]; limit?: number } = {}
+  {
+    ids,
+    limit = 20,
+    deadline,
+  }: {
+    ids?: string[];
+    limit?: number;
+    /**
+     * Epoch ms after which no further invoice is claimed. A claim spends one
+     * of an invoice's few attempts, so a function killed at its time limit
+     * mid-read would spend it and record nothing: stop starting reads well
+     * before the limit, and let the ones in flight finish.
+     */
+    deadline?: number;
+  } = {}
 ): Promise<{ read: number; failed: number }> {
   const db = scopedPrisma(tenantId);
   const candidates = await db.invoice.findMany({
@@ -177,6 +191,7 @@ export async function fillInvoiceHeaders(
   await mapWithConcurrency(
     candidates,
     async (inv) => {
+      if (deadline !== undefined && Date.now() >= deadline) return; // left for the next look, unspent
       const claim = await db.invoice.updateMany({
         where: { id: inv.id, headerSource: null, headerAttempts: inv.headerAttempts },
         data: { headerAttempts: { increment: 1 } },

@@ -139,3 +139,126 @@ export async function buildSyncCursor(
     collections: collections.count,
   };
 }
+
+/**
+ * The Invoices tab's topic (`?watch=invoices` on /api/sync): what its list is
+ * built from, so the tab reloads when — and only when — that moves.
+ *
+ *   - the invoice folder index (a PDF added, removed or signed — Signex's own
+ *     writes are recorded the moment they succeed);
+ *   - the invoice registry (a date or customer read off a PDF, a correction);
+ *   - collections and credit notes (where each invoice's chain stands);
+ *   - courier sheets (an invoice's Courier chip and delivery method).
+ *
+ * `checkedAt` / `error` say when the folder was last looked at. They change on
+ * every automatic look without the list changing, so the page updates its
+ * "Checked …" line from them and reloads only when `stamp` moves.
+ *
+ * Office only, and only for the tab watching it: nothing else pays for these
+ * aggregates, and a new PDF wakes no other page.
+ */
+export interface InvoicesTopic {
+  stamp: string;
+  checkedAt: string | null;
+  error: string | null;
+}
+
+/**
+ * Built ONLY from what the list shows, never from updatedAt on Invoice,
+ * Collection or CreditNote: those move on housekeeping that changes nothing on
+ * screen — a header read claiming an invoice (headerAttempts), a collection
+ * sheet check (sheetCheckedAt), the credit-note look re-checking live notes.
+ * A stamp that moved with them reloaded the tab on nearly every poll, and each
+ * reload asked for more header reads, which moved it again.
+ *
+ * So: counts of the fields the list renders (a date read, a customer named, a
+ * PDF attached or detached), the decisions that set a chain status, quantity
+ * SUMS (a corrected count changes no count), and updatedAt only on invoices
+ * whose header is already read — no claim touches those (a read claims only
+ * unread rows), so it moves for what does: a customer renamed by a later
+ * trip sheet, a hand correction.
+ */
+export async function buildInvoicesTopic(tenantId: string): Promise<InvoicesTopic> {
+  const db = scopedPrisma(tenantId);
+  const account = await db.cloudAccount.findFirst({
+    where: { provider: "onedrive" },
+    select: {
+      invoiceFolderItemId: true,
+      invoiceSignedFolderId: true,
+      invoiceIndexFolderId: true,
+      invoiceIndexSyncedAt: true,
+      invoiceIndexError: true,
+      invoiceIndexReadyAt: true,
+    },
+  });
+  // The index counts only once its first pass is complete — until then the
+  // tab lists the folder itself, and every page of the pass would reload it
+  // (a full Graph listing each time). Then only the two folders the tab
+  // shows: the index also keeps PDFs in other subfolders (processed/ …).
+  const ready =
+    !!account?.invoiceFolderItemId &&
+    !!account.invoiceIndexReadyAt &&
+    account.invoiceIndexFolderId === account.invoiceFolderItemId;
+  const shown = ready
+    ? [account!.invoiceFolderItemId, account!.invoiceSignedFolderId].filter((id): id is string => !!id)
+    : [];
+  const [files, invoices, readRows, collections, collectionLines, collectionStates, credits, creditStates, creditLinks, courierLines, courierStates] = await Promise.all([
+    // Index rows change only when OneDrive (or Signex's own write) changed a file.
+    shown.length
+      ? db.invoiceFolderFile.aggregate({ where: { parentId: { in: shown } }, _max: { updatedAt: true }, _count: true })
+      : { _max: { updatedAt: null }, _count: 0 },
+    db.invoice.aggregate({
+      _count: {
+        _all: true,
+        pdfFilename: true,
+        invoiceDate: true,
+        customerName: true,
+        deliverToName: true,
+        billToName: true,
+        headerSource: true,
+        headerError: true,
+      },
+    }),
+    db.invoice.aggregate({ where: { headerSource: { not: null } }, _max: { updatedAt: true }, _count: true }),
+    db.collection.aggregate({
+      _count: { _all: true, invoiceId: true },
+      _sum: { collectedQty: true },
+      _max: { collectedAt: true, creditReviewedAt: true },
+    }),
+    db.collectionLine.aggregate({ _count: true, _sum: { qtyCollected: true } }),
+    db.collection.groupBy({ by: ["status", "creditReview"], _count: true }),
+    db.creditNote.aggregate({
+      _count: { _all: true, invoiceId: true },
+      _max: { signedAt: true, rejectedAt: true, createdAt: true },
+    }),
+    db.creditNote.groupBy({ by: ["status"], _count: true }),
+    // Which collections a note credits (AUTO / MANUAL / EXCLUDED) sets the chain too.
+    db.creditNoteCollection.groupBy({ by: ["source"], _count: true }),
+    db.courierTripSheetInvoice.aggregate({ _count: true, _max: { createdAt: true } }),
+    db.courierTripSheet.groupBy({ by: ["status"], _count: true }),
+  ]);
+  const t = (d: Date | null | undefined) => (d ? d.getTime() : 0);
+  const counts = (c: Record<string, number>) => Object.keys(c).sort().map((k) => c[k]).join(".");
+  const groups = (rows: { _count: number }[], key: (r: never) => string) =>
+    rows.map((r) => `${key(r as never)}:${r._count}`).sort().join(",");
+  const stamp = [
+    `${t(files._max.updatedAt)}.${files._count}`,
+    counts(invoices._count),
+    `${t(readRows._max.updatedAt)}.${readRows._count}`,
+    `${counts(collections._count)}.${collections._sum.collectedQty ?? 0}.${t(collections._max.collectedAt)}.${t(collections._max.creditReviewedAt)}`,
+    `${collectionLines._count}.${collectionLines._sum.qtyCollected ?? 0}`,
+    groups(collectionStates, (r: { status: string; creditReview: string | null }) => `${r.status}/${r.creditReview ?? ""}`),
+    `${counts(credits._count)}.${t(credits._max.signedAt)}.${t(credits._max.rejectedAt)}.${t(credits._max.createdAt)}`,
+    groups(creditStates, (r: { status: string }) => r.status),
+    groups(creditLinks, (r: { source: string }) => r.source),
+    `${courierLines._count}.${t(courierLines._max.createdAt)}`,
+    groups(courierStates, (r: { status: string }) => r.status),
+    // The first pass completing switches the tab from the folder listing to the index.
+    ready ? 1 : 0,
+  ].join("|");
+  return {
+    stamp,
+    checkedAt: account?.invoiceIndexSyncedAt?.toISOString() ?? null,
+    error: account?.invoiceIndexError ?? null,
+  };
+}

@@ -39,7 +39,16 @@ export interface InvoiceFolderListing {
  * The invoice folder's files. `startedAt` is when the request began: what is
  * left of a 60s function after the listing is the index catch-up's budget.
  */
-export async function readInvoiceFolderListing(tenantId: string, startedAt = Date.now()): Promise<InvoiceFolderListing> {
+export async function readInvoiceFolderListing(
+  tenantId: string,
+  startedAt = Date.now(),
+  /**
+   * false: schedule no look at the folder after the response. The Invoices
+   * tab's automatic reload passes it — the look that moved its stamp has
+   * just run (lib/invoice-folder-autosync.ts).
+   */
+  { background = true }: { background?: boolean } = {}
+): Promise<InvoiceFolderListing> {
   const cloudStatus = await getCloudAccountStatus(tenantId);
   const isOneDrive = !!cloudStatus?.invoiceFolderItemId;
 
@@ -67,7 +76,7 @@ export async function readInvoiceFolderListing(tenantId: string, startedAt = Dat
   // Catch up with the folder after the response: usually one small request,
   // the whole first pass on a branch that has none yet. Progress is saved
   // page by page.
-  if (isOneDrive) {
+  if (isOneDrive && background) {
     scheduleInvoiceIndexSync(tenantId, Math.max(10_000, 50_000 - (Date.now() - startedAt)));
   }
 
