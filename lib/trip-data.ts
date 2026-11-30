@@ -1991,13 +1991,21 @@ export async function renormalizeInvoiceNumbers(
   tenantId: string,
   pattern: InvoiceNoPattern,
   { apply = true }: { apply?: boolean } = {}
-): Promise<{ stops: number; collections: number; invoices: number; invoiceConflicts: number }> {
+): Promise<{
+  stops: number;
+  collections: number;
+  invoices: number;
+  invoiceConflicts: number;
+  draftDeliveries: number;
+  draftConflicts: number;
+}> {
   const db = scopedPrisma(tenantId);
 
-  const [stops, collections, invoices] = await Promise.all([
+  const [stops, collections, invoices, draftDeliveries] = await Promise.all([
     db.stop.findMany({ select: { invoiceNumber: true, invoiceNoNormalized: true } }),
     db.collection.findMany({ select: { originalInvoiceNo: true, invoiceNoNormalized: true } }),
     db.invoice.findMany({ select: { id: true, invoiceNo: true, invoiceNoNormalized: true } }),
+    db.tripDraftDelivery.findMany({ select: { id: true, invoiceNo: true, invoiceNoNormalized: true } }),
   ]);
 
   // The invoice registry is keyed on the normalized number, so a new pattern
@@ -2067,10 +2075,40 @@ export async function renormalizeInvoiceNumbers(
     );
   }
 
+  // A draft's delivery number is its HOLD (unique per scope) and what the
+  // picker and the Excel preview look up, so it must follow the pattern too.
+  // By row id, like the registry: a new pattern can make two drafts' invoices
+  // one number, and that clash is left as it is and counted — the draft
+  // deploy's own re-parse still checks every invoice.
+  const draftChanges = draftDeliveries
+    .map((d) => ({ ...d, next: normalizeInvoiceNo(d.invoiceNo, pattern) }))
+    .filter((d) => d.next && d.next !== d.invoiceNoNormalized);
+  let draftConflicts = 0;
+  if (apply) {
+    await mapWithConcurrency(
+      draftChanges,
+      async (d) => {
+        try {
+          await db.tripDraftDelivery.update({ where: { id: d.id }, data: { invoiceNoNormalized: d.next } });
+        } catch (err) {
+          if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
+            draftConflicts++;
+          } else if (!(err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2025")) {
+            // P2025: the draft was saved or deployed meanwhile — its rows are new.
+            throw err;
+          }
+        }
+      },
+      4
+    );
+  }
+
   return {
     stops: stopChanges.count,
     collections: collectionChanges.count,
     invoices: invoiceChanges.length - invoiceConflicts,
     invoiceConflicts,
+    draftDeliveries: draftChanges.length - draftConflicts,
+    draftConflicts,
   };
 }

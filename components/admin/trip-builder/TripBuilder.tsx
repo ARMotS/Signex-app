@@ -70,14 +70,21 @@ interface VehicleOption {
 let uidCounter = 0;
 const nextUid = () => `s${++uidCounter}`;
 
-function fromView(v: DraftView): LocalDraft {
+/**
+ * The server's draft as the builder holds it. With `prev` (the builder's own
+ * copy, after its own save): stops keep their uid — the React key — so the
+ * input being typed in is not rebuilt and does not lose focus, and a name
+ * that differs only by the spaces the server trims keeps what was typed.
+ */
+function fromView(v: DraftView, prev?: LocalDraft | null): LocalDraft {
+  const same = prev && prev.stops.length === v.stops.length ? prev.stops : null;
   return {
     tripDate: v.tripDate,
     driverId: v.driverId,
     vehicleId: v.vehicleId,
-    stops: v.stops.map((s) => ({
-      uid: nextUid(),
-      customerName: s.customerName,
+    stops: v.stops.map((s, i) => ({
+      uid: same ? same[i].uid : nextUid(),
+      customerName: same && same[i].customerName.trim() === s.customerName ? same[i].customerName : s.customerName,
       deliveries: s.deliveries.map((d) => ({
         key: d.invoiceNoNormalized,
         invoiceNo: d.invoiceNo,
@@ -171,7 +178,10 @@ export default function TripBuilder({ draftId }: { draftId: string }) {
   // ─── Saving ───────────────────────────────────────────────────────────
 
   const save = useCallback(async (): Promise<boolean> => {
-    if (saving.current) await saving.current;
+    // One save at a time. A loop, not one await: two callers waiting on the
+    // same save would otherwise both send, with the same basedOn, and the
+    // second be refused as if a colleague had changed the draft.
+    while (saving.current) await saving.current;
     const current = localRef.current;
     const base = draftRef.current;
     if (!current || !base) return false;
@@ -192,8 +202,9 @@ export default function TripBuilder({ draftId }: { draftId: string }) {
           draftRef.current = json.draft;
           savedVersion.current = sending;
           if (version.current === sending) {
-            // Nothing typed since: take the server's view (allocations, record ids).
-            setLocal(fromView(json.draft));
+            // Nothing typed since: take the server's view (allocations, record
+            // ids), keeping the stops' keys so no input is rebuilt mid-typing.
+            setLocal((prev) => fromView(json.draft, prev));
             setSaveState("saved");
           } else {
             setSaveState("dirty");
@@ -232,7 +243,8 @@ export default function TripBuilder({ draftId }: { draftId: string }) {
     })();
     saving.current = run;
     const ok = await run;
-    saving.current = null;
+    // Only our own: a waiter may already have started the next save.
+    if (saving.current === run) saving.current = null;
     return ok;
   }, [draftId]);
 

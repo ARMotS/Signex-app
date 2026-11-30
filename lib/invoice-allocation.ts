@@ -85,16 +85,19 @@ export function allocationOf(f: AllocationFacts): InvoiceAllocation {
   const signed = f.signedCopy || f.stops.some((s) => s.status === "SIGNED");
   const draft = f.drafts?.[0];
 
+  // A draft ranks last: it holds an invoice until it is deployed or deleted,
+  // even after the invoice has gone out another way (a sheet deploy only
+  // warns), and "Signed" / "With courier" is then what is true.
   const state: AllocationState = live
     ? "ON_RUN"
     : openSheet
       ? "ON_COURIER_SHEET"
-      : draft
-        ? "ON_DRAFT"
-        : doneSheet
-          ? "WITH_COURIER"
-          : signed
-            ? "SIGNED"
+      : doneSheet
+        ? "WITH_COURIER"
+        : signed
+          ? "SIGNED"
+          : draft
+            ? "ON_DRAFT"
             : "AVAILABLE";
 
   return {

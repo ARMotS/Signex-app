@@ -38,7 +38,7 @@ describe("allocationOf", () => {
     expect(allocationOf(none)).toEqual({ state: "AVAILABLE", selectable: true, run: null, courierSheet: null, signed: false, draft: null });
   });
 
-  it("a draft manual trip holds it, after a run and an open courier sheet, before a completed sheet", () => {
+  it("a draft manual trip holds it, but whatever else is true of the invoice ranks first", () => {
     const drafts = [{ draftId: "d1", tripNumber: "SX-P5-261201-01" }];
     expect(allocationOf({ ...none, drafts })).toMatchObject({
       state: "ON_DRAFT",
@@ -47,8 +47,13 @@ describe("allocationOf", () => {
     });
     expect(allocationOf({ ...none, drafts, stops: [stop("PENDING")] }).state).toBe("ON_RUN");
     expect(allocationOf({ ...none, drafts, courier: [sheet("AWAITING_COLLECTION")] }).state).toBe("ON_COURIER_SHEET");
-    expect(allocationOf({ ...none, drafts, courier: [sheet("COLLECTED")] }).state).toBe("ON_DRAFT");
-    expect(allocationOf({ ...none, drafts, signedCopy: true }).state).toBe("ON_DRAFT");
+    // Gone out another way while still on the draft: say so, not "on a draft".
+    expect(allocationOf({ ...none, drafts, courier: [sheet("COLLECTED")] }).state).toBe("WITH_COURIER");
+    expect(allocationOf({ ...none, drafts, signedCopy: true }).state).toBe("SIGNED");
+    expect(allocationOf({ ...none, drafts, stops: [stop("SIGNED")] })).toMatchObject({
+      state: "SIGNED",
+      draft: { id: "d1" },
+    });
   });
 
   it("a PENDING or IN_PROGRESS stop puts it on a run, named by trip and driver", () => {

@@ -1286,13 +1286,18 @@ export default function TripSheetPage() {
         const res = await fetch(`/api/trip-drafts/${draftSource.draftId}/deploy`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ skipInvoices: Array.from(skippedInvoices) }),
+          body: JSON.stringify({ skipInvoices: Array.from(skippedInvoices), basedOn: draftSource.version }),
         });
         const data = await res.json();
         if (res.status === 409 && data.code === "MISSING_INVOICES") {
           await handleMissingInvoiceRejection(data.error);
         } else if (res.status === 409 && data.code === "ALREADY_ON_RUN") {
           await handleAlreadyOnRunRejection(data);
+        } else if (res.status === 409 && (data.code === "ON_COURIER_SHEET" || data.code === "DRAFT_CHANGED")) {
+          // The screen is behind the server (a courier sheet took an invoice,
+          // or a colleague edited the draft): show what would deploy now.
+          await refreshPreview();
+          setError(data.error || "This trip changed — check the preview again.");
         } else if (!res.ok) {
           setError(data.error || "Deploy failed");
         } else {

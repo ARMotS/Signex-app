@@ -9172,7 +9172,9 @@ suite("cross-ADMIN isolation", () => {
         // Not ready: no driver or vehicle.
         await putDraft(f.a, draft.id, { tripDate: "2026-12-01", stops: stopsWith("IV-8811", "IV-8812"), basedOn: draft.updatedAt });
         useSession(adminSession(f.a));
-        const incomplete = await deploy(req(`/api/trip-drafts/${draft.id}/deploy`, { method: "POST", body: {} }), id);
+        // Deploying needs the version that was previewed.
+        expect((await deploy(req(`/api/trip-drafts/${draft.id}/deploy`, { method: "POST", body: {} }), id)).status).toBe(400);
+        const incomplete = await deploy(req(`/api/trip-drafts/${draft.id}/deploy`, { method: "POST", body: { basedOn: (await db().tripDraft.findUniqueOrThrow({ where: { id: draft.id } })).updatedAt.toISOString() } }), id);
         expect(incomplete.status).toBe(400);
         expect((await incomplete.json()).code).toBe("DRAFT_INCOMPLETE");
 
@@ -9192,7 +9194,7 @@ suite("cross-ADMIN isolation", () => {
         // No PDF for IV-8812: the missing-invoice gate, exactly as for a sheet.
         await withInvoiceFolderA(["IV-8811.pdf"], async () => {
           useSession(adminSession(f.a));
-          const res = await deploy(req(`/api/trip-drafts/${draft.id}/deploy`, { method: "POST", body: {} }), id);
+          const res = await deploy(req(`/api/trip-drafts/${draft.id}/deploy`, { method: "POST", body: { basedOn: (await db().tripDraft.findUniqueOrThrow({ where: { id: draft.id } })).updatedAt.toISOString() } }), id);
           expect(res.status).toBe(409);
           expect((await res.json()).code).toBe("MISSING_INVOICES");
         });
@@ -9206,8 +9208,19 @@ suite("cross-ADMIN isolation", () => {
           expect(shown.preview.driverResults).toHaveLength(1);
           expect(shown.preview.driverResults[0]).toMatchObject({ driverId: f.a.driver.id, regNo: "CA 800-123" });
           expect(shown.preview.missingInvoices).toEqual([]);
+          expect(shown.manual.version).toBe((await db().tripDraft.findUniqueOrThrow({ where: { id: draft.id } })).updatedAt.toISOString());
 
-          const res = await deploy(req(`/api/trip-drafts/${draft.id}/deploy`, { method: "POST", body: {} }), id);
+          // A version other than the one previewed (a colleague's edit since) is refused, nothing written.
+          const stale = await deploy(
+            req(`/api/trip-drafts/${draft.id}/deploy`, { method: "POST", body: { basedOn: new Date(0).toISOString() } }),
+            id
+          );
+          expect(stale.status).toBe(409);
+          expect((await stale.json()).code).toBe("DRAFT_CHANGED");
+          expect(await db().tripSheet.count({ where: { sourceFilename: draft.tripNumber } })).toBe(0);
+          expect((await db().tripDraft.findUniqueOrThrow({ where: { id: draft.id } })).deployClaimedAt).toBeNull();
+
+          const res = await deploy(req(`/api/trip-drafts/${draft.id}/deploy`, { method: "POST", body: { basedOn: shown.manual.version } }), id);
           expect(res.status).toBe(200);
           expect(await res.json()).toMatchObject({ deployed: true, tripSheets: 1, totalStops: 2 });
         });
@@ -9327,7 +9340,7 @@ suite("cross-ADMIN isolation", () => {
         ).toBe(200);
         await withInvoiceFolderA(["IV-8831.pdf"], async () => {
           useSession(adminSession(f.a));
-          const res = await deploy(req(`/api/trip-drafts/${draft.id}/deploy`, { method: "POST", body: {} }), params({ id: draft.id }));
+          const res = await deploy(req(`/api/trip-drafts/${draft.id}/deploy`, { method: "POST", body: { basedOn: (await db().tripDraft.findUniqueOrThrow({ where: { id: draft.id } })).updatedAt.toISOString() } }), params({ id: draft.id }));
           expect(res.status).toBe(200);
         });
         const trip = await db().tripSheet.findFirstOrThrow({
@@ -9344,6 +9357,43 @@ suite("cross-ADMIN isolation", () => {
         await db().tripDraft.deleteMany({ where: { id: draft.id } });
         await db().vehicle.delete({ where: { id: vehicle.id } });
         await db().driver.deleteMany({ where: { id: { in: [chosen.id, twin.id] } } });
+      }
+    });
+
+    it("a new invoice-number pattern moves a draft's hold with it — in that scope only", async () => {
+      const { renormalizeInvoiceNumbers } = await import("@/lib/trip-data");
+      const { compileInvoiceNoPattern, normalizeInvoiceNo } = await import("@/lib/invoice-number");
+      const { readInvoiceAllocations } = await import("@/lib/invoice-allocation");
+      const mine = await createDraft(f.a);
+      const theirs = await createDraft(f.b);
+      try {
+        // A branch printing "IV-<branch>-<number>": the pattern reads the number after the branch.
+        const body = { tripDate: "2026-12-01", stops: stopsWith("IV-12-8841") };
+        const builtIn = normalizeInvoiceNo("IV-12-8841", null);
+        expect(builtIn).not.toBe("8841");
+        expect((await putDraft(f.a, mine.id, { ...body, basedOn: mine.updatedAt })).status).toBe(200);
+        expect((await putDraft(f.b, theirs.id, { ...body, basedOn: theirs.updatedAt })).status).toBe(200);
+        const keyOf = async (draftId: string) =>
+          (await db().tripDraftDelivery.findFirstOrThrow({ where: { draftId } })).invoiceNoNormalized;
+        expect(await keyOf(mine.id)).toBe(builtIn);
+
+        const compiled = compileInvoiceNoPattern("^IV-\\d+-(?<num>\\d+)$");
+        if (!compiled.ok) throw new Error(compiled.error);
+        const result = await renormalizeInvoiceNumbers(f.a.tenantId, compiled.pattern);
+        expect(result).toMatchObject({ draftDeliveries: 1, draftConflicts: 0 });
+
+        // Held under the number the pattern now gives — what the picker and the Excel preview look up.
+        expect(await keyOf(mine.id)).toBe("8841");
+        expect((await readInvoiceAllocations(f.a.tenantId, ["8841"])).get("8841")).toMatchObject({
+          state: "ON_DRAFT",
+          draft: { id: mine.id },
+        });
+        // B's pattern did not change, and neither did its draft.
+        expect(await keyOf(theirs.id)).toBe(builtIn);
+      } finally {
+        await db().tripDraft.deleteMany({ where: { id: { in: [mine.id, theirs.id] } } });
+        // Scope A's other live rows back under the built-in rule, for the tests after this one.
+        await renormalizeInvoiceNumbers(f.a.tenantId, null);
       }
     });
 

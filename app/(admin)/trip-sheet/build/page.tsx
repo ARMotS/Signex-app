@@ -25,6 +25,7 @@ function formatWhen(iso: string): string {
 export default function BuildTripListPage() {
   const router = useRouter();
   const [drafts, setDrafts] = useState<DraftSummary[] | null>(null);
+  const [total, setTotal] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
 
@@ -34,6 +35,7 @@ export default function BuildTripListPage() {
         const json = await res.json().catch(() => ({}));
         if (!res.ok) throw new Error(json.error || "Could not load draft trips");
         setDrafts(json.drafts);
+        setTotal(typeof json.total === "number" ? json.total : json.drafts.length);
       })
       .catch((err) => setError(err instanceof Error ? err.message : "Could not load draft trips"));
   }, []);
@@ -119,6 +121,11 @@ export default function BuildTripListPage() {
               </li>
             ))}
           </ul>
+        )}
+        {drafts && total > drafts.length && (
+          <p className="px-4 sm:px-5 py-3 border-t border-ink-border text-xs text-ink-muted">
+            Showing the {drafts.length} most recently changed of {total} drafts. The older ones still hold their invoices; deleting drafts no longer needed brings them into view.
+          </p>
         )}
       </div>
     </div>

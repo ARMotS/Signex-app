@@ -392,7 +392,10 @@ export async function saveDraft(
     throw err;
   }
 
-  return { ok: true, draft: (await getDraft(tenantId, id))! };
+  // Deleted by a colleague between the save and this read.
+  const saved = await getDraft(tenantId, id);
+  if (!saved) return { ok: false, status: 404, code: "NOT_FOUND", error: "Draft trip not found" };
+  return { ok: true, draft: saved };
 }
 
 /**
@@ -482,6 +485,12 @@ export interface ManualPreviewInfo {
   registration: string;
   /** Invoices on a courier sheet: a manual trip refuses them (the Excel route warns). */
   courierBlocked: string[];
+  /**
+   * The draft's version (updatedAt) this preview was built from. The deploy
+   * sends it back and is refused if the draft has changed since: unlike a
+   * sheet, a colleague can edit a draft between Preview and Deploy.
+   */
+  version: string;
 }
 
 type PreparedDraft =
@@ -551,6 +560,7 @@ async function prepareDraft(tenantId: string, id: string): Promise<PreparedDraft
       driverName: driver.name,
       registration: vehicle.registration,
       courierBlocked,
+      version: draft.updatedAt,
     },
   };
 }
@@ -570,12 +580,29 @@ export async function previewDraft(tenantId: string, id: string) {
 export async function deployDraft(
   tenantId: string,
   id: string,
-  opts: { skipInvoices: ReadonlySet<string>; uploadedBy: string }
+  opts: {
+    skipInvoices: ReadonlySet<string>;
+    uploadedBy: string;
+    /** The preview's `manual.version`: the draft the dispatcher approved. */
+    basedOn: string;
+  }
 ): Promise<{ ok: true; tripSheets: number; totalStops: number } | { ok: false; status: number; body: Record<string, unknown> }> {
   const db = scopedPrisma(tenantId);
   const now = new Date();
   const before = await db.tripDraft.findFirst({ where: { id }, select: { updatedAt: true } });
   if (!before) return { ok: false, status: 404, body: { error: "Draft trip not found", code: "NOT_FOUND" } };
+  if (!opts.basedOn) {
+    return { ok: false, status: 400, body: { error: "Preview the trip again before deploying it.", code: "BASED_ON_REQUIRED" } };
+  }
+  // Deploy only what was previewed: a colleague's edit since (another driver,
+  // more invoices) would otherwise go live unseen, with these skip choices.
+  if (before.updatedAt.toISOString() !== opts.basedOn) {
+    return {
+      ok: false,
+      status: 409,
+      body: { error: "This draft changed since you previewed it. Check the preview again, then deploy.", code: "DRAFT_CHANGED" },
+    };
+  }
 
   // The claim and its release keep updatedAt as it was: it is the version a
   // builder's save names, and a refused deploy is not an edit.
