@@ -29,10 +29,45 @@ export const dynamic = "force-dynamic";
 /**
  * The poll itself answers in milliseconds; this is for the invoice folder look
  * an office poll schedules after its response (lib/invoice-folder-autosync.ts).
+ * The poll's OWN work has a much shorter limit (POLL_BUDGET_MS), so this never
+ * lets a stalled database hold every open tab's poll for a minute.
  */
 export const maxDuration = 60;
 
+/**
+ * How long the poll's own work may take before it answers 503. Its queries
+ * are small indexed aggregates; past this the database is in trouble, and the
+ * tab backs off (useLiveSync) rather than wait. The pool already bounds
+ * getting a connection (5 s); this bounds a query that stalls once it has one.
+ */
+const POLL_BUDGET_MS = 10_000;
+
 export const GET = withAuth(async (request: NextRequest) => {
+  const work = answer(request);
+  // Settled here: once the timer has answered, a late failure is no one's.
+  work.catch(() => undefined);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const slow = new Promise<NextResponse>((resolve) => {
+    timer = setTimeout(
+      () =>
+        resolve(
+          NextResponse.json(
+            { error: "The server is slow to answer — trying again shortly.", code: "SYNC_SLOW" },
+            { status: 503, headers: { "Cache-Control": "no-store, must-revalidate", "Retry-After": "15" } }
+          )
+        ),
+      POLL_BUDGET_MS
+    );
+  });
+  try {
+    // A rejection from the work (a revoked session, …) passes through as before.
+    return await Promise.race([work, slow]);
+  } finally {
+    clearTimeout(timer);
+  }
+});
+
+async function answer(request: NextRequest): Promise<NextResponse> {
   // The session context, not getScope(): this route needs only the scope id
   // (the cursor helpers take it first), and one session check per poll.
   // A COMPANY_ADMIN with no branch chosen — the one case getScope() refuses —
@@ -86,4 +121,4 @@ export const GET = withAuth(async (request: NextRequest) => {
       "Cache-Control": "no-store, must-revalidate",
     },
   });
-});
+}

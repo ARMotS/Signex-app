@@ -67,6 +67,12 @@ export const FIRST_PASS_BUDGET_MS = 30_000;
  * for the next look.
  */
 export const AUTO_HEADER_DEADLINE_MS = 30_000;
+/**
+ * …and a read still running at this point of the poll's 60 s is abandoned —
+ * the Claude request cancelled — and its attempt handed back, so the
+ * platform's time limit never cuts one off unrecorded.
+ */
+export const AUTO_HEADER_STOP_MS = 50_000;
 
 export type AutomaticLookResult = InvoiceIndexSyncResult | { outcome: "not_started" };
 
@@ -115,7 +121,11 @@ export async function catchUpInvoiceFolder(tenantId: string, startedAt = Date.no
   } catch (err) {
     console.error(`Registering indexed invoices failed for scope ${tenantId}:`, err);
   }
-  await fillInvoiceHeaders(tenantId, { limit: AUTO_HEADER_LIMIT, deadline: startedAt + AUTO_HEADER_DEADLINE_MS });
+  await fillInvoiceHeaders(tenantId, {
+    limit: AUTO_HEADER_LIMIT,
+    deadline: startedAt + AUTO_HEADER_DEADLINE_MS,
+    stopBy: startedAt + AUTO_HEADER_STOP_MS,
+  });
   return result;
 }
 

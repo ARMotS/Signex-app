@@ -146,6 +146,33 @@ export async function detachInvoiceFiles(tenantId: string, filenames: string[]):
 /** Attempts before an unreadable PDF is left for a person to fill in. */
 const MAX_HEADER_ATTEMPTS = 3;
 
+/** A read that ran out of time, not a PDF that could not be read. */
+class HeaderReadStopped extends Error {
+  constructor() {
+    super("Header read stopped at its time limit");
+  }
+}
+
+/** `work`, unless `signal` fires first — then HeaderReadStopped. */
+function unlessStopped<T>(work: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  if (!signal) return work;
+  if (signal.aborted) return Promise.reject(new HeaderReadStopped());
+  return new Promise<T>((resolve, reject) => {
+    const stop = () => reject(new HeaderReadStopped());
+    signal.addEventListener("abort", stop, { once: true });
+    work.then(
+      (v) => {
+        signal.removeEventListener("abort", stop);
+        resolve(v);
+      },
+      (e) => {
+        signal.removeEventListener("abort", stop);
+        reject(signal.aborted ? new HeaderReadStopped() : e);
+      }
+    );
+  });
+}
+
 /**
  * Read the header of invoices that do not have one yet: download the PDF, read
  * its text layer (or, for a scan, ask Claude), store the date and customer.
@@ -161,6 +188,7 @@ export async function fillInvoiceHeaders(
     ids,
     limit = 20,
     deadline,
+    stopBy,
   }: {
     ids?: string[];
     limit?: number;
@@ -171,8 +199,17 @@ export async function fillInvoiceHeaders(
      * before the limit, and let the ones in flight finish.
      */
     deadline?: number;
+    /**
+     * Epoch ms at which a read still running is abandoned — the PDF download
+     * no longer awaited, the Claude request cancelled — and its attempt
+     * handed back. Set it a little before the function's own time limit: a
+     * read the platform kills spends an attempt and records nothing, so three
+     * slow scans could leave an invoice never dated. A stopped read records
+     * no error either; it is simply tried again next time.
+     */
+    stopBy?: number;
   } = {}
-): Promise<{ read: number; failed: number }> {
+): Promise<{ read: number; failed: number; stopped: number }> {
   const db = scopedPrisma(tenantId);
   const candidates = await db.invoice.findMany({
     where: {
@@ -188,10 +225,16 @@ export async function fillInvoiceHeaders(
 
   let read = 0;
   let failed = 0;
+  let stopped = 0;
+  const controller = stopBy !== undefined ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), Math.max(0, stopBy! - Date.now())) : undefined;
+  const signal = controller?.signal;
   await mapWithConcurrency(
     candidates,
     async (inv) => {
       if (deadline !== undefined && Date.now() >= deadline) return; // left for the next look, unspent
+      // By the clock, not only the signal: its timer may not have fired yet.
+      if (signal?.aborted || (stopBy !== undefined && Date.now() >= stopBy)) return;
       const claim = await db.invoice.updateMany({
         where: { id: inv.id, headerSource: null, headerAttempts: inv.headerAttempts },
         data: { headerAttempts: { increment: 1 } },
@@ -199,9 +242,9 @@ export async function fillInvoiceHeaders(
       if (claim.count === 0) return; // another run has it
 
       try {
-        const pdf = await readInvoiceFile(tenantId, inv.pdfFilename!);
+        const pdf = await unlessStopped(readInvoiceFile(tenantId, inv.pdfFilename!), signal);
         if (!pdf) throw new Error(`${inv.pdfFilename} is not in the invoice folder`);
-        const { header, source } = await readInvoiceHeader(pdf);
+        const { header, source } = await unlessStopped(readInvoiceHeader(pdf, { signal }), signal);
         await db.invoice.updateMany({
           where: { id: inv.id, headerSource: null },
           data: {
@@ -214,6 +257,15 @@ export async function fillInvoiceHeaders(
         });
         read++;
       } catch (err) {
+        if (err instanceof HeaderReadStopped) {
+          // Out of time, not unreadable: hand the attempt back, record nothing.
+          stopped++;
+          await db.invoice.updateMany({
+            where: { id: inv.id, headerSource: null, headerAttempts: inv.headerAttempts + 1 },
+            data: { headerAttempts: inv.headerAttempts },
+          });
+          return;
+        }
         failed++;
         await db.invoice.updateMany({
           where: { id: inv.id, headerSource: null },
@@ -223,9 +275,15 @@ export async function fillInvoiceHeaders(
     },
     3
   );
+  clearTimeout(timer);
 
-  return { read, failed };
+  return { read, failed, stopped };
 }
+
+/** Scheduled header reads: none started after this long past scheduling… */
+export const SCHEDULED_HEADER_DEADLINE_MS = 15_000;
+/** …and any still running abandoned (attempt handed back) after this long. */
+export const SCHEDULED_HEADER_STOP_MS = 25_000;
 
 /**
  * Read headers after the response has gone. Never inline: this downloads PDFs,
@@ -237,9 +295,20 @@ export function scheduleInvoiceHeaders(
   tenantId: string,
   opts: { ids?: string[]; limit?: number } = {}
 ): void {
+  // The reads run in the scheduling route's after(), inside that route's
+  // time limit (60 s on every route that calls this — the Invoices tab, the
+  // picker, uploads, trip deploys — some of it already spent by the time it
+  // is scheduled): start none late, abandon any still running well before the
+  // platform would kill it. A stopped read keeps its attempt, so stopping
+  // early costs nothing; the automatic look picks up what is left.
+  const at = Date.now();
   try {
     after(() =>
-      fillInvoiceHeaders(tenantId, opts).catch((err) =>
+      fillInvoiceHeaders(tenantId, {
+        ...opts,
+        deadline: at + SCHEDULED_HEADER_DEADLINE_MS,
+        stopBy: at + SCHEDULED_HEADER_STOP_MS,
+      }).catch((err) =>
         console.error(`Invoice header read failed for scope ${tenantId}:`, err)
       )
     );

@@ -327,7 +327,11 @@ const HEADER_SCHEMA = {
  * rejects a forced tool_choice, and a JSON-schema response gives the same
  * guarantee of well-formed fields.
  */
-export async function readHeaderWithClaude(pdf: Buffer): Promise<InvoiceHeader> {
+export async function readHeaderWithClaude(
+  pdf: Buffer,
+  /** Cancels the request (and its retries) — a caller with a time limit of its own. */
+  { signal }: { signal?: AbortSignal } = {}
+): Promise<InvoiceHeader> {
   const client = new Anthropic();
   const response = await client.messages.parse({
     model: "claude-opus-5-5",
@@ -351,7 +355,7 @@ export async function readHeaderWithClaude(pdf: Buffer): Promise<InvoiceHeader> 
         ],
       },
     ],
-  });
+  }, { signal });
 
   if (response.stop_reason === "refusal" || !response.parsed_output) {
     throw new Error(`Header not read (${response.stop_reason ?? "no output"})`);
@@ -373,7 +377,9 @@ export async function readHeaderWithClaude(pdf: Buffer): Promise<InvoiceHeader> 
 const MIN_TEXT_LAYER_CHARS = 20;
 
 export async function readInvoiceHeader(
-  pdf: Buffer
+  pdf: Buffer,
+  /** Passed to the scanned-PDF fallback (the only slow part). */
+  { signal }: { signal?: AbortSignal } = {}
 ): Promise<{ header: InvoiceHeader; source: "TEXT" | "AI" }> {
   const items = await extractFirstPageItems(pdf);
   const chars = items.reduce((n, i) => n + i.str.trim().length, 0);
@@ -388,5 +394,6 @@ export async function readInvoiceHeader(
   if (!process.env.ANTHROPIC_API_KEY) {
     throw new Error("No readable invoice date, and ANTHROPIC_API_KEY is not set for the scanned-PDF fallback");
   }
-  return { header: await readHeaderWithClaude(pdf), source: "AI" };
+  signal?.throwIfAborted();
+  return { header: await readHeaderWithClaude(pdf, { signal }), source: "AI" };
 }
