@@ -197,8 +197,17 @@ export interface FilterAccessors<T> {
   flag?: (row: T) => boolean;
   /** Which status tab a row belongs on. */
   lifecycle?: (row: T) => "active" | "completed";
-  /** The document number, for sorting. */
+  /**
+   * The document number, for sorting. Compared with numeric collation, so
+   * hand it the bare number where the raw one carries a prefix: "INV-1010"
+   * and "IV-365" would otherwise sort by their prefixes first.
+   */
   number: (row: T) => string;
+  /**
+   * Where a status sits in its lifecycle, for the Status sort. Without it the
+   * sort is by status code, which is alphabetical, not the order work moves in.
+   */
+  statusRank?: (row: T) => number;
 }
 
 /**
@@ -239,20 +248,44 @@ export function applyFilter<T>(rows: T[], state: FilterState, acc: FilterAccesso
     return matchesTokens(tokens, acc.search(r));
   });
 
-  const byDate = (a: T, b: T) => (acc.date(a) ?? "").localeCompare(acc.date(b) ?? "");
-  const text = (v: string | null) => (v ?? "").toLowerCase();
+  // Every comparator is consistent (two equal rows compare 0, never "each
+  // after the other"), or the engine is free to return any order for them —
+  // and a page boundary falls somewhere different on every load.
+  const time = (r: T) => {
+    const v = acc.date(r);
+    if (!v) return null;
+    const t = Date.parse(v.length <= 10 ? `${v}T00:00:00Z` : v);
+    return Number.isNaN(t) ? null : t;
+  };
+  /** Undated rows last, whichever way the dates run. */
+  const byDate = (a: T, b: T, dir: 1 | -1) => {
+    const ta = time(a);
+    const tb = time(b);
+    if (ta === null || tb === null) return ta === tb ? 0 : ta === null ? 1 : -1;
+    return (ta - tb) * dir;
+  };
+  const numeric = (a: string, b: string) => a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" });
+  /** Blank last, then A–Z ignoring case. */
+  const byText = (a: string | null, b: string | null) => {
+    const ta = (a ?? "").trim();
+    const tb = (b ?? "").trim();
+    if (!ta || !tb) return ta === tb ? 0 : !ta ? 1 : -1;
+    return ta.localeCompare(tb, undefined, { sensitivity: "base" });
+  };
+  const byNumber = (a: T, b: T) => numeric(acc.number(a), acc.number(b));
+  const byStatus = (a: T, b: T) =>
+    acc.statusRank ? acc.statusRank(a) - acc.statusRank(b) : acc.status(a).localeCompare(acc.status(b));
   switch (state.sort) {
     case "date_desc":
-      // Undated rows sort last either way.
-      return out.sort((a, b) => (!acc.date(a) ? 1 : !acc.date(b) ? -1 : byDate(b, a)));
+      return out.sort((a, b) => byDate(a, b, -1) || byNumber(b, a));
     case "date_asc":
-      return out.sort((a, b) => (!acc.date(a) ? 1 : !acc.date(b) ? -1 : byDate(a, b)));
+      return out.sort((a, b) => byDate(a, b, 1) || byNumber(a, b));
     case "customer":
-      return out.sort((a, b) => text(acc.customer(a)).localeCompare(text(acc.customer(b))) || byDate(b, a));
+      return out.sort((a, b) => byText(acc.customer(a), acc.customer(b)) || byDate(a, b, -1) || byNumber(b, a));
     case "number":
-      return out.sort((a, b) => acc.number(a).localeCompare(acc.number(b), undefined, { numeric: true }));
+      return out.sort((a, b) => byNumber(a, b) || byDate(a, b, -1));
     case "status":
-      return out.sort((a, b) => acc.status(a).localeCompare(acc.status(b)) || byDate(b, a));
+      return out.sort((a, b) => byStatus(a, b) || byDate(a, b, -1) || byNumber(b, a));
   }
 }
 

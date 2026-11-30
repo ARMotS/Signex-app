@@ -120,7 +120,9 @@ export const PICKER_FILTER: FilterAccessors<PickerInvoice> = {
   date: (r) => r.invoiceDate ?? r.fileDate,
   status: (r) => r.state,
   customer: (r) => r.customerName,
-  number: (r) => r.invoiceNo,
+  // The bare number (`key`), so "IV-365" sorts before "INV-1010" by number,
+  // not by prefix; the filename breaks ties between copies.
+  number: (r) => `${r.key || r.invoiceNo} ${r.filename}`,
 };
 
 export interface PickerQuery {

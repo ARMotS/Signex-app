@@ -11,8 +11,8 @@ import {
 
 /**
  * The one filter bar the Invoices, Collections and Credits tabs share. One quiet
- * row: a quick search (debounced), the date, a Filters button, sort, CSV and the
- * result count. Everything else stays in a panel until asked for, and what is in
+ * row, always in this order (client, 2026-11-30): search (debounced) › date ›
+ * sort › Filters › CSV, then the result count. Keep it in this order. Everything else stays in a panel until asked for, and what is in
  * force shows as removable chips only while something is. Filtering itself happens
  * on the server (lib/record-filter.ts); this only edits the state.
  */
@@ -125,7 +125,7 @@ export default function RecordFilterBar({
 
   return (
     <div className={embedded ? "border-b border-ink-border bg-ink-surface/30" : "bg-ink-card border border-ink-border rounded mb-4"}>
-      {/* Search, date, filters, sort, export, count */}
+      {/* Search › date › sort › Filters › CSV, then the count (see the header) */}
       <div className="flex flex-wrap items-center gap-2 p-2">
         <div className="relative flex-1 basis-full sm:basis-40 min-w-0">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"
@@ -158,6 +158,11 @@ export default function RecordFilterBar({
           ))}
           <option value="custom">Custom range…</option>
         </select>
+        <select value={state.sort} onChange={(e) => set({ sort: e.target.value as SortKey })} className={inputClass} aria-label="Sort by" title="Sort by">
+          {config.sortOptions.map((o) => (
+            <option key={o.value} value={o.value}>{o.label}</option>
+          ))}
+        </select>
         <button
           type="button"
           onClick={() => setPanelOpen((o) => !o)}
@@ -169,11 +174,6 @@ export default function RecordFilterBar({
           </svg>
           Filters{activeCount ? ` · ${activeCount}` : ""}
         </button>
-        <select value={state.sort} onChange={(e) => set({ sort: e.target.value as SortKey })} className={inputClass} aria-label="Sort by">
-          {config.sortOptions.map((o) => (
-            <option key={o.value} value={o.value}>{o.label}</option>
-          ))}
-        </select>
         {exportHref && (
           <a href={exportHref} className="act" title="The current filtered results as CSV">
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">

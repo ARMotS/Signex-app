@@ -12,6 +12,7 @@ import { normalizeInvoiceNo } from "@/lib/invoice-number";
 import { customerMismatch, detachInvoiceFiles } from "@/lib/invoice-registry";
 import { CHAIN_STATUS_LABEL, WIDE_IN_LIST, chainStatuses } from "@/lib/invoice-chain";
 import { readInvoiceFolderListing, registerListedInvoices } from "@/lib/invoice-folder-listing";
+import { buildInvoicesTopic } from "@/lib/sync-cursor";
 import {
   DEFAULT_INVOICE_DELETED_REASON,
   normalizeRemovalReason,
@@ -21,10 +22,15 @@ import {
 // The first look at a big folder runs after the response (scheduleInvoiceIndexSync).
 export const maxDuration = 60;
 
-export const GET = withAuth(async () => {
+export const GET = withAuth(async (request: NextRequest) => {
   const startedAt = Date.now();
   const ctx = await getScope();
   requireOffice(ctx);
+  // ?live=1 is the tab's automatic reload, after the office poll's look found
+  // a change. It starts no background work of its own: header reads asked for
+  // on every reload moved the stamp that triggers the reload, round and round.
+  // The automatic look reads headers at its own pace.
+  const live = request.nextUrl.searchParams.get("live") === "1";
 
   // Listed once per load (lib/invoice-folder-listing.ts: the index, else the
   // folder itself); duplicates come from that same listing. A folder that
@@ -32,7 +38,7 @@ export const GET = withAuth(async () => {
   // shown as fact, with every total wrong.
   let listing: Awaited<ReturnType<typeof readInvoiceFolderListing>>;
   try {
-    listing = await readInvoiceFolderListing(ctx.tenantId, startedAt);
+    listing = await readInvoiceFolderListing(ctx.tenantId, startedAt, { background: !live });
   } catch (err) {
     if (err instanceof InvoiceFolderUnreadable) {
       return NextResponse.json({ error: err.message, code: "FOLDER_UNREADABLE" }, { status: 502 });
@@ -44,7 +50,18 @@ export const GET = withAuth(async () => {
 
   // The registry rows supply each file's invoice date and customer; every
   // file gets one. Headers not read yet are read after the response.
-  const recordByKey = await registerListedInvoices(ctx.tenantId, files, pattern);
+  const recordByKey = await registerListedInvoices(ctx.tenantId, files, pattern, { readHeaders: !live });
+
+  // The live-update stamp this list is built from. The page compares every
+  // poll against it, so a change after this point (the header reads this
+  // load scheduled, which run after the response) reloads the tab instead of
+  // becoming the poll's silent baseline. Read AFTER this request's own
+  // registration, which would otherwise read as a change and reload the list
+  // at once — a second full Graph listing while the index is being built.
+  // Null if it cannot be read: the page then keeps the stamp it had.
+  const stamp = buildInvoicesTopic(ctx.tenantId)
+    .then((t) => t.stamp)
+    .catch(() => null);
 
   // Where each invoice's chain stands (delivered → collected → credited), for
   // the Invoices tab's status column. Two queries for the whole listing.
@@ -75,6 +92,8 @@ export const GET = withAuth(async () => {
     const courier = courierByKey.get(normalizeInvoiceNo(f.invoiceNumber, pattern)) ?? null;
     return {
       ...f,
+      // Digits only, under the branch's pattern: the page sorts by number on it.
+      invoiceNoNormalized: r?.invoiceNoNormalized ?? normalizeInvoiceNo(f.invoiceNumber, pattern),
       deliveryMethod: courier ? ("COURIER" as const) : ("IN_HOUSE" as const),
       courier,
       recordId: r?.id ?? null,
@@ -102,6 +121,7 @@ export const GET = withAuth(async () => {
     invoices,
     duplicates,
     index,
+    stamp: await stamp,
   });
 });
 

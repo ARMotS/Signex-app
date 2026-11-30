@@ -289,6 +289,15 @@ export default function CourierPage() {
             aria-label="Search courier trip sheets"
             className="w-full xl:w-auto xl:flex-1 min-w-[14rem] px-3 py-1.5 text-sm bg-ink-surface border border-ink-border rounded focus:outline-none focus:border-ink-green"
           />
+          {/* Search › dates › status: the order every office filter bar uses. */}
+          <label className="flex items-center gap-1.5 text-xs text-ink-muted">
+            From
+            <input type="date" value={v.from} onChange={(e) => change({ from: e.target.value })} className="px-2 py-1 text-sm bg-ink-surface border border-ink-border rounded" />
+          </label>
+          <label className="flex items-center gap-1.5 text-xs text-ink-muted">
+            To
+            <input type="date" value={v.to} onChange={(e) => change({ to: e.target.value })} className="px-2 py-1 text-sm bg-ink-surface border border-ink-border rounded" />
+          </label>
           {/* Completed holds one status, so there is nothing to narrow it to. */}
           {v.tab === "active" && (
             <select
@@ -307,14 +316,6 @@ export default function CourierPage() {
               ))}
             </select>
           )}
-          <label className="flex items-center gap-1.5 text-xs text-ink-muted">
-            From
-            <input type="date" value={v.from} onChange={(e) => change({ from: e.target.value })} className="px-2 py-1 text-sm bg-ink-surface border border-ink-border rounded" />
-          </label>
-          <label className="flex items-center gap-1.5 text-xs text-ink-muted">
-            To
-            <input type="date" value={v.to} onChange={(e) => change({ to: e.target.value })} className="px-2 py-1 text-sm bg-ink-surface border border-ink-border rounded" />
-          </label>
         </div>
 
         {error && <p className="px-4 py-3 text-sm text-ink-red">{error}</p>}

@@ -1,8 +1,9 @@
-import { NextResponse } from "next/server";
+import { NextRequest, NextResponse } from "next/server";
 import { getSessionContext } from "@/lib/tenant";
 import { withAuth } from "@/lib/api-handler";
-import { buildSyncCursor } from "@/lib/sync-cursor";
+import { buildInvoicesTopic, buildSyncCursor } from "@/lib/sync-cursor";
 import { navBadges } from "@/lib/nav-badges";
+import { scheduleAutomaticInvoiceLook } from "@/lib/invoice-folder-autosync";
 
 /**
  * GET /api/sync — the change feed.
@@ -25,7 +26,13 @@ import { navBadges } from "@/lib/nav-badges";
 /** Polled continuously; a cached response would defeat the entire mechanism. */
 export const dynamic = "force-dynamic";
 
-export const GET = withAuth(async () => {
+/**
+ * The poll itself answers in milliseconds; this is for the invoice folder look
+ * an office poll schedules after its response (lib/invoice-folder-autosync.ts).
+ */
+export const maxDuration = 60;
+
+export const GET = withAuth(async (request: NextRequest) => {
   // The session context, not getScope(): this route needs only the scope id
   // (the cursor helpers take it first), and one session check per poll.
   // A COMPANY_ADMIN with no branch chosen — the one case getScope() refuses —
@@ -40,8 +47,18 @@ export const GET = withAuth(async () => {
     );
   }
   const isDriver = ctx.role === "DRIVER";
+  // Topics are the office's, and only those named (useLiveSync's `topic`).
+  // `watch` picks what to stamp, never which scope: that is the session's.
+  const watch = new Set((request.nextUrl.searchParams.get("watch") ?? "").split(",").slice(0, 5));
+  const watchInvoices = !isDriver && watch.has("invoices");
 
-  const [cursor, badges] = await Promise.all([
+  // While anyone in the office has Signex open, the invoice folder is looked
+  // at every couple of minutes, after this response, so lists and reports
+  // keep up with PDFs that arrive in OneDrive (throttled in memory, then
+  // claimed per scope; usually nothing at all).
+  if (!isDriver) scheduleAutomaticInvoiceLook(ctx.tenantId);
+
+  const [cursor, badges, invoices] = await Promise.all([
     buildSyncCursor(ctx.tenantId, {
       // For a driver session the session id IS the driver row id, so this needs
       // no extra lookup. Scoping to it is what stops one driver's activity from
@@ -52,10 +69,19 @@ export const GET = withAuth(async () => {
     // own (lib/nav-badges.ts). Every other role here is office: a company
     // admin with no branch chosen has already been answered above.
     isDriver ? null : navBadges(ctx.tenantId),
+    // A topic is an extra: its failure drops `topics` from this answer, never
+    // the poll itself — that carries the session check and the badges.
+    watchInvoices
+      ? buildInvoicesTopic(ctx.tenantId).catch((err) => {
+          console.error(`Invoices topic failed for scope ${ctx.tenantId}:`, err);
+          return null;
+        })
+      : null,
   ]);
 
   // `attention` is the Courier badge for tabs still on the previous bundle.
-  return NextResponse.json(badges ? { ...cursor, attention: badges.courier, badges } : cursor, {
+  const body = badges ? { ...cursor, attention: badges.courier, badges } : cursor;
+  return NextResponse.json(invoices ? { ...body, topics: { invoices } } : body, {
     headers: {
       "Cache-Control": "no-store, must-revalidate",
     },

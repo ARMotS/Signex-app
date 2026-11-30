@@ -2108,6 +2108,142 @@ suite("cross-ADMIN isolation", () => {
       expect(a.cursor).not.toBe(b.cursor);
     });
 
+    it("the Invoices tab's topic does not move when another scope's invoices do", async () => {
+      const { buildInvoicesTopic } = await import("@/lib/sync-cursor");
+      const before = await buildInvoicesTopic(f.a.tenantId);
+      const file = await db().invoiceFolderFile.create({
+        data: { tenantId: f.b.tenantId, itemId: "topic-b-1", parentId: "folder-B", filename: "IV-7301.pdf", nameKey: "iv-7301.pdf", modifiedAt: new Date() },
+      });
+      const invoice = await db().invoice.create({ data: { tenantId: f.b.tenantId, invoiceNo: "IV-7301", invoiceNoNormalized: "7301" } });
+      try {
+        // Polled every 30 s while the tab is open: a stamp that moved with
+        // ANOTHER scope's folder would say when it receives invoices.
+        expect((await buildInvoicesTopic(f.a.tenantId)).stamp).toBe(before.stamp);
+        const own = await db().invoice.create({ data: { tenantId: f.a.tenantId, invoiceNo: "IV-7302", invoiceNoNormalized: "7302" } });
+        expect((await buildInvoicesTopic(f.a.tenantId)).stamp).not.toBe(before.stamp);
+        await db().invoice.delete({ where: { id: own.id } });
+      } finally {
+        await db().invoiceFolderFile.delete({ where: { id: file.id } });
+        await db().invoice.delete({ where: { id: invoice.id } });
+      }
+    });
+
+    it("the Invoices topic counts the folder index only once it is ready, and only the folders the tab shows", async () => {
+      const { buildInvoicesTopic } = await import("@/lib/sync-cursor");
+      const account = await db().cloudAccount.findFirstOrThrow({ where: { tenantId: f.a.tenantId, provider: "onedrive" } });
+      const folder = account.invoiceFolderItemId!;
+      const kept = {
+        invoiceIndexFolderId: account.invoiceIndexFolderId,
+        invoiceSignedFolderId: account.invoiceSignedFolderId,
+        invoiceIndexReadyAt: account.invoiceIndexReadyAt,
+      };
+      const row = (itemId: string, parentId: string) =>
+        db().invoiceFolderFile.create({
+          data: { tenantId: f.a.tenantId, itemId, parentId, filename: `${itemId}.pdf`, nameKey: `${itemId}.pdf`, modifiedAt: new Date() },
+        });
+      try {
+        // First pass under way: its pages reload nothing (the tab lists the folder itself).
+        await db().cloudAccount.update({
+          where: { id: account.id },
+          data: { invoiceIndexFolderId: folder, invoiceSignedFolderId: "topic-signed", invoiceIndexReadyAt: null },
+        });
+        const building = (await buildInvoicesTopic(f.a.tenantId)).stamp;
+        await row("topic-p1", folder);
+        expect((await buildInvoicesTopic(f.a.tenantId)).stamp).toBe(building);
+
+        // Complete: the tab switches to the index, once.
+        await db().cloudAccount.update({ where: { id: account.id }, data: { invoiceIndexReadyAt: new Date() } });
+        const done = (await buildInvoicesTopic(f.a.tenantId)).stamp;
+        expect(done).not.toBe(building);
+
+        // A PDF in a subfolder the tab does not show moves nothing; signed/ does.
+        await row("topic-p2", "topic-processed");
+        expect((await buildInvoicesTopic(f.a.tenantId)).stamp).toBe(done);
+        await row("topic-p3", "topic-signed");
+        expect((await buildInvoicesTopic(f.a.tenantId)).stamp).not.toBe(done);
+      } finally {
+        await db().invoiceFolderFile.deleteMany({ where: { itemId: { in: ["topic-p1", "topic-p2", "topic-p3"] } } });
+        await db().cloudAccount.update({ where: { id: account.id }, data: kept });
+      }
+    });
+
+    it("the Invoices topic ignores housekeeping writes, and moves when what the list shows does", async () => {
+      const { buildInvoicesTopic } = await import("@/lib/sync-cursor");
+      const inv = await db().invoice.create({
+        data: { tenantId: f.a.tenantId, invoiceNo: "IV-7303", invoiceNoNormalized: "7303", pdfFilename: "IV-7303.pdf" },
+      });
+      try {
+        const before = (await buildInvoicesTopic(f.a.tenantId)).stamp;
+        // A header read claiming the invoice changes nothing on screen.
+        await db().invoice.update({ where: { id: inv.id }, data: { headerAttempts: { increment: 1 } } });
+        expect((await buildInvoicesTopic(f.a.tenantId)).stamp).toBe(before);
+        // The read landing does.
+        await db().invoice.update({ where: { id: inv.id }, data: { invoiceDate: new Date("2026-11-02"), headerSource: "TEXT" } });
+        const read = (await buildInvoicesTopic(f.a.tenantId)).stamp;
+        expect(read).not.toBe(before);
+        // A hand correction changes a value without changing a count.
+        await db().invoice.update({ where: { id: inv.id }, data: { headerSource: "MANUAL" } });
+        const corrected = (await buildInvoicesTopic(f.a.tenantId)).stamp;
+        expect(corrected).not.toBe(read);
+        await new Promise((r) => setTimeout(r, 5));
+        await db().invoice.update({ where: { id: inv.id }, data: { invoiceDate: new Date("2026-11-03") } });
+        expect((await buildInvoicesTopic(f.a.tenantId)).stamp).not.toBe(corrected);
+      } finally {
+        await db().invoice.delete({ where: { id: inv.id } });
+      }
+    });
+
+    it("the Invoices topic moves when a shown value changes without any count changing", async () => {
+      const { buildInvoicesTopic } = await import("@/lib/sync-cursor");
+      const inv = await db().invoice.create({
+        data: { tenantId: f.a.tenantId, invoiceNo: "IV-7305", invoiceNoNormalized: "7305", pdfFilename: "IV-7305.pdf", headerSource: "TEXT", customerName: "FIRST NAME" },
+      });
+      const sheet = await db().courierTripSheet.create({
+        data: {
+          tenantId: f.a.tenantId,
+          courierSheetNo: "TOPIC-1",
+          sheetDate: new Date("2026-11-03"),
+          customerName: "TAB MOTORS",
+          status: "AWAITING_COLLECTION",
+          sourceFileName: "cts-topic-1.xlsx",
+          importedById: f.a.admin.id,
+        },
+      });
+      try {
+        const before = (await buildInvoicesTopic(f.a.tenantId)).stamp;
+        // A later trip sheet renames the customer of an invoice already read.
+        await new Promise((r) => setTimeout(r, 5));
+        await db().invoice.update({ where: { id: inv.id }, data: { customerName: "SECOND NAME" } });
+        const renamed = (await buildInvoicesTopic(f.a.tenantId)).stamp;
+        expect(renamed).not.toBe(before);
+        // A courier sheet takes the invoice: its row gains the Courier chip.
+        await db().courierTripSheetInvoice.create({
+          data: { tenantId: f.a.tenantId, courierSheetId: sheet.id, lineNo: 1, invoiceNo: "IV-7305", invoiceNoNormalized: "7305", waybillNo: "WB-TOPIC" },
+        });
+        const couriered = (await buildInvoicesTopic(f.a.tenantId)).stamp;
+        expect(couriered).not.toBe(renamed);
+        // The courier signs: the chip's status changes, no count does.
+        await db().courierTripSheet.update({ where: { id: sheet.id }, data: { status: "COLLECTED" } });
+        expect((await buildInvoicesTopic(f.a.tenantId)).stamp).not.toBe(couriered);
+      } finally {
+        await db().courierTripSheet.delete({ where: { id: sheet.id } });
+        await db().invoice.delete({ where: { id: inv.id } });
+      }
+    });
+
+    it("header reads past their deadline claim nothing, so no attempt is spent", async () => {
+      const { fillInvoiceHeaders } = await import("@/lib/invoice-registry");
+      const inv = await db().invoice.create({
+        data: { tenantId: f.a.tenantId, invoiceNo: "IV-7304", invoiceNoNormalized: "7304", pdfFilename: "IV-7304.pdf" },
+      });
+      try {
+        await fillInvoiceHeaders(f.a.tenantId, { ids: [inv.id], deadline: Date.now() - 1 });
+        expect((await db().invoice.findUniqueOrThrow({ where: { id: inv.id } })).headerAttempts).toBe(0);
+      } finally {
+        await db().invoice.delete({ where: { id: inv.id } });
+      }
+    });
+
     it("a driver's cursor covers only their own trip's collections", async () => {
       const { buildSyncCursor } = await import("@/lib/sync-cursor");
 
