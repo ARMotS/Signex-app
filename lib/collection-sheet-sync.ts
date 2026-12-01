@@ -57,6 +57,8 @@ export async function loadCollectionSheet(
   // Archived, or the driver has already recorded an outcome: what was
   // collected is settled, and the lines it was collected against stay put.
   if (!collection.tripSheetId || collection.status !== "PENDING") return { outcome: "closed" };
+  // Entered in Signex: its lines are the office's booking, never a sheet's.
+  if (collection.collectionSource === "DATA") return { outcome: "closed" };
 
   const filename = doc?.filename ?? collection.sourceFilePath;
   if (!filename) return { outcome: "missing" };
@@ -100,7 +102,7 @@ export async function loadCollectionSheet(
     // Conditional on the collection still being open: a driver recording the
     // outcome at this moment wins, and the lines they collected against stay.
     const claim = await tx.collection.updateMany({
-      where: { id: collectionId, status: "PENDING", tripSheetId: { not: null } },
+      where: { id: collectionId, status: "PENDING", tripSheetId: { not: null }, collectionSource: "PDF" },
       data: {
         sheetStatus: assessment.status,
         sheetIssues: assessment.issues as unknown as Prisma.InputJsonValue,
@@ -194,6 +196,8 @@ export async function refreshCollectionSheets(
     where: {
       tripSheetId: tripSheetIds ? { in: tripSheetIds } : { not: null },
       status: "PENDING",
+      // A DATA collection has no sheet to look for.
+      collectionSource: "PDF",
       OR: [{ sheetCheckedAt: null }, { sheetCheckedAt: { lt: due } }],
     },
     select: {

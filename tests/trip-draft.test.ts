@@ -9,8 +9,8 @@ describe("readDraftInput", () => {
     const r = readDraftInput({
       ...base,
       stops: [
-        { customerName: "  Acme Hardware ", deliveries: [{ invoiceNo: "IV-1001", pdfFilename: "IV-1001.pdf", nop: "3" }] },
-        { customerName: "", deliveries: [] },
+        { customerName: "  Acme Hardware ", deliveries: [{ invoiceNo: "IV-1001", pdfFilename: "IV-1001.pdf", nop: "3" }], collections: [] },
+        { customerName: "", deliveries: [], collections: [] },
       ],
     });
     expect(r).toEqual({
@@ -18,8 +18,8 @@ describe("readDraftInput", () => {
       value: {
         ...base,
         stops: [
-          { customerName: "Acme Hardware", deliveries: [{ invoiceNo: "IV-1001", pdfFilename: "IV-1001.pdf", nop: 3 }] },
-          { customerName: "", deliveries: [] },
+          { customerName: "Acme Hardware", deliveries: [{ invoiceNo: "IV-1001", pdfFilename: "IV-1001.pdf", nop: 3 }], collections: [] },
+          { customerName: "", deliveries: [], collections: [] },
         ],
       },
     });
@@ -74,18 +74,18 @@ describe("readNop / readIsoDay", () => {
 describe("draftReadiness", () => {
   const ready: DraftInput = {
     ...base,
-    stops: [{ customerName: "Acme", deliveries: [{ invoiceNo: "1", pdfFilename: "1.pdf", nop: 0 }] }],
+    stops: [{ customerName: "Acme", deliveries: [{ invoiceNo: "1", pdfFilename: "1.pdf", nop: 0 }], collections: [] }],
   };
 
   it("nothing missing on a complete draft; an empty visit is not a problem", () => {
-    expect(draftReadiness({ ...ready, stops: [...ready.stops, { customerName: "", deliveries: [] }] })).toEqual([]);
+    expect(draftReadiness({ ...ready, stops: [...ready.stops, { customerName: "", deliveries: [], collections: [] }] })).toEqual([]);
   });
 
   it("a driver, a vehicle chosen on purpose, an invoice, and a customer for every stop that delivers", () => {
     expect(draftReadiness({ ...base, driverId: null, vehicleId: null, stops: [] })).toEqual([
       "Choose a driver.",
       "Choose the vehicle.",
-      "Add at least one invoice.",
+      "Add at least one invoice or collection.",
     ]);
     expect(draftReadiness({ ...ready, stops: [{ ...ready.stops[0], customerName: "" }] })).toEqual(["Stop 1 needs a customer."]);
   });
@@ -103,9 +103,10 @@ describe("draftRows", () => {
               { invoiceNo: "IV-1001", pdfFilename: "IV-1001.pdf", nop: 2 },
               { invoiceNo: "IV-1002", pdfFilename: "IV-1002.pdf", nop: 0 },
             ],
+            collections: [],
           },
-          { customerName: "Empty visit", deliveries: [] },
-          { customerName: "Beta", deliveries: [{ invoiceNo: "1003", pdfFilename: "1003.pdf", nop: 1 }] },
+          { customerName: "Empty visit", deliveries: [], collections: [] },
+          { customerName: "Beta", deliveries: [{ invoiceNo: "1003", pdfFilename: "1003.pdf", nop: 1 }], collections: [] },
         ],
       } as never,
       "SAMANTHA",

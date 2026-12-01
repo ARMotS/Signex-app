@@ -9050,6 +9050,11 @@ suite("cross-ADMIN isolation", () => {
       const original = fetchMock.getMockImplementation()!;
       fetchMock.mockImplementation(async (url: any, init: any) => {
         const u = String(url);
+        // A signed copy looked up by name: none filed (Graph answers 404).
+        if ((init?.method ?? "GET") === "GET" && u.includes("/items/invoice-folder-A:/signed/")) {
+          graphCalls.push({ url: u, token: null });
+          return new Response(JSON.stringify({ error: { code: "itemNotFound" } }), { status: 404, headers: { "Content-Type": "application/json" } });
+        }
         if ((init?.method ?? "GET") === "GET" && u.includes("/items/invoice-folder-A/children")) {
           graphCalls.push({ url: u, token: null });
           return new Response(
@@ -9418,6 +9423,343 @@ suite("cross-ADMIN isolation", () => {
         await db().driver.deleteMany({ where: { id: driver.id } });
         await db().vehicle.deleteMany({ where: { id: vehicle.id } });
       }
+    });
+    describe("collections on a draft (session 8)", () => {
+      /** A registered invoice in `fx`'s scope with read lines. */
+      const invoiceWithLines = (fx: typeof f.a, invoiceNo: string, linesStatus: string, lines: { code: string; description: string; qty: number }[]) =>
+        db().invoice.create({
+          data: {
+            tenantId: fx.tenantId,
+            invoiceNo,
+            invoiceNoNormalized: invoiceNo.replace(/\D/g, ""),
+            pdfFilename: `${invoiceNo}.pdf`,
+            customerName: "Acme Trading",
+            linesStatus,
+            linesSource: "TEXT",
+            lines: {
+              create: lines.map((l, i) => ({ lineNo: i + 1, itemCode: l.code, description: l.description, qty: l.qty })),
+            },
+          },
+          select: { id: true },
+        });
+      const collectionAgainst = (invoiceNo: string, qty: number, over: Record<string, unknown> = {}) => ({
+        collectionNo: null,
+        invoiceNo,
+        kind: "CREDIT_RETURN",
+        reason: "Damaged",
+        reasonNote: "box crushed",
+        notes: "",
+        nop: 1,
+        lines: [{ itemCode: "INV-24", shortName: null, description: "Pure sine inverter 24V", qty, uom: "EACH" }],
+        ...over,
+      });
+      const custom = (description: string, over: Record<string, unknown> = {}) => ({
+        collectionNo: null,
+        invoiceNo: null,
+        kind: "EQUIPMENT_OR_CRATES",
+        notes: "",
+        nop: 0,
+        lines: [{ itemCode: null, description, qty: 4 }],
+        ...over,
+      });
+      const collectionStop = (...collections: unknown[]) => ({ customerName: "Acme Trading", deliveries: [], collections });
+      const versionOf = async (id: string) => (await db().tripDraft.findUniqueOrThrow({ where: { id } })).updatedAt.toISOString();
+
+      it("books against the branch's own invoice and bookings only; numbers are the trip's and never reused", async () => {
+        const { GET: collectable } = await import("@/app/api/trip-drafts/[id]/collectable/route");
+        const lines = [{ code: "INV-24", description: "Pure sine inverter 24V", qty: 5 }];
+        const invA = await invoiceWithLines(f.a, "IV-8851", "OK", lines);
+        const invB = await invoiceWithLines(f.b, "IV-8851", "OK", lines);
+        const first = await createDraft(f.a);
+        const second = await createDraft(f.a);
+        const inB = await createDraft(f.b);
+        try {
+          const saved = await putDraft(f.a, first.id, { tripDate: "2026-12-01", stops: [collectionStop(collectionAgainst("IV-8851", 3))], basedOn: first.updatedAt });
+          expect(saved.status).toBe(200);
+          const view = (await saved.json()).draft;
+          // A save answers without the proof lookup (the builder keeps what it shows)…
+          expect(view.stops[0].collections[0]).toMatchObject({
+            collectionNo: `${first.tripNumber}-C1`,
+            recordId: invA.id,
+            linesStatus: "OK",
+            proofOfDelivery: null,
+          });
+          // …loading the draft looks it up: never signed for, no signed copy filed.
+          await withInvoiceFolderA([], async () => {
+            const { GET } = await import("@/app/api/trip-drafts/[id]/route");
+            useSession(adminSession(f.a));
+            const loaded = await (await GET(req(`/api/trip-drafts/${first.id}`), params({ id: first.id }))).json();
+            expect(loaded.draft.stops[0].collections[0].proofOfDelivery).toBe(false);
+          });
+
+          // A's other draft: only 2 of the 5 are left.
+          const over = await putDraft(f.a, second.id, { tripDate: "2026-12-01", stops: [collectionStop(collectionAgainst("IV-8851", 3))], basedOn: second.updatedAt });
+          expect(over.status).toBe(409);
+          expect((await over.json()).code).toBe("OVER_COLLECTED");
+          useSession(adminSession(f.a));
+          const left = await (await collectable(req(`/api/trip-drafts/${second.id}/collectable?invoice=${invA.id}`), params({ id: second.id }))).json();
+          expect(left.invoice.lines).toEqual([expect.objectContaining({ qty: 5, booked: 3, available: 2 })]);
+
+          // B's invoice of the same number is another invoice: all 5 are B's to book.
+          expect((await putDraft(f.b, inB.id, { tripDate: "2026-12-01", stops: [collectionStop(collectionAgainst("IV-8851", 5))], basedOn: inB.updatedAt })).status).toBe(200);
+          useSession(adminSession(f.b));
+          // Neither A's draft nor A's invoice can be read through B's session — and B's numbers do not move A's.
+          expect((await collectable(req(`/api/trip-drafts/${first.id}/collectable?invoice=${invB.id}`), params({ id: first.id }))).status).toBe(404);
+          expect((await collectable(req(`/api/trip-drafts/${inB.id}/collectable?invoice=${invA.id}`), params({ id: inB.id }))).status).toBe(404);
+          useSession(adminSession(f.a));
+          const again = await (await collectable(req(`/api/trip-drafts/${second.id}/collectable?invoice=${invA.id}`), params({ id: second.id }))).json();
+          expect(again.invoice.lines[0]).toMatchObject({ booked: 3, available: 2 });
+
+          // Numbers: C1 kept on a re-save; a new one is C2; after C1 goes, the next is C3 — never C1 again.
+          const keep = await putDraft(f.a, first.id, {
+            tripDate: "2026-12-01",
+            stops: [collectionStop({ ...collectionAgainst("IV-8851", 3), collectionNo: `${first.tripNumber}-C1` }, custom("Crates"))],
+            basedOn: await versionOf(first.id),
+          });
+          expect((await keep.json()).draft.stops[0].collections.map((c: { collectionNo: string }) => c.collectionNo)).toEqual([
+            `${first.tripNumber}-C1`,
+            `${first.tripNumber}-C2`,
+          ]);
+          const swap = await putDraft(f.a, first.id, {
+            tripDate: "2026-12-01",
+            stops: [collectionStop({ ...custom("Crates"), collectionNo: `${first.tripNumber}-C2` }, custom("Pallets"))],
+            basedOn: await versionOf(first.id),
+          });
+          expect((await swap.json()).draft.stops[0].collections.map((c: { collectionNo: string }) => c.collectionNo)).toEqual([
+            `${first.tripNumber}-C2`,
+            `${first.tripNumber}-C3`,
+          ]);
+          // A number from another draft is not this draft's to keep.
+          const foreign = await putDraft(f.a, second.id, {
+            tripDate: "2026-12-01",
+            stops: [collectionStop({ ...custom("Crates"), collectionNo: `${first.tripNumber}-C3` })],
+            basedOn: await versionOf(second.id),
+          });
+          expect((await foreign.json()).draft.stops[0].collections[0].collectionNo).toBe(`${second.tripNumber}-C1`);
+        } finally {
+          await db().tripDraft.deleteMany({ where: { id: { in: [first.id, second.id, inB.id] } } });
+          await db().invoice.deleteMany({ where: { id: { in: [invA.id, invB.id] } } });
+        }
+      });
+
+      it("deploys as a DATA collection with its lines — after the invoice's lines are checked", async () => {
+        const { POST: preview } = await import("@/app/api/trip-drafts/[id]/preview/route");
+        const { POST: deploy } = await import("@/app/api/trip-drafts/[id]/deploy/route");
+        const inv = await invoiceWithLines(f.a, "IV-8852", "NEEDS_REVIEW", [{ code: "INV-24", description: "Pure sine inverter 24V", qty: 4 }]);
+        const vehicle = await vehicleIn(f.a, "CA 400-852");
+        const draft = await createDraft(f.a);
+        const id = params({ id: draft.id });
+        let tripId: string | null = null;
+        try {
+          expect(
+            (
+              await putDraft(f.a, draft.id, {
+                tripDate: "2026-12-01",
+                driverId: f.a.driver.id,
+                vehicleId: vehicle.id,
+                stops: [
+                  { customerName: "Acme Trading", deliveries: [{ invoiceNo: "IV-8862", pdfFilename: "IV-8862.pdf", nop: 1 }], collections: [] },
+                  // A collection-only stop for the same customer rides on the delivery's stop.
+                  collectionStop(collectionAgainst("IV-8852", 2, { nop: 3 })),
+                  { customerName: "Beta Stores", deliveries: [], collections: [custom("Crates")] },
+                ],
+                basedOn: draft.updatedAt,
+              })
+            ).status
+          ).toBe(200);
+
+          await withInvoiceFolderA(["IV-8862.pdf", "IV-8852.pdf"], async () => {
+            useSession(adminSession(f.a));
+            // The invoice's lines need review: no preview, no deploy.
+            const held = await preview(req(`/api/trip-drafts/${draft.id}/preview`, { method: "POST" }), id);
+            expect(held.status).toBe(409);
+            expect((await held.json()).code).toBe("INVOICE_NEEDS_REVIEW");
+          });
+
+          await db().invoice.update({ where: { id: inv.id }, data: { linesStatus: "OK" } });
+          await withInvoiceFolderA(["IV-8862.pdf", "IV-8852.pdf"], async () => {
+            useSession(adminSession(f.a));
+            const shown = await (await preview(req(`/api/trip-drafts/${draft.id}/preview`, { method: "POST" }), id)).json();
+            expect(shown.manual.unprovenInvoices).toEqual(["IV-8852"]);
+            expect(shown.preview).toMatchObject({ totalCollections: 2, dataCollections: 2, unmatchedCollections: 0 });
+            expect(shown.preview.driverResults[0].stops).toHaveLength(2);
+            const res = await deploy(req(`/api/trip-drafts/${draft.id}/deploy`, { method: "POST", body: { basedOn: shown.manual.version } }), id);
+            expect(res.status).toBe(200);
+          });
+
+          const trip = await db().tripSheet.findFirstOrThrow({
+            where: { tenantId: f.a.tenantId, sourceFilename: draft.tripNumber },
+            include: { stops: { orderBy: { stopNumber: "asc" } } },
+          });
+          tripId = trip.id;
+          const collections = await db().collection.findMany({
+            where: { tripSheetId: trip.id },
+            orderBy: { collectionNo: "asc" },
+            include: { lines: { orderBy: { lineNo: "asc" } } },
+          });
+          expect(collections.map((c) => [c.collectionNo, c.collectionSource, c.sheetStatus, c.tenantId])).toEqual([
+            [`${draft.tripNumber}-C1`, "DATA", "READY", f.a.tenantId],
+            [`${draft.tripNumber}-C2`, "DATA", "READY", f.a.tenantId],
+          ]);
+          const [cr, crates] = collections;
+          expect(cr).toMatchObject({
+            type: "CREDIT_RETURN",
+            originalInvoiceNo: "IV-8852",
+            invoiceId: inv.id,
+            expectedQty: 3,
+            sourceFilePath: null,
+            stopId: trip.stops[0].id,
+            customerName: "Acme Trading",
+          });
+          expect(cr.lines.map((l) => [l.itemCode, l.description, l.qtyListed, l.reasonCode, l.type])).toEqual([
+            ["INV-24", "Pure sine inverter 24V", 2, "Damaged — box crushed", "CREDIT_RETURN"],
+          ]);
+          expect(crates).toMatchObject({ type: "NON_CREDIT_UPLIFT", upliftSubtype: "EQUIPMENT_OR_CRATES", stopId: trip.stops[1].id });
+          expect(crates.lines.map((l) => [l.description, l.qtyListed, l.type])).toEqual([["Crates", 4, "NON_CREDIT_UPLIFT"]]);
+
+          // Now on a live run, they count against the invoice for everyone else in A.
+          const { readInvoiceBookings } = await import("@/lib/draft-collections");
+          expect((await readInvoiceBookings(f.a.tenantId, ["8852"])).get("8852")).toEqual([
+            { itemCode: "INV-24", shortName: null, description: "Pure sine inverter 24V", qty: 2 },
+          ]);
+          expect((await readInvoiceBookings(f.b.tenantId, ["8852"])).get("8852")).toEqual([]);
+
+          // A DATA collection is never given an office sheet.
+          const { PUT: sheet } = await import("@/app/api/collections/[id]/sheet/route");
+          useSession(adminSession(f.a));
+          const reread = await sheet(req(`/api/collections/${cr.id}/sheet`, { method: "PUT", body: { action: "reread" } }), params({ id: cr.id }));
+          expect(reread.status).toBe(409);
+          expect((await reread.json()).code).toBe("DATA_COLLECTION");
+        } finally {
+          if (tripId) {
+            await db().collection.deleteMany({ where: { tripSheetId: tripId } });
+            await db().stop.deleteMany({ where: { tripSheetId: tripId } });
+            await db().tripSheet.delete({ where: { id: tripId } });
+          }
+          await db().tripDraft.deleteMany({ where: { id: draft.id } });
+          await db().invoice.deleteMany({ where: { tenantId: f.a.tenantId, invoiceNoNormalized: { in: ["8852", "8862"] } } });
+          await db().vehicle.delete({ where: { id: vehicle.id } });
+        }
+      });
+      it("two drafts booking an invoice's last units at once: one gets them, the other is refused", async () => {
+        const inv = await invoiceWithLines(f.a, "IV-8853", "OK", [{ code: "INV-24", description: "Pure sine inverter 24V", qty: 5 }]);
+        const one = await createDraft(f.a);
+        const two = await createDraft(f.a);
+        try {
+          const [x, y] = await Promise.all([
+            putDraft(f.a, one.id, { tripDate: "2026-12-01", stops: [collectionStop(collectionAgainst("IV-8853", 3))], basedOn: one.updatedAt }),
+            putDraft(f.a, two.id, { tripDate: "2026-12-01", stops: [collectionStop(collectionAgainst("IV-8853", 3))], basedOn: two.updatedAt }),
+          ]);
+          expect([x.status, y.status].sort()).toEqual([200, 409]);
+          const refused = x.status === 409 ? x : y;
+          expect((await refused.json()).code).toBe("OVER_COLLECTED");
+          const { readInvoiceBookings } = await import("@/lib/draft-collections");
+          const booked = (await readInvoiceBookings(f.a.tenantId, ["8853"])).get("8853")!;
+          expect(booked.reduce((n, b) => n + b.qty, 0)).toBe(3);
+        } finally {
+          await db().tripDraft.deleteMany({ where: { id: { in: [one.id, two.id] } } });
+          await db().invoice.delete({ where: { id: inv.id } });
+        }
+      });
+
+      it("a credit return recorded COLLECTED without line counts still counts what its lines listed", async () => {
+        const { readInvoiceBookings } = await import("@/lib/draft-collections");
+        const collection = await db().collection.create({
+          data: {
+            tenantId: f.a.tenantId,
+            collectionNo: "COL-8854",
+            type: "CREDIT_RETURN",
+            status: "COLLECTED",
+            originalInvoiceNo: "IV-8854",
+            invoiceNoNormalized: "8854",
+            customerName: "Acme Trading",
+            lines: { create: [{ lineNo: 1, itemCode: "INV-24", description: "Pure sine inverter 24V", qtyListed: 5 }] },
+          },
+          select: { id: true },
+        });
+        try {
+          expect((await readInvoiceBookings(f.a.tenantId, ["8854"])).get("8854")).toEqual([
+            { itemCode: "INV-24", shortName: null, description: "Pure sine inverter 24V", qty: 5 },
+          ]);
+          // Another branch's invoice of that number is untouched by it.
+          expect((await readInvoiceBookings(f.b.tenantId, ["8854"])).get("8854")).toEqual([]);
+        } finally {
+          await db().collection.delete({ where: { id: collection.id } });
+        }
+      });
+
+      it("a builder from before collections cannot wipe a draft's collections", async () => {
+        const draft = await createDraft(f.a);
+        try {
+          expect((await putDraft(f.a, draft.id, { tripDate: "2026-12-01", stops: [collectionStop(custom("Crates"))], basedOn: draft.updatedAt })).status).toBe(200);
+          const old = await putDraft(f.a, draft.id, {
+            tripDate: "2026-12-01",
+            stops: [{ customerName: "Acme Trading", deliveries: [] }],
+            basedOn: await versionOf(draft.id),
+          });
+          expect(old.status).toBe(409);
+          expect((await old.json()).code).toBe("BUILDER_OUTDATED");
+          expect(await db().tripDraftCollection.count({ where: { draftId: draft.id } })).toBe(1);
+        } finally {
+          await db().tripDraft.deleteMany({ where: { id: draft.id } });
+        }
+      });
+
+      it("skipping a delivery on the preview keeps the collections on its stop", async () => {
+        const { POST: preview } = await import("@/app/api/trip-drafts/[id]/preview/route");
+        const { POST: deploy } = await import("@/app/api/trip-drafts/[id]/deploy/route");
+        const inv = await invoiceWithLines(f.a, "IV-8855", "OK", [{ code: "INV-24", description: "Pure sine inverter 24V", qty: 4 }]);
+        const vehicle = await vehicleIn(f.a, "CA 400-855");
+        const draft = await createDraft(f.a);
+        const id = params({ id: draft.id });
+        let tripId: string | null = null;
+        try {
+          expect(
+            (
+              await putDraft(f.a, draft.id, {
+                tripDate: "2026-12-01",
+                driverId: f.a.driver.id,
+                vehicleId: vehicle.id,
+                stops: [
+                  {
+                    customerName: "Acme Trading",
+                    deliveries: [{ invoiceNo: "IV-8865", pdfFilename: "IV-8865.pdf", nop: 1 }],
+                    collections: [collectionAgainst("IV-8855", 2)],
+                  },
+                ],
+                basedOn: draft.updatedAt,
+              })
+            ).status
+          ).toBe(200);
+          await withInvoiceFolderA(["IV-8865.pdf", "IV-8855.pdf"], async () => {
+            useSession(adminSession(f.a));
+            const shown = await (await preview(req(`/api/trip-drafts/${draft.id}/preview`, { method: "POST" }), id)).json();
+            const res = await deploy(
+              req(`/api/trip-drafts/${draft.id}/deploy`, { method: "POST", body: { basedOn: shown.manual.version, skipInvoices: ["IV-8865"] } }),
+              id
+            );
+            expect(res.status).toBe(200);
+          });
+          const trip = await db().tripSheet.findFirstOrThrow({
+            where: { tenantId: f.a.tenantId, sourceFilename: draft.tripNumber },
+            include: { stops: true, collections: true },
+          });
+          tripId = trip.id;
+          expect(trip.stops.map((s) => [s.invoiceNumber, s.invoiceFile, s.customerName])).toEqual([["", null, "Acme Trading"]]);
+          expect(trip.collections.map((c) => [c.collectionNo, c.collectionSource, c.stopId])).toEqual([
+            [`${draft.tripNumber}-C1`, "DATA", trip.stops[0].id],
+          ]);
+        } finally {
+          if (tripId) {
+            await db().collection.deleteMany({ where: { tripSheetId: tripId } });
+            await db().stop.deleteMany({ where: { tripSheetId: tripId } });
+            await db().tripSheet.delete({ where: { id: tripId } });
+          }
+          await db().tripDraft.deleteMany({ where: { id: draft.id } });
+          await db().invoice.deleteMany({ where: { tenantId: f.a.tenantId, invoiceNoNormalized: { in: ["8855", "8865"] } } });
+          await db().vehicle.delete({ where: { id: vehicle.id } });
+        }
+      });
     });
   });
 });

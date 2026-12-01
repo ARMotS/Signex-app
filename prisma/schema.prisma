@@ -105,6 +105,7 @@ model Tenant {
   tripDrafts               TripDraft[]
   tripDraftStops           TripDraftStop[]
   tripDraftDeliveries      TripDraftDelivery[]
+  tripDraftCollections     TripDraftCollection[]
 
   // Composite-FK target: an allocation names a branch together with its
   // company and kind, so allocating across companies, or allocating anything
@@ -309,8 +310,13 @@ model TripDraft {
   /// A deploy in progress: a lease, not a lock (2 minutes), so a double click
   /// deploys once and a crashed deploy never strands the draft.
   deployClaimedAt DateTime?
+  /// The last collection number issued on this draft ({tripNumber}-C{n}).
+  /// Only ever moves up, so a collection removed and another added never
+  /// shares a number with one an office may already have seen.
+  collectionSeq   Int                   @default(0)
   stops           TripDraftStop[]
   deliveries      TripDraftDelivery[]
+  collections     TripDraftCollection[]
   createdAt       DateTime            @default(now())
   updatedAt       DateTime            @updatedAt
 
@@ -336,6 +342,7 @@ model TripDraftStop {
   position     Int
   customerName String
   deliveries   TripDraftDelivery[]
+  collections  TripDraftCollection[]
 
   draft TripDraft @relation(fields: [tenantId, draftId], references: [tenantId, id], onDelete: Cascade, onUpdate: NoAction)
 
@@ -367,6 +374,51 @@ model TripDraftDelivery {
 
   @@unique([tenantId, invoiceNoNormalized])
   @@index([tenantId, draftId])
+  @@index([stopId])
+}
+
+/// A collection job on a draft (session 8): goods to bring back from the
+/// stop's customer, entered in Signex rather than read off an office sheet —
+/// it deploys as a DATA collection with these lines.
+///
+/// Against an invoice (invoiceNo set): always a credit return, its lines
+/// taken from the invoice's own lines and capped at what is not yet collected
+/// or booked (lib/draft-collections.ts). Custom (no invoice): typed items.
+/// NOT an allocation — an invoice can have several returns — so there is no
+/// unique on the invoice number; the quantity cap is what stops a double book.
+model TripDraftCollection {
+  id                  String         @id @default(cuid())
+  tenantId            String         @default("")
+  tenant              Tenant         @relation(fields: [tenantId], references: [id])
+  draftId             String
+  stopId              String
+  position            Int
+  /// {tripNumber}-C{n}: issued by the server, never typed. The letter after
+  /// the digits keeps the office's collection-number matchers from reading it
+  /// as one of their own numbers (sameCollectionNumber).
+  collectionNo        String
+  type                CollectionType
+  upliftSubtype       UpliftSubtype?
+  /// The invoice collected against, as its file names it; null for custom.
+  invoiceNo           String?
+  invoiceNoNormalized String?
+  nop                 Int            @default(0)
+  /// Shown to the driver; required for a special request.
+  notes               String?        @db.Text
+  /// The return reason (a fixed list, lib/trip-draft-input.ts) and its note,
+  /// written into every line's printed Reason at deploy.
+  reason              String?
+  reasonNote          String?
+  /// [{itemCode, shortName, description, qty, uom}] — recreated on every save,
+  /// like the rest of the draft. Quantities only, never priced.
+  lines               Json
+
+  draft TripDraft     @relation(fields: [tenantId, draftId], references: [tenantId, id], onDelete: Cascade, onUpdate: NoAction)
+  stop  TripDraftStop @relation(fields: [tenantId, draftId, stopId], references: [tenantId, draftId, id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@unique([tenantId, draftId, collectionNo])
+  @@index([tenantId, draftId])
+  @@index([tenantId, invoiceNoNormalized])
   @@index([stopId])
 }
 
@@ -705,6 +757,15 @@ enum CreditCharge {
   CUSTOMER_20
 }
 
+/// Where a collection's lines come from. PDF: the office's collection sheet in
+/// the collections folder, matched by filename and read into lines (every
+/// collection before session 8). DATA: entered in Signex (the trip builder) —
+/// no document, never matched or re-read, its lines written at deploy.
+enum CollectionSource {
+  PDF
+  DATA
+}
+
 enum CollectionSheetStatus {
   MISSING
   READY
@@ -718,6 +779,9 @@ model Collection {
   collectionNo         String
   type                 CollectionType
   upliftSubtype        UpliftSubtype?
+  /// PDF (the office's sheet) or DATA (entered in Signex). A DATA collection
+  /// is never matched to a document, re-read, or given a sheet by hand.
+  collectionSource     CollectionSource @default(PDF)
   notes                String?          @db.Text
   /// The invoice this credit goes back against. Read off the collection
   /// document when one is matched; null when the paperwork does not carry it.

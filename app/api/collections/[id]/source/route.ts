@@ -26,7 +26,7 @@ export const GET = withAuth(async (
 
   const collection = await ctx.db.collection.findFirst({
     where: { id },
-    select: { id: true, collectionNo: true, sourceFilePath: true },
+    select: { id: true, collectionNo: true, sourceFilePath: true, collectionSource: true },
   });
   if (!collection) {
     return new NextResponse("Collection not found.", {

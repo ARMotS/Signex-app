@@ -19,6 +19,7 @@ import {
 } from "./trip-parser";
 import { saveTripSheet } from "./trip-data";
 import { matchStopsToContacts, applyContactMatches } from "./contact-matcher";
+import type { TripStop } from "./trip-data";
 
 export interface AssignTo {
   driverId: string;
@@ -71,17 +72,42 @@ export function deployGates(
 }
 
 /**
+ * The stops a deploy writes, skipped deliveries taken out.
+ *
+ * `keepCollectionsOfSkipped` (a manual trip): a skipped stop that carries
+ * collections stays as a collection-only stop — its delivery stripped, as
+ * removeStopFromTrip strips one — because the draft holding those collections
+ * is deleted on deploy. An Excel sheet keeps today's rule (the stop goes): its
+ * rows are still on the sheet.
+ */
+export function deployedStops(
+  stops: TripStop[],
+  skipInvoices: ReadonlySet<string>,
+  opts: { keepCollectionsOfSkipped?: boolean } = {}
+): TripStop[] {
+  if (skipInvoices.size === 0) return stops;
+  return stops.flatMap((s) => {
+    if (!skipInvoices.has(s.invoiceNumber.toUpperCase())) return [s];
+    if (opts.keepCollectionsOfSkipped && (s.collections?.length ?? 0) > 0) {
+      return [{ ...s, invoiceNumber: "", invoiceFile: null, nop: 0 }];
+    }
+    return [];
+  });
+}
+
+/**
  * Whether the deploy would write any trip at all: not when every stop is
  * skipped, or only unassigned rows remain with no driver chosen.
  */
 export function deploysSomething(
   parseResult: ParseResult,
   skipInvoices: ReadonlySet<string>,
-  assignTo: AssignTo | null
+  assignTo: AssignTo | null,
+  opts: { keepCollectionsOfSkipped?: boolean } = {}
 ): boolean {
   return parseResult.driverResults.some((result) => {
     if (result.driverId === "__unassigned__" && !assignTo) return false;
-    return result.stops.some((s) => !skipInvoices.has(s.invoiceNumber.toUpperCase()));
+    return deployedStops(result.stops, skipInvoices, opts).length > 0;
   });
 }
 
@@ -109,15 +135,16 @@ export async function saveDeployedTrips(
     source?: TripSource;
     /** A manual trip's chosen vehicle. Without it, the sheet's REGNO decides. */
     vehicleId?: string;
+    /** A manual trip: a skipped delivery's collections stay (deployedStops). */
+    keepCollectionsOfSkipped?: boolean;
   }
 ) {
   const savedTrips: Awaited<ReturnType<typeof saveTripSheet>>[] = [];
 
   for (const result of parseResult.driverResults) {
-    const stops =
-      opts.skipInvoices.size > 0
-        ? result.stops.filter((s) => !opts.skipInvoices.has(s.invoiceNumber.toUpperCase()))
-        : result.stops;
+    const stops = deployedStops(result.stops, opts.skipInvoices, {
+      keepCollectionsOfSkipped: opts.keepCollectionsOfSkipped,
+    });
     if (stops.length === 0) continue;
 
     const driver =

@@ -69,6 +69,21 @@ export interface ParsedRow {
   /** COLLECTQTY — how many units the office expects back. */
   collectQty: number | null;
   nop: number;
+  /**
+   * A collection entered in Signex (the trip builder's draft, lib/trip-draft.ts)
+   * rather than one the office papers: no document is looked for, and its
+   * lines are written at deploy. Never set on a sheet's rows — an Excel
+   * collection is always PDF — so a sheet parses exactly as before.
+   */
+  manual?: ManualCollection;
+}
+
+/** What a DATA collection carries beyond the sheet's columns. */
+export interface ManualCollection {
+  source: "DATA";
+  notes: string | null;
+  /** The lines to bring back, as the office booked them. Quantities only. */
+  lines: { itemCode: string | null; shortName: string | null; description: string; qty: number; uom: string | null; reasonCode: string | null }[];
 }
 
 export interface MatchResult {
@@ -137,6 +152,12 @@ export interface ParseResult {
   totalCollections: number;
   /** Collections whose document was found in Collections/Pending */
   matchedCollections: number;
+  /**
+   * Collections entered in Signex (DATA): no document to find, so neither
+   * matched nor unmatched. Present only when there are any, so the golden
+   * snapshots of the sheets stay as recorded.
+   */
+  dataCollections?: number;
   /**
    * Collections with no document yet.
    *
@@ -458,6 +479,7 @@ export async function buildTripPreview(
     let totalCollections = 0;
     let matchedCollections = 0;
     let unmatchedCollectionCount = 0;
+    let dataCollectionCount = 0;
 
     const driverResults: MatchResult[] = [];
     const missingInvoices: MissingInvoice[] = [];
@@ -507,11 +529,16 @@ export async function buildTripPreview(
       const deferred = new Map<string, ParsedRow[]>();
 
       const attach = (row: ParsedRow, stop: TripStop) => {
-        const doc = matchCollectionDocument(collectionLookup, row.collectionNo);
+        // A DATA collection has no document: never matched by filename, so a
+        // look-alike office sheet can never be attached to it.
+        const doc = row.manual ? null : matchCollectionDocument(collectionLookup, row.collectionNo);
         const typing = parseCollectionTyping(row.collectionType);
+        const typeOfLines = typing.type;
 
         totalCollections++;
-        if (doc) {
+        if (row.manual) {
+          dataCollectionCount++;
+        } else if (doc) {
           matchedCollections++;
         } else {
           unmatchedCollectionCount++;
@@ -524,7 +551,21 @@ export async function buildTripPreview(
           collectionNo: row.collectionNo,
           type: typing.type,
           upliftSubtype: typing.upliftSubtype,
-          notes: null,
+          notes: row.manual?.notes ?? null,
+          ...(row.manual
+            ? {
+                collectionSource: "DATA" as const,
+                lines: row.manual.lines.map((l, idx) => ({
+                  lineNo: idx + 1,
+                  itemCode: l.itemCode,
+                  shortName: l.shortName,
+                  description: l.description,
+                  qtyListed: l.qty,
+                  reasonCode: l.reasonCode,
+                  type: typeOfLines,
+                })),
+              }
+            : {}),
           // ORIGINALINVOICENO, else the INVOICENO on the collection's own row
           // (moved here when the rows were parsed).
           originalInvoiceNo: row.originalInvoiceNo || null,
@@ -681,6 +722,7 @@ export async function buildTripPreview(
       totalCollections,
       matchedCollections,
       unmatchedCollections: unmatchedCollectionCount,
+      ...(dataCollectionCount > 0 ? { dataCollections: dataCollectionCount } : {}),
       // Only worth saying when the sheet actually carries collections.
       ...(collectionFolder.error && totalCollections > 0
         ? { collectionsFolderError: collectionFolder.error }

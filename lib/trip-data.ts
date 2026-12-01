@@ -40,6 +40,11 @@ export interface TripCollection {
   id: string;
   collectionNo: string;
   type: CollectionType;
+  /**
+   * PDF: the office's sheet (matched by filename, read into lines). DATA:
+   * entered in Signex — its lines come with it and nothing is looked for.
+   */
+  collectionSource?: "PDF" | "DATA";
   upliftSubtype?: UpliftSubtype | null;
   notes?: string | null;
   originalInvoiceNo?: string | null;
@@ -413,12 +418,24 @@ export async function saveTripSheet(
     }
   }
 
+  const now = new Date();
   const collectionRows = trip.stops.flatMap((stop) =>
     (stop.collections ?? []).map((collection) => ({
       collectionNo: collection.collectionNo,
       type: collection.type,
       upliftSubtype: collection.upliftSubtype ?? null,
       notes: collection.notes ?? null,
+      // DATA: its lines arrive with it (written below), so it is READY as
+      // deployed and never looked for in the collections folder.
+      ...(collection.collectionSource === "DATA"
+        ? {
+            collectionSource: "DATA" as const,
+            sheetStatus: (collection.lines?.length ? "READY" : "MISSING") as "READY" | "MISSING",
+            sheetSource: "DATA",
+            sheetReadAt: now,
+            sheetCheckedAt: now,
+          }
+        : {}),
       originalInvoiceNo: collection.originalInvoiceNo ?? null,
       invoiceNoNormalized: normalizedInvoiceNoOrNull(collection.originalInvoiceNo, pattern),
       invoiceId:
@@ -438,15 +455,44 @@ export async function saveTripSheet(
   // Date and customer off each new invoice's PDF, after the response.
   scheduleInvoiceHeaders(tenantId, { ids: [...invoiceIds.values()], limit: 50 });
 
+  // A DATA collection's lines, by its number (unique on the trip).
+  const dataLines = new Map(
+    trip.stops.flatMap((stop) =>
+      (stop.collections ?? [])
+        .filter((c) => c.collectionSource === "DATA" && (c.lines?.length ?? 0) > 0)
+        .map((c) => [c.collectionNo, c.lines!] as const)
+    )
+  );
+
   let collections: Awaited<ReturnType<typeof db.collection.findMany>> = [];
   if (collectionRows.length > 0) {
-    await db.collection.createMany({ data: collectionRows });
-    // Each collection's office sheet, read into lines after the response.
-    scheduleCollectionSheets(tenantId, { tripSheetIds: [created.id], minIntervalMs: 0 });
-    collections = await db.collection.findMany({
-      where: { tripSheetId: created.id },
-      orderBy: { collectionNo: "asc" },
+    // The rows and a DATA collection's lines in one transaction: a collection
+    // marked READY must never stand without the lines the driver collects by.
+    collections = await db.$transaction(async (tx) => {
+      await tx.collection.createMany({ data: collectionRows });
+      const created_ = await tx.collection.findMany({
+        where: { tripSheetId: created.id },
+        orderBy: { collectionNo: "asc" },
+      });
+      const lineRows = created_.flatMap((c) =>
+        (dataLines.get(c.collectionNo) ?? []).map((l, idx) => ({
+          collectionId: c.id,
+          lineNo: idx + 1,
+          itemCode: l.itemCode,
+          shortName: l.shortName,
+          description: l.description,
+          qtyListed: l.qtyListed,
+          reasonCode: l.reasonCode,
+          type: l.type,
+        }))
+      );
+      if (lineRows.length > 0) await tx.collectionLine.createMany({ data: lineRows });
+      return created_;
     });
+    // Each office sheet (PDF collections only), read into lines after the response.
+    if (collections.some((c) => c.collectionSource === "PDF")) {
+      scheduleCollectionSheets(tenantId, { tripSheetIds: [created.id], minIntervalMs: 0 });
+    }
   }
 
   const collectionsByStop = new Map<string, typeof collections>();
@@ -498,6 +544,7 @@ const TRIP_COLLECTION_SELECT = {
   collectionNo: true,
   type: true,
   upliftSubtype: true,
+  collectionSource: true,
   notes: true,
   originalInvoiceNo: true,
   status: true,
@@ -1499,6 +1546,7 @@ interface RawCollection {
   collectionNo: string;
   type: CollectionType;
   upliftSubtype: UpliftSubtype | null;
+  collectionSource: "PDF" | "DATA";
   notes: string | null;
   originalInvoiceNo: string | null;
   status: CollectionStatus;
@@ -1536,6 +1584,7 @@ function mapCollection(collection: RawCollection): TripCollection {
     collectionNo: collection.collectionNo,
     type: collection.type,
     upliftSubtype: collection.upliftSubtype,
+    collectionSource: collection.collectionSource,
     notes: collection.notes,
     originalInvoiceNo: collection.originalInvoiceNo,
     status: collection.status,
@@ -1998,14 +2047,19 @@ export async function renormalizeInvoiceNumbers(
   invoiceConflicts: number;
   draftDeliveries: number;
   draftConflicts: number;
+  draftCollections: number;
 }> {
   const db = scopedPrisma(tenantId);
 
-  const [stops, collections, invoices, draftDeliveries] = await Promise.all([
+  const [stops, collections, invoices, draftDeliveries, draftCollections] = await Promise.all([
     db.stop.findMany({ select: { invoiceNumber: true, invoiceNoNormalized: true } }),
     db.collection.findMany({ select: { originalInvoiceNo: true, invoiceNoNormalized: true } }),
     db.invoice.findMany({ select: { id: true, invoiceNo: true, invoiceNoNormalized: true } }),
     db.tripDraftDelivery.findMany({ select: { id: true, invoiceNo: true, invoiceNoNormalized: true } }),
+    db.tripDraftCollection.findMany({
+      where: { invoiceNo: { not: null } },
+      select: { invoiceNo: true, invoiceNoNormalized: true },
+    }),
   ]);
 
   // The invoice registry is keyed on the normalized number, so a new pattern
@@ -2103,6 +2157,22 @@ export async function renormalizeInvoiceNumbers(
     );
   }
 
+  // A draft collection's invoice number is what its quantity cap and the
+  // builder's line lookup key on. Not a hold (no unique), so by raw value.
+  const draftCollectionChanges = stale(
+    draftCollections,
+    (c) => c.invoiceNo,
+    (c) => c.invoiceNoNormalized
+  );
+  if (apply) {
+    await mapWithConcurrency(
+      [...draftCollectionChanges.changes],
+      ([raw, next]) =>
+        db.tripDraftCollection.updateMany({ where: { invoiceNo: raw }, data: { invoiceNoNormalized: next } }),
+      4
+    );
+  }
+
   return {
     stops: stopChanges.count,
     collections: collectionChanges.count,
@@ -2110,5 +2180,6 @@ export async function renormalizeInvoiceNumbers(
     invoiceConflicts,
     draftDeliveries: draftChanges.length - draftConflicts,
     draftConflicts,
+    draftCollections: draftCollectionChanges.count,
   };
 }

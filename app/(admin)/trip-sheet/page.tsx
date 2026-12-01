@@ -100,6 +100,8 @@ interface TripCollection {
   expectedQty?: number | null;
   collectedQty?: number | null;
   sourceFilePath?: string | null;
+  /** DATA: entered in the trip builder — its lines came with it, no sheet is looked for. */
+  collectionSource?: "PDF" | "DATA";
   signedFilePath?: string | null;
   signedIncludesSource?: boolean;
   /** The office's decision on a CR that came back (lib/collection-confirm.ts). */
@@ -257,6 +259,8 @@ interface PreviewData {
     totalCollections?: number;
     matchedCollections?: number;
     unmatchedCollections?: number;
+    /** Collections entered in the trip builder: no document to find. */
+    dataCollections?: number;
     collectionsFolderError?: string;
     driverResults: MatchResult[];
     alreadySigned: AlreadySignedInvoice[];
@@ -307,6 +311,15 @@ const CLOUD_PER_PAGE = 10;
  * Signed deliveries on a live trip whose confirmation has not gone out.
  * Collection-only stops (no invoice number) have no confirmation to send.
  */
+/** A manual trip in the preview header: its invoices, and its collections if any. */
+function manualJobsLabel(p: { matchedInvoices: number; unmatchedInvoices: number; totalCollections?: number }): string {
+  const invoices = p.matchedInvoices + p.unmatchedInvoices;
+  const collections = p.totalCollections ?? 0;
+  const parts = [`${invoices} invoice${invoices === 1 ? "" : "s"}`];
+  if (collections > 0) parts.push(`${collections} collection${collections === 1 ? "" : "s"}`);
+  return parts.join(" · ");
+}
+
 /**
  * Whether a stop's delivery is finished. A stop with no invoice number —
  * collection-only, or its invoice taken off the run — has nothing to sign.
@@ -1749,8 +1762,10 @@ export default function TripSheetPage() {
   const unassignedResult = preview?.preview.driverResults.find(
     (r) => r.driverId === "__unassigned__"
   );
+  // On a manual trip a skipped delivery's collections still go (lib/trip-deploy.ts
+  // deployedStops), so that stop is not "nothing to deploy".
   const allStopsSkipped = preview && preview.preview.driverResults.every(
-    (r) => r.stops.every((s) => skippedInvoices.has(s.invoiceNumber))
+    (r) => r.stops.every((s) => skippedInvoices.has(s.invoiceNumber) && !(draftSource && (s.collections?.length ?? 0) > 0))
   );
 
   // Rows the sheet left unassigned are not deployed until a driver is picked,
@@ -2348,7 +2363,7 @@ export default function TripSheetPage() {
                 </h3>
                 <p className="text-xs text-ink-muted mt-0.5">
                   {draftSource
-                    ? `${draftSource.tripNumber} · ${draftSource.driverName} · ${draftSource.registration} — ${preview.preview.totalRows} invoice${preview.preview.totalRows === 1 ? "" : "s"}`
+                    ? `${draftSource.tripNumber} · ${draftSource.driverName} · ${draftSource.registration} — ${manualJobsLabel(preview.preview)}`
                     : `${uploadedFile?.name ?? importSourceFile ?? ""} — ${preview.preview.totalRows} rows parsed`}
                 </p>
               </div>
@@ -2379,7 +2394,9 @@ export default function TripSheetPage() {
                       title={
                         (preview.preview.unmatchedCollections ?? 0) > 0
                           ? `${preview.preview.unmatchedCollections} have no document in the collections Pending folder yet. They still deploy — the driver signs a generated receipt.`
-                          : "Every collection has a matching document"
+                          : (preview.preview.dataCollections ?? 0) > 0
+                            ? "Entered in the trip builder — their lines go with them, no document needed"
+                            : "Every collection has a matching document"
                       }
                     >
                       {preview.preview.totalCollections} collection
@@ -2406,6 +2423,26 @@ export default function TripSheetPage() {
                   </p>
                   <p className="text-xs text-ink-muted mt-1">
                     A manual trip cannot carry an invoice a courier sheet holds. Skip {draftSource.courierBlocked.length === 1 ? "it" : "them"} below, or take {draftSource.courierBlocked.length === 1 ? "it" : "them"} off the trip in the builder.
+                  </p>
+                </div>
+              </div>
+            )}
+
+            {draftSource && (draftSource.unprovenInvoices?.length ?? 0) > 0 && (
+              <div className="mb-4 flex items-start gap-3 px-4 py-3 rounded border border-ink-amber/40 bg-ink-amber-dim/40" role="status">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="text-ink-amber shrink-0 mt-0.5">
+                  <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
+                  <line x1="12" y1="9" x2="12" y2="13" />
+                  <line x1="12" y1="17" x2="12.01" y2="17" />
+                </svg>
+                <div className="text-sm">
+                  <p className="font-medium text-ink-black">
+                    No proof of delivery for {draftSource.unprovenInvoices.join(", ")}
+                  </p>
+                  <p className="text-xs text-ink-muted mt-1">
+                    {draftSource.unprovenInvoices.length === 1 ? "This invoice was" : "These invoices were"} never signed for in Signex or sent by
+                    courier, yet goods are being collected against {draftSource.unprovenInvoices.length === 1 ? "it" : "them"} for credit. Fine for an
+                    invoice delivered before Signex — this does not block the deploy.
                   </p>
                 </div>
               </div>
@@ -2890,16 +2927,25 @@ export default function TripSheetPage() {
                               {(stop.collections ?? []).map((c) => (
                                 <span key={c.id} className="flex items-center gap-1.5 flex-wrap">
                                   <DocChip kind={collectionKind(c)} number={c.collectionNo} />
-                                  <StatusBadge
-                                    tone={c.sourceFilePath ? "green" : "idle"}
-                                    title={
-                                      c.sourceFilePath
-                                        ? `Collection sheet found: ${c.sourceFilePath}`
-                                        : "No collection sheet in the collections folder yet — it is looked for again until the trip starts"
-                                    }
-                                  >
-                                    {c.sourceFilePath ? "Sheet found" : "No sheet yet"}
-                                  </StatusBadge>
+                                  {c.collectionSource === "DATA" ? (
+                                    <StatusBadge
+                                      tone="violet"
+                                      title={(c.lines ?? []).map((l) => `${l.qtyListed} × ${l.description}`).join("\n") || undefined}
+                                    >
+                                      {(c.lines ?? []).length} line{(c.lines ?? []).length === 1 ? "" : "s"} · entered
+                                    </StatusBadge>
+                                  ) : (
+                                    <StatusBadge
+                                      tone={c.sourceFilePath ? "green" : "idle"}
+                                      title={
+                                        c.sourceFilePath
+                                          ? `Collection sheet found: ${c.sourceFilePath}`
+                                          : "No collection sheet in the collections folder yet — it is looked for again until the trip starts"
+                                      }
+                                    >
+                                      {c.sourceFilePath ? "Sheet found" : "No sheet yet"}
+                                    </StatusBadge>
+                                  )}
                                   {/* The invoice this is credited against — NOT a
                                       delivery, so never required; shown so the office
                                       can see the collection will link to its PDF. */}

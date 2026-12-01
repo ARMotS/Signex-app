@@ -73,8 +73,10 @@ export async function uploadCollectionSheet(
     };
   }
 
+  // PDF collections only: one entered in Signex (DATA) has no office sheet,
+  // and its lines are the office's own booking.
   const pending = await db.collection.findMany({
-    where: { status: "PENDING", tripSheetId: { not: null } },
+    where: { status: "PENDING", tripSheetId: { not: null }, collectionSource: "PDF" },
     select: { id: true, collectionNo: true, customerName: true, stop: { select: { customerName: true } } },
   });
   const matches = pending.filter((c) => sameCollectionNumber(found.number, c.collectionNo));
@@ -91,7 +93,7 @@ export async function uploadCollectionSheet(
   for (const c of matches) {
     // Conditional: a driver recording an outcome meanwhile keeps what they signed against.
     const res = await db.collection.updateMany({
-      where: { id: c.id, status: "PENDING", tripSheetId: { not: null } },
+      where: { id: c.id, status: "PENDING", tripSheetId: { not: null }, collectionSource: "PDF" },
       data: { sourceFilePath: filename, sourceFileId: saved.fileId ?? null },
     });
     if (res.count === 0) continue;

@@ -13,6 +13,8 @@ import { parseTzOffset } from "@/lib/day-window";
  *
  *   ?q, from, to (YYYY-MM-DD), preset, sort — the record-filter rulebook
  *   ?show=all     allocated and unnumbered invoices too (greyed); default: only what can be picked
+ *   ?purpose=collect  picking an invoice to collect against: any numbered
+ *                 invoice can be picked, each with proofOfDelivery
  *   ?page, size   1-based page, ≤ 200 rows
  *   ?name=…       (repeatable) filenames to answer for regardless of the
  *                 filter — what was just uploaded, or picked earlier
@@ -55,6 +57,7 @@ export const GET = withAuth(async (request: NextRequest) => {
   // against it. Only ever narrows this scope's rows, so a foreign id is inert.
   const rows = await readPickerRows(ctx.tenantId, files, records, pattern, {
     exceptDraftId: params.get("draft") || undefined,
+    purpose: params.get("purpose") === "collect" ? "collect" : "deliver",
   });
 
   const result = pickerPageOf(

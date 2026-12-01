@@ -101,11 +101,12 @@ describe("resolveCollectionSource", () => {
       id: "col-1",
       collectionNo: "COL-118",
       sourceFilePath: null,
+      collectionSource: "PDF",
     });
 
     expect(name).toBe("COL-118.pdf");
     expect(updateMany).toHaveBeenCalledWith({
-      where: { id: "col-1", sourceFilePath: null },
+      where: { id: "col-1", sourceFilePath: null, collectionSource: "PDF" },
       data: { sourceFilePath: "COL-118.pdf", sourceFileId: null },
     });
   });
@@ -113,7 +114,7 @@ describe("resolveCollectionSource", () => {
   it("matches loosely, as the import does", async () => {
     write("Pending/118.pdf");
     expect(
-      await resolveCollectionSource(TENANT, { id: "col-1", collectionNo: "CR-118", sourceFilePath: null })
+      await resolveCollectionSource(TENANT, { id: "col-1", collectionNo: "CR-118", sourceFilePath: null, collectionSource: "PDF" })
     ).toBe("118.pdf");
   });
 
@@ -122,14 +123,29 @@ describe("resolveCollectionSource", () => {
       id: "col-1",
       collectionNo: "COL-118",
       sourceFilePath: "already.pdf",
+      collectionSource: "PDF",
     });
     expect(name).toBe("already.pdf");
     expect(updateMany).not.toHaveBeenCalled();
   });
 
+  it("never looks for a document for a collection entered in Signex", async () => {
+    // A trip-numbered DATA collection whose digits happen to match an office sheet.
+    write("Pending/2612010311.pdf");
+    expect(
+      await resolveCollectionSource(TENANT, {
+        id: "col-1",
+        collectionNo: "SX-261201-03-C11",
+        sourceFilePath: null,
+        collectionSource: "DATA",
+      })
+    ).toBeNull();
+    expect(updateMany).not.toHaveBeenCalled();
+  });
+
   it("returns null, and records nothing, when there is still no document", async () => {
     expect(
-      await resolveCollectionSource(TENANT, { id: "col-1", collectionNo: "COL-999", sourceFilePath: null })
+      await resolveCollectionSource(TENANT, { id: "col-1", collectionNo: "COL-999", sourceFilePath: null, collectionSource: "PDF" })
     ).toBeNull();
     expect(updateMany).not.toHaveBeenCalled();
   });

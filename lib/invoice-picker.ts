@@ -30,6 +30,15 @@ import type { InvoiceRecordRow } from "./invoice-folder-listing";
 
 export type PickerState = AllocationState | "NO_NUMBER";
 
+/**
+ * What the invoices are picked for. "deliver" (the default): only AVAILABLE
+ * can be picked — an invoice goes out once. "collect" (a collection against
+ * an invoice, session 8): any numbered invoice — an invoice can have several
+ * returns, and the quantity cap is the builder's — with `proofOfDelivery`
+ * saying whether Signex holds proof it was delivered (warned, never refused).
+ */
+export type PickerPurpose = "deliver" | "collect";
+
 export const PICKER_STATE_LABEL: Record<PickerState, string> = {
   ...ALLOCATION_LABEL,
   NO_NUMBER: "No invoice number",
@@ -59,6 +68,8 @@ export interface PickerInvoice {
   draft: { id: string; tripNumber: string } | null;
   /** Another file in the folder has the same invoice number. */
   duplicate: boolean;
+  /** Signed for (a stop, or a signed copy filed), or handed to a courier on a completed sheet. */
+  proofOfDelivery: boolean;
 }
 
 /** The minimum of a folder file the picker needs (lib/invoices.ts's InvoiceFile). */
@@ -77,14 +88,18 @@ export function buildPickerRows(
   files: PickerFile[],
   records: ReadonlyMap<string, Pick<InvoiceRecordRow, "id" | "invoiceDate" | "customerName" | "deliverToName" | "billToName">>,
   allocations: ReadonlyMap<string, InvoiceAllocation>,
-  pattern: InvoiceNoPattern
+  pattern: InvoiceNoPattern,
+  purpose: PickerPurpose = "deliver"
 ): PickerInvoice[] {
-  const keyOf = files.map((f) => normalizeInvoiceNo(f.name, pattern));
+  const keyed = files.map((f) => ({ f, key: normalizeInvoiceNo(f.name, pattern) }));
+  // Collecting: the invoice is picked, not a file — its signed copy is the
+  // same invoice, so it is listed only when no original is in the folder.
+  const originals = new Set(keyed.filter((x) => !x.f.isSigned && x.key).map((x) => x.key));
+  const listed = purpose === "collect" ? keyed.filter((x) => !x.f.isSigned || !originals.has(x.key)) : keyed;
   const seen = new Map<string, number>();
-  for (const k of keyOf) if (k) seen.set(k, (seen.get(k) ?? 0) + 1);
+  for (const { key: k } of listed) if (k) seen.set(k, (seen.get(k) ?? 0) + 1);
 
-  return files.map((f, i) => {
-    const key = keyOf[i];
+  return listed.map(({ f, key }) => {
     const r = key ? records.get(key) : undefined;
     const a = key ? allocations.get(key) : undefined;
     const state: PickerState = !key ? "NO_NUMBER" : a?.state ?? "AVAILABLE";
@@ -99,11 +114,12 @@ export function buildPickerRows(
       customerName: r?.customerName ?? r?.deliverToName ?? r?.billToName ?? null,
       state,
       stateLabel: PICKER_STATE_LABEL[state],
-      selectable: state === "AVAILABLE",
+      selectable: purpose === "collect" ? state !== "NO_NUMBER" : state === "AVAILABLE",
       run: a?.run ? { tripSheetId: a.run.tripSheetId, tripName: a.run.tripName, driverName: a.run.driverName } : null,
       courierSheet: a?.courierSheet ?? null,
       draft: a?.draft ?? null,
       duplicate: !!key && (seen.get(key) ?? 0) > 1,
+      proofOfDelivery: !!a && (a.signed || !!a.courierSheet?.completed),
     };
   });
 }
@@ -175,7 +191,7 @@ export async function readPickerRows(
   files: PickerFile[],
   records: ReadonlyMap<string, InvoiceRecordRow>,
   pattern: InvoiceNoPattern,
-  opts: { exceptDraftId?: string } = {}
+  opts: { exceptDraftId?: string; purpose?: PickerPurpose } = {}
 ): Promise<PickerInvoice[]> {
   const keys: string[] = [];
   const signedKeys = new Set<string>();
@@ -186,5 +202,5 @@ export async function readPickerRows(
     if (f.isSigned) signedKeys.add(key);
   }
   const allocations = await readInvoiceAllocations(tenantId, keys, { signedKeys, exceptDraftId: opts.exceptDraftId });
-  return buildPickerRows(files, records, allocations, pattern);
+  return buildPickerRows(files, records, allocations, pattern, opts.purpose);
 }

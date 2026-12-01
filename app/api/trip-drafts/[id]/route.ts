@@ -21,8 +21,10 @@ export const GET = withAuth(async (_request: NextRequest, { params }: Ctx) => {
 /**
  * PUT /api/trip-drafts/[id]
  * Body: { tripDate, driverId, vehicleId, stops: [{ customerName, deliveries:
- * [{ invoiceNo, pdfFilename, nop }] }], basedOn } — the whole draft, replacing
- * what is stored, conditional on `basedOn` (the updatedAt it was loaded at).
+ * [{ invoiceNo, pdfFilename, nop }], collections: [{ collectionNo, invoiceNo,
+ * kind, reason, reasonNote, notes, nop, lines }] }], basedOn } — the whole
+ * draft, replacing what is stored, conditional on `basedOn` (the updatedAt it
+ * was loaded at). New collections are numbered by the server.
  */
 export const PUT = withAuth(async (request: NextRequest, { params }: Ctx) => {
   const ctx = await getScope();
