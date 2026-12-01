@@ -6,6 +6,9 @@ import { readDraftInput } from "@/lib/trip-draft-input";
 
 type Ctx = { params: Promise<{ id: string }> };
 
+/** Loading a draft looks up proof of delivery (by name, over Graph when the index is not ready). */
+export const maxDuration = 30;
+
 // Every lookup is scoped: another scope's draft is not found (404), the same
 // answer as an id that exists nowhere.
 
@@ -21,8 +24,10 @@ export const GET = withAuth(async (_request: NextRequest, { params }: Ctx) => {
 /**
  * PUT /api/trip-drafts/[id]
  * Body: { tripDate, driverId, vehicleId, stops: [{ customerName, deliveries:
- * [{ invoiceNo, pdfFilename, nop }] }], basedOn } — the whole draft, replacing
- * what is stored, conditional on `basedOn` (the updatedAt it was loaded at).
+ * [{ invoiceNo, pdfFilename, nop }], collections: [{ collectionNo, invoiceNo,
+ * kind, reason, reasonNote, notes, nop, lines }] }], basedOn } — the whole
+ * draft, replacing what is stored, conditional on `basedOn` (the updatedAt it
+ * was loaded at). New collections are numbered by the server.
  */
 export const PUT = withAuth(async (request: NextRequest, { params }: Ctx) => {
   const ctx = await getScope();

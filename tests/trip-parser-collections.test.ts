@@ -56,7 +56,7 @@ vi.mock("@/lib/db-scoped", () => ({
   }),
 }));
 
-import { parseTripSheet, parseCollectionTyping, collectMissingInvoices } from "@/lib/trip-parser";
+import { parseTripSheet, parseCollectionTyping, collectMissingInvoices, buildTripPreview, type ParsedRow } from "@/lib/trip-parser";
 
 const TENANT = "tenant-1";
 
@@ -737,5 +737,81 @@ describe("fixture: Date | Driver | REG No | CUSTOMER | INVOICE NO | COLLECTIONNO
     ]);
 
     expect(result.driverResults[0].stops[0].collections![0].expectedQty).toBe(5);
+  });
+});
+
+// ─── A collection entered in the trip builder (DATA) ──────────────────────
+
+describe("a DATA collection row (the trip builder)", () => {
+  const row = (over: Partial<ParsedRow>): ParsedRow => ({
+    date: "01/12/2026",
+    driverName: "John Smith",
+    regNo: "CA 123-456",
+    customerName: "Acme Hardware",
+    invoiceNumber: "",
+    collectionNo: "",
+    collectionType: "",
+    originalInvoiceNo: "",
+    collectQty: null,
+    nop: 0,
+    ...over,
+  });
+
+  it("joins the customer's delivery stop, carries its lines, and is never matched to an office sheet", async () => {
+    // An office sheet whose digits match the manual number must not be attached.
+    collectionDocs = [doc("2612010311")];
+    const result = await buildTripPreview(TENANT, [
+      row({ invoiceNumber: "INV-2041", nop: 2 }),
+      row({
+        collectionNo: "SX-261201-03-C11",
+        collectionType: "Credit Return",
+        originalInvoiceNo: "INV-2042",
+        collectQty: 3,
+        manual: {
+          source: "DATA",
+          notes: "Back door",
+          lines: [{ itemCode: "658A 24", shortName: "SINE", description: "Pure sine inverter", qty: 2, uom: "EACH", reasonCode: "Damaged" }],
+        },
+      }),
+    ]);
+
+    expect(result.success).toBe(true);
+    expect(result.totalCollections).toBe(1);
+    expect(result.dataCollections).toBe(1);
+    expect(result.matchedCollections).toBe(0);
+    expect(result.unmatchedCollections).toBe(0);
+
+    const stops = result.driverResults[0].stops;
+    expect(stops).toHaveLength(1);
+    expect(stops[0].invoiceNumber).toBe("INV-2041");
+    expect(stops[0].collections).toEqual([
+      expect.objectContaining({
+        collectionNo: "SX-261201-03-C11",
+        collectionSource: "DATA",
+        type: "CREDIT_RETURN",
+        notes: "Back door",
+        originalInvoiceNo: "INV-2042",
+        originalInvoiceFile: "INV-2042.pdf",
+        expectedQty: 3,
+        sourceFileId: null,
+        sourceFilePath: null,
+        lines: [
+          { lineNo: 1, itemCode: "658A 24", shortName: "SINE", description: "Pure sine inverter", qtyListed: 2, reasonCode: "Damaged", type: "CREDIT_RETURN" },
+        ],
+      }),
+    ]);
+  });
+
+  it("an uplift's lines are uplift lines", async () => {
+    const result = await buildTripPreview(TENANT, [
+      row({
+        collectionNo: "SX-261201-03-C1",
+        collectionType: "Crates",
+        manual: { source: "DATA", notes: null, lines: [{ itemCode: null, shortName: null, description: "Crates", qty: 6, uom: null, reasonCode: null }] },
+      }),
+    ]);
+    const c = result.driverResults[0].stops[0].collections![0];
+    expect(c).toMatchObject({ type: "NON_CREDIT_UPLIFT", upliftSubtype: "EQUIPMENT_OR_CRATES" });
+    expect(c.lines![0].type).toBe("NON_CREDIT_UPLIFT");
   });
 });

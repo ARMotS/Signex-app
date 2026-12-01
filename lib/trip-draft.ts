@@ -13,6 +13,11 @@
  *     — the same matching, grouping, gates and save as an uploaded sheet. A
  *     manual trip additionally BLOCKS an invoice on a courier sheet (the Excel
  *     route only warns), and must have a driver and a vehicle chosen on purpose.
+ *   • Collections (session 8) ride the same rows: each becomes a COLLECTNO row
+ *     carrying its lines (ParsedRow.manual) and deploys as a DATA collection.
+ *     Numbered {tripNumber}-C{n} by the server; against an invoice its lines
+ *     are capped at what is not yet collected or booked, and the invoice's
+ *     lines must be read and right (OK) before the trip deploys.
  */
 
 import crypto from "crypto";
@@ -25,7 +30,23 @@ import { issueManualTripNumber } from "./trip-number";
 import { ALLOCATION_LABEL, readInvoiceAllocations, type AllocationState } from "./invoice-allocation";
 import { buildTripPreview, type ParsedRow, type ParseResult } from "./trip-parser";
 import { readInvoiceFolderListing } from "./invoice-folder-listing";
-import { draftReadiness, type DraftInput } from "./trip-draft-input";
+import {
+  collectKindSheetText,
+  draftReadiness,
+  returnReasonText,
+  type CollectKind,
+  type DraftInput,
+  type ReturnReason,
+} from "./trip-draft-input";
+import {
+  provenDeliveries,
+  readCollectionInvoices,
+  readInvoiceBookings,
+  storedDraftLines,
+  type BookingReader,
+  type StoredDraftLine,
+} from "./draft-collections";
+import { overbookings, type Overbooking } from "./collection-booking";
 import {
   deployGates,
   deploysSomething,
@@ -65,6 +86,25 @@ export interface DraftDeliveryView {
   heldBy: string | null;
 }
 
+export interface DraftCollectionView {
+  /** {tripNumber}-C{n}, issued by the server on the save that added it. */
+  collectionNo: string;
+  invoiceNo: string | null;
+  invoiceNoNormalized: string | null;
+  /** The invoice registry row (against an invoice): its lines and review panel. */
+  recordId: string | null;
+  kind: CollectKind;
+  reason: ReturnReason | null;
+  reasonNote: string | null;
+  notes: string | null;
+  nop: number;
+  lines: StoredDraftLine[];
+  /** Against an invoice: Signex holds proof it was delivered. Null for custom. */
+  proofOfDelivery: boolean | null;
+  /** Against an invoice: its lines' read status (null = not read yet). */
+  linesStatus: string | null;
+}
+
 export interface DraftView {
   id: string;
   tripNumber: string;
@@ -77,7 +117,7 @@ export interface DraftView {
   createdBy: string;
   createdAt: string;
   deploying: boolean;
-  stops: { id: string; customerName: string; deliveries: DraftDeliveryView[] }[];
+  stops: { id: string; customerName: string; deliveries: DraftDeliveryView[]; collections: DraftCollectionView[] }[];
 }
 
 const DRAFT_SELECT = {
@@ -91,6 +131,7 @@ const DRAFT_SELECT = {
   createdBy: true,
   createdAt: true,
   deployClaimedAt: true,
+  collectionSeq: true,
   stops: {
     orderBy: { position: "asc" },
     select: {
@@ -100,27 +141,62 @@ const DRAFT_SELECT = {
         orderBy: { position: "asc" },
         select: { invoiceNo: true, invoiceNoNormalized: true, pdfFilename: true, nop: true },
       },
+      collections: {
+        orderBy: { position: "asc" },
+        select: {
+          collectionNo: true,
+          type: true,
+          upliftSubtype: true,
+          invoiceNo: true,
+          invoiceNoNormalized: true,
+          nop: true,
+          notes: true,
+          reason: true,
+          reasonNote: true,
+          lines: true,
+        },
+      },
     },
   },
 } satisfies Prisma.TripDraftSelect;
+
+/** The builder's kind, from what is stored. */
+const kindOf = (type: string, upliftSubtype: string | null): CollectKind =>
+  type === "CREDIT_RETURN" ? "CREDIT_RETURN" : ((upliftSubtype ?? "COMPANY_PARCEL") as CollectKind);
+
+/** What is stored, from the builder's kind. */
+const typingOf = (kind: CollectKind) =>
+  kind === "CREDIT_RETURN"
+    ? { type: "CREDIT_RETURN" as const, upliftSubtype: null }
+    : { type: "NON_CREDIT_UPLIFT" as const, upliftSubtype: kind as Exclude<CollectKind, "CREDIT_RETURN"> };
 
 type DraftRow = Prisma.TripDraftGetPayload<{ select: typeof DRAFT_SELECT }>;
 
 const claimLive = (claimedAt: Date | null, now = Date.now()) =>
   !!claimedAt && now - claimedAt.getTime() < DRAFT_DEPLOY_LEASE_MS;
 
-async function toView(tenantId: string, d: DraftRow): Promise<DraftView> {
+/**
+ * @param opts.proof Look up proof of delivery for collections against an
+ *   invoice (load and preview). A save answers without it (null): the builder
+ *   keeps what it already shows, and an autosave never waits on a lookup.
+ */
+async function toView(tenantId: string, d: DraftRow, opts: { proof?: boolean } = {}): Promise<DraftView> {
+  const withProof = opts.proof ?? true;
   const keys = d.stops.flatMap((s) => s.deliveries.map((x) => x.invoiceNoNormalized));
-  const [allocations, records] = await Promise.all([
+  const collectionKeys = d.stops.flatMap((s) => s.collections.map((c) => c.invoiceNoNormalized ?? "")).filter(Boolean);
+  const allKeys = [...new Set([...keys, ...collectionKeys])];
+  const [allocations, records, proven] = await Promise.all([
     readInvoiceAllocations(tenantId, keys, { exceptDraftId: d.id }),
-    keys.length
+    allKeys.length
       ? scopedPrisma(tenantId).invoice.findMany({
-          where: { invoiceNoNormalized: { in: keys } },
-          select: { id: true, invoiceNoNormalized: true },
+          where: { invoiceNoNormalized: { in: allKeys } },
+          select: { id: true, invoiceNoNormalized: true, linesStatus: true },
         })
       : Promise.resolve([]),
+    collectionKeys.length && withProof ? provenDeliveries(tenantId, collectionKeys) : Promise.resolve(null),
   ]);
   const recordIdOf = new Map(records.map((r) => [r.invoiceNoNormalized, r.id]));
+  const linesStatusOf = new Map(records.map((r) => [r.invoiceNoNormalized, r.linesStatus]));
   return {
     id: d.id,
     tripNumber: d.tripNumber,
@@ -152,13 +228,27 @@ async function toView(tenantId: string, d: DraftRow): Promise<DraftView> {
                 : null,
         };
       }),
+      collections: s.collections.map((c) => ({
+        collectionNo: c.collectionNo,
+        invoiceNo: c.invoiceNo,
+        invoiceNoNormalized: c.invoiceNoNormalized,
+        recordId: c.invoiceNoNormalized ? recordIdOf.get(c.invoiceNoNormalized) ?? null : null,
+        kind: kindOf(c.type, c.upliftSubtype),
+        reason: (c.reason as ReturnReason | null) ?? null,
+        reasonNote: c.reasonNote,
+        notes: c.notes,
+        nop: c.nop,
+        lines: storedDraftLines(c.lines),
+        proofOfDelivery: c.invoiceNoNormalized && proven ? proven.has(c.invoiceNoNormalized) : null,
+        linesStatus: c.invoiceNoNormalized ? linesStatusOf.get(c.invoiceNoNormalized) ?? null : null,
+      })),
     })),
   };
 }
 
-export async function getDraft(tenantId: string, id: string): Promise<DraftView | null> {
+export async function getDraft(tenantId: string, id: string, opts: { proof?: boolean } = {}): Promise<DraftView | null> {
   const d = await scopedPrisma(tenantId).tripDraft.findFirst({ where: { id }, select: DRAFT_SELECT });
-  return d ? toView(tenantId, d) : null;
+  return d ? toView(tenantId, d, opts) : null;
 }
 
 export interface DraftSummary {
@@ -169,6 +259,7 @@ export interface DraftSummary {
   registration: string | null;
   stops: number;
   invoices: number;
+  collections: number;
   updatedAt: string;
   updatedBy: string;
 }
@@ -186,7 +277,7 @@ export async function listDrafts(tenantId: string): Promise<DraftSummary[]> {
       updatedBy: true,
       driver: { select: { name: true } },
       vehicle: { select: { registration: true } },
-      _count: { select: { stops: true, deliveries: true } },
+      _count: { select: { stops: true, deliveries: true, collections: true } },
     },
   });
   return rows.map((r) => ({
@@ -197,6 +288,7 @@ export async function listDrafts(tenantId: string): Promise<DraftSummary[]> {
     registration: r.vehicle?.registration ?? null,
     stops: r._count.stops,
     invoices: r._count.deliveries,
+    collections: r._count.collections,
     updatedAt: r.updatedAt.toISOString(),
     updatedBy: r.updatedBy,
   }));
@@ -258,6 +350,19 @@ export async function saveDraft(
   const current = await db.tripDraft.findFirst({ where: { id }, select: DRAFT_SELECT });
   if (!current) return { ok: false, status: 404, code: "NOT_FOUND", error: "Draft trip not found" };
 
+  // A builder on the previous bundle sends no collections at all. Read as
+  // "none", its next autosave would delete a colleague's collections, so it is
+  // refused while the draft has any (the old tab reloads the draft and stops).
+  if (input.collectionsOmitted && current.stops.some((s) => s.collections.length > 0)) {
+    return {
+      ok: false,
+      status: 409,
+      code: "BUILDER_OUTDATED",
+      error: "Signex has been updated and this draft now has collections. Reload the page to keep editing it.",
+      draft: (await getDraft(tenantId, id)) ?? undefined,
+    };
+  }
+
   const pattern = await readInvoiceNoPattern(tenantId);
   const keyed = input.stops.map((s) => ({
     ...s,
@@ -269,6 +374,47 @@ export async function saveDraft(
   if (noKey) {
     return { ok: false, status: 400, code: "NO_INVOICE_NUMBER", error: `"${noKey.invoiceNo}" holds no invoice number.` };
   }
+
+  // Collections: their invoice (if any) by normalized number, and their number.
+  const collections = input.stops.flatMap((s, i) =>
+    s.collections.map((c) => ({ ...c, stopIndex: i, key: c.invoiceNo ? normalizeInvoiceNo(c.invoiceNo, pattern) : null }))
+  );
+  const badCollectionInvoice = collections.find((c) => c.invoiceNo && !c.key);
+  if (badCollectionInvoice) {
+    return {
+      ok: false,
+      status: 400,
+      code: "NO_INVOICE_NUMBER",
+      error: `"${badCollectionInvoice.invoiceNo}" holds no invoice number.`,
+    };
+  }
+  const collectedKeys = new Set<string>();
+  for (const c of collections) {
+    if (!c.key) continue;
+    if (collectedKeys.has(c.key)) {
+      return {
+        ok: false,
+        status: 400,
+        code: "DUPLICATE_COLLECTION",
+        error: `Invoice ${c.invoiceNo} already has a collection on this trip — add the lines to that one.`,
+      };
+    }
+    collectedKeys.add(c.key);
+  }
+
+  // Numbers: one already issued on this draft is kept; anything else (new,
+  // or a number this draft never issued) gets the next one. Never reused.
+  const issued = new Set(current.stops.flatMap((s) => s.collections.map((c) => c.collectionNo)));
+  const kept = new Set<string>();
+  let seq = current.collectionSeq;
+  const numbered = collections.map((c) => {
+    if (c.collectionNo && issued.has(c.collectionNo) && !kept.has(c.collectionNo)) {
+      kept.add(c.collectionNo);
+      return { ...c, collectionNo: c.collectionNo };
+    }
+    seq += 1;
+    return { ...c, collectionNo: `${current.tripNumber}-C${seq}` };
+  });
   const seen = new Set<string>();
   for (const d of all) {
     if (seen.has(d.key)) {
@@ -320,12 +466,14 @@ export async function saveDraft(
   }
 
   try {
-    const saved = await db.$transaction(async (tx) => {
+    const saved = await db.$transaction(async (tx): Promise<boolean> => {
       const now = new Date();
       const claim = await tx.tripDraft.updateMany({
         where: {
           id,
           updatedAt: basedOn,
+          // The numbers above were issued from this counter.
+          collectionSeq: current.collectionSeq,
           OR: [{ deployClaimedAt: null }, { deployClaimedAt: { lt: new Date(now.getTime() - DRAFT_DEPLOY_LEASE_MS) } }],
         },
         data: {
@@ -334,9 +482,27 @@ export async function saveDraft(
           vehicleId: input.vehicleId,
           updatedBy: opts.userName,
           deployClaimedAt: null,
+          collectionSeq: seq,
         },
       });
       if (claim.count === 0) return false;
+
+      // The quantity cap, checked under a lock per invoice collected against:
+      // two dispatchers booking the last units of one invoice on two drafts at
+      // once are serialised here, and the second reads the first's booking. A
+      // transaction-scoped advisory lock holds no row and touches no data, so
+      // the raw call is safe on the scoped client (the lock key carries the
+      // scope); sorted, so two saves never wait on each other in a cycle.
+      // Only the save books: a deploy turns a draft's booking into collection
+      // rows it already held, so it needs no lock (its re-check is for a
+      // re-read invoice, not a race).
+      if (collectedKeys.size > 0) {
+        for (const key of [...collectedKeys].sort()) {
+          await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`draft-collection:${tenantId}:${key}`}, 0))`;
+        }
+        const refusal = await checkCollectionBookings(tenantId, id, collections, tx);
+        if (refusal) throw new BookingRefused(refusal);
+      }
 
       // Rows are recreated on every save: nothing points at a draft row.
       await tx.tripDraftStop.deleteMany({ where: { draftId: id } });
@@ -362,6 +528,26 @@ export async function saveDraft(
           }))
         );
         if (deliveries.length > 0) await tx.tripDraftDelivery.createMany({ data: deliveries });
+        const positionInStop = new Map<number, number>();
+        const collectionRows = numbered.map((c) => {
+          const position = (positionInStop.get(c.stopIndex) ?? 0) + 1;
+          positionInStop.set(c.stopIndex, position);
+          return {
+            draftId: id,
+            stopId: stops[c.stopIndex].id,
+            position,
+            collectionNo: c.collectionNo,
+            ...typingOf(c.kind),
+            invoiceNo: c.invoiceNo,
+            invoiceNoNormalized: c.key,
+            nop: c.nop,
+            notes: c.notes,
+            reason: c.reason,
+            reasonNote: c.reasonNote,
+            lines: c.lines.map((l) => ({ ...l })) as unknown as Prisma.InputJsonValue,
+          };
+        });
+        if (collectionRows.length > 0) await tx.tripDraftCollection.createMany({ data: collectionRows });
       }
       return true;
     });
@@ -380,6 +566,7 @@ export async function saveDraft(
           };
     }
   } catch (err) {
+    if (err instanceof BookingRefused) return err.refusal;
     // Another draft took one of the new invoices between the check and the write.
     if (isUniqueViolation(err)) {
       return {
@@ -392,10 +579,81 @@ export async function saveDraft(
     throw err;
   }
 
-  // Deleted by a colleague between the save and this read.
-  const saved = await getDraft(tenantId, id);
+  // Deleted by a colleague between the save and this read. No proof lookup:
+  // the builder keeps what it shows (see toView).
+  const saved = await getDraft(tenantId, id, { proof: false });
   if (!saved) return { ok: false, status: 404, code: "NOT_FOUND", error: "Draft trip not found" };
   return { ok: true, draft: saved };
+}
+
+/**
+ * Collections against an invoice must fit in what the invoice has left: its
+ * lines read (a booking against an unread invoice cannot be checked), and no
+ * line booked beyond its quantity less what other collections and drafts have
+ * taken. Null when they fit. Shared by the save and the deploy's preview.
+ */
+type BookingRefusal = { ok: false; status: 409 | 400; code: string; error: string; invoices?: unknown[] };
+
+/** Rolls the save's transaction back with the refusal to answer. */
+class BookingRefused extends Error {
+  constructor(readonly refusal: BookingRefusal) {
+    super(refusal.error);
+  }
+}
+
+async function checkCollectionBookings(
+  tenantId: string,
+  draftId: string,
+  collections: { invoiceNo: string | null; key: string | null; lines: { itemCode: string | null; shortName: string | null; description: string; qty: number }[] }[],
+  db?: BookingReader
+): Promise<BookingRefusal | null> {
+  const against = collections.filter((c) => c.key);
+  if (against.length === 0) return null;
+  const keys = against.map((c) => c.key!);
+  // One after the other on a transaction client: it is one connection.
+  const invoices = await readCollectionInvoices(tenantId, keys, db);
+  const bookings = await readInvoiceBookings(tenantId, keys, { exceptDraftId: draftId, db });
+
+  const unknown = against.filter((c) => !invoices.get(c.key!));
+  if (unknown.length > 0) {
+    return {
+      ok: false,
+      status: 400,
+      code: "INVOICE_NOT_FOUND",
+      error: `${unknown.map((c) => c.invoiceNo).join(", ")} is not a registered invoice. Pick it from the invoice list.`,
+    };
+  }
+  const unread = against.filter((c) => c.lines.length > 0 && !invoices.get(c.key!)!.linesStatus);
+  if (unread.length > 0) {
+    return {
+      ok: false,
+      status: 409,
+      code: "LINES_NOT_READ",
+      error: `Read the lines of ${unread.map((c) => c.invoiceNo).join(", ")} before booking from them.`,
+    };
+  }
+
+  const over: { invoiceNo: string; lines: Overbooking[] }[] = [];
+  for (const c of against) {
+    const inv = invoices.get(c.key!)!;
+    const lines = overbookings(inv.lines, bookings.get(c.key!) ?? [], c.lines);
+    if (lines.length > 0) over.push({ invoiceNo: c.invoiceNo!, lines });
+  }
+  if (over.length > 0) {
+    const first = over[0];
+    const line = first.lines[0];
+    return {
+      ok: false,
+      status: 409,
+      code: "OVER_COLLECTED",
+      error:
+        line.reason === "NOT_ON_INVOICE"
+          ? `${first.invoiceNo}: "${line.description}" is no longer on the invoice — its lines were read again. Remove that line from the collection.`
+          : `${first.invoiceNo}: ${line.description} — ${line.over} more than the invoice has left to collect. Another collection or draft may have booked it meanwhile.`,
+      invoices: over,
+    };
+  }
+  return null;
 }
 
 /**
@@ -452,20 +710,28 @@ export async function deleteDraft(
 // ─── Preview and deploy ───────────────────────────────────────────────────
 
 /**
- * The draft as trip sheet rows, in run order: one row per invoice, as an
- * Excel sheet would carry it. Pure.
+ * The draft as trip sheet rows, in run order: one row per invoice, then one
+ * per collection, as an Excel sheet would carry them — so the preview groups
+ * a stop's collections with its delivery exactly as it groups a sheet's.
+ *
+ * A collection row is the shape a sheet's collection row has after parsing
+ * (INVOICENO moved to originalInvoiceNo, NOP the parcels to collect), plus
+ * `manual`: its lines, and no document to look for. Pure.
  */
 export function draftRows(
-  draft: Pick<DraftView, "tripDate" | "stops">,
+  draft: Pick<DraftView, "tripDate"> & {
+    stops: (Pick<DraftView["stops"][number], "customerName" | "deliveries"> & {
+      collections: Pick<DraftCollectionView, "collectionNo" | "invoiceNo" | "kind" | "reason" | "reasonNote" | "notes" | "nop" | "lines">[];
+    })[];
+  },
   driverName: string,
   registration: string
 ): ParsedRow[] {
   const [y, m, d] = draft.tripDate.split("-");
-  return draft.stops.flatMap((s) =>
-    s.deliveries.map((x) => ({
-      date: `${d}/${m}/${y}`,
-      driverName,
-      regNo: registration,
+  const base = { date: `${d}/${m}/${y}`, driverName, regNo: registration };
+  return draft.stops.flatMap((s) => [
+    ...s.deliveries.map((x) => ({
+      ...base,
       customerName: s.customerName,
       invoiceNumber: x.invoiceNo,
       collectionNo: "",
@@ -473,8 +739,33 @@ export function draftRows(
       originalInvoiceNo: "",
       collectQty: null,
       nop: x.nop,
-    }))
-  );
+    })),
+    ...s.collections.map((c) => {
+      const reasonCode = c.kind === "CREDIT_RETURN" ? returnReasonText(c.reason, c.reasonNote) : null;
+      return {
+        ...base,
+        customerName: s.customerName,
+        invoiceNumber: "",
+        collectionNo: c.collectionNo,
+        collectionType: collectKindSheetText(c.kind),
+        originalInvoiceNo: c.invoiceNo ?? "",
+        collectQty: c.nop || null,
+        nop: 0,
+        manual: {
+          source: "DATA" as const,
+          notes: c.notes,
+          lines: c.lines.map((l) => ({
+            itemCode: l.itemCode,
+            shortName: l.shortName,
+            description: l.description,
+            qty: l.qty,
+            uom: l.uom,
+            reasonCode,
+          })),
+        },
+      };
+    }),
+  ]);
 }
 
 /** What the preview screen needs to know about the manual trip behind it. */
@@ -485,6 +776,12 @@ export interface ManualPreviewInfo {
   registration: string;
   /** Invoices on a courier sheet: a manual trip refuses them (the Excel route warns). */
   courierBlocked: string[];
+  /**
+   * Invoices collected against with no proof of delivery in Signex (never
+   * signed for, nor handed to a courier) — warned about, never refused: an
+   * invoice delivered before Signex may still need a credit.
+   */
+  unprovenInvoices: string[];
   /**
    * The draft's version (updatedAt) this preview was built from. The deploy
    * sends it back and is refused if the draft has changed since: unlike a
@@ -514,10 +811,41 @@ async function prepareDraft(tenantId: string, id: string): Promise<PreparedDraft
     tripDate: draft.tripDate,
     driverId: draft.driverId,
     vehicleId: draft.vehicleId,
-    stops: draft.stops.map((s) => ({ customerName: s.customerName, deliveries: s.deliveries })),
+    stops: draft.stops.map((s) => ({
+      customerName: s.customerName,
+      deliveries: s.deliveries,
+      collections: s.collections,
+    })),
   });
   if (missing.length > 0) {
     return { ok: false, status: 400, body: { error: missing.join(" "), code: "DRAFT_INCOMPLETE", missing } };
+  }
+
+  // Collections against an invoice: its lines read and right, and what is
+  // booked still fits — another collection may have taken some since the save.
+  const against = draft.stops.flatMap((s) => s.collections).filter((c) => c.invoiceNoNormalized);
+  const unchecked = against.filter((c) => c.linesStatus !== "OK");
+  if (unchecked.length > 0) {
+    const names = unchecked.map((c) => c.invoiceNo).join(", ");
+    return {
+      ok: false,
+      status: 409,
+      body: {
+        error: `Check the lines of ${names} first: a collection is booked from an invoice's lines, and ${unchecked.length === 1 ? "they have" : "theirs have"} not been read or need review. Open the collection in the builder.`,
+        code: "INVOICE_NEEDS_REVIEW",
+        invoices: unchecked.map((c) => ({ invoiceNo: c.invoiceNo, linesStatus: c.linesStatus })),
+      },
+    };
+  }
+  const booking = await checkCollectionBookings(
+    tenantId,
+    draft.id,
+    against.map((c) => ({ invoiceNo: c.invoiceNo, key: c.invoiceNoNormalized, lines: c.lines }))
+  );
+  if (booking) {
+    const { status, ok: _refused, ...body } = booking;
+    void _refused;
+    return { ok: false, status, body };
   }
 
   const [driver, vehicle] = await Promise.all([
@@ -560,6 +888,7 @@ async function prepareDraft(tenantId: string, id: string): Promise<PreparedDraft
       driverName: driver.name,
       registration: vehicle.registration,
       courierBlocked,
+      unprovenInvoices: against.filter((c) => c.proofOfDelivery === false).map((c) => c.invoiceNo!),
       version: draft.updatedAt,
     },
   };
@@ -589,8 +918,25 @@ export async function deployDraft(
 ): Promise<{ ok: true; tripSheets: number; totalStops: number } | { ok: false; status: number; body: Record<string, unknown> }> {
   const db = scopedPrisma(tenantId);
   const now = new Date();
-  const before = await db.tripDraft.findFirst({ where: { id }, select: { updatedAt: true } });
+  const before = await db.tripDraft.findFirst({ where: { id }, select: { updatedAt: true, tripNumber: true } });
   if (!before) return { ok: false, status: 404, body: { error: "Draft trip not found", code: "NOT_FOUND" } };
+  // Already live (or completed) under its number: a deploy whose draft delete
+  // failed. Deploying it again would send its collections out twice —
+  // ALREADY_ON_RUN guards deliveries only.
+  const [liveRun, archivedRun] = await Promise.all([
+    db.tripSheet.count({ where: { source: "MANUAL", sourceFilename: before.tripNumber } }),
+    db.completedTripSheet.count({ where: { source: "MANUAL", sourceFilename: before.tripNumber } }),
+  ]);
+  if (liveRun + archivedRun > 0) {
+    return {
+      ok: false,
+      status: 409,
+      body: {
+        error: `${before.tripNumber} has already been deployed. This draft is left over — delete it.`,
+        code: "ALREADY_DEPLOYED",
+      },
+    };
+  }
   if (!opts.basedOn) {
     return { ok: false, status: 400, body: { error: "Preview the trip again before deploying it.", code: "BASED_ON_REQUIRED" } };
   }
@@ -658,9 +1004,14 @@ export async function deployDraft(
       });
     }
 
+    // A skipped delivery's stop keeps its collections (as a collection-only
+    // stop): the draft is deleted on deploy, so a collection dropped with the
+    // delivery would be gone with no record.
     const gate = deployGates(prepared.preview, opts.skipInvoices, null);
     if (gate) return refuse(gate);
-    if (!deploysSomething(prepared.preview, opts.skipInvoices, null)) return refuse(NOTHING_TO_DEPLOY);
+    if (!deploysSomething(prepared.preview, opts.skipInvoices, null, { keepCollectionsOfSkipped: true })) {
+      return refuse(NOTHING_TO_DEPLOY);
+    }
 
     let result: { tripSheets: number; totalStops: number };
     try {
@@ -671,6 +1022,7 @@ export async function deployDraft(
         sourceFilename: prepared.draft.tripNumber,
         source: "MANUAL",
         vehicleId: prepared.vehicleId,
+        keepCollectionsOfSkipped: true,
       });
       result = { tripSheets: savedTrips.length, totalStops };
     } catch (err) {

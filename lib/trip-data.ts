@@ -40,6 +40,11 @@ export interface TripCollection {
   id: string;
   collectionNo: string;
   type: CollectionType;
+  /**
+   * PDF: the office's sheet (matched by filename, read into lines). DATA:
+   * entered in Signex — its lines come with it and nothing is looked for.
+   */
+  collectionSource?: "PDF" | "DATA";
   upliftSubtype?: UpliftSubtype | null;
   notes?: string | null;
   originalInvoiceNo?: string | null;
@@ -361,92 +366,138 @@ export async function saveTripSheet(
   // vehicles the trip is linked to it as well. Never a warning, never required.
   const vehicleId = trip.vehicleId ?? (await vehicleIdForRegNo(tenantId, trip.regNo));
 
-  // The scoped client stamps tenantId on the sheet AND on the nested stops.
-  const created = await db.tripSheet.create({
-    data: {
-      sourceFilename: trip.sourceFilename,
-      uploadedBy: trip.uploadedBy,
-      driverId: trip.driverId,
-      regNo: trip.regNo || null,
-      vehicleId,
-      status,
-      ...(trip.source ? { source: trip.source } : {}),
-      importTemplateId: trip.importTemplateId ?? null,
-      ...(trip.mappingSnapshot !== undefined ? { mappingSnapshot: trip.mappingSnapshot } : {}),
-      stops: {
-        create: trip.stops.map((stop) => ({
-          stopNumber: stop.stopNumber,
-          invoiceNumber: stop.invoiceNumber,
-          invoiceNoNormalized: normalizedInvoiceNoOrNull(stop.invoiceNumber, pattern),
-          customerName: stop.customerName,
-          address: stop.address || "",
-          nop: stop.nop || 0,
-          invoiceFile: stop.invoiceFile,
-          status: (stop.status || "PENDING") as PrismaStopStatus,
-        })),
-      },
-    },
-  });
-
-  const stops = await db.stop.findMany({
-    where: { tripSheetId: created.id },
-    orderBy: { stopNumber: "asc" },
-  });
-
-  // Collections are written after the stops rather than nested inside them:
-  // Collection carries composite foreign keys to BOTH the trip sheet and the
-  // stop, and a nested create under Stop has no way to name the trip sheet that
-  // is being created in the same statement. Stop numbers are unique within a
-  // sheet (the deploy route renumbers them), so they are what the preview rows
-  // are joined back to their persisted stops by.
-  const stopIdByNumber = new Map(stops.map((s) => [s.stopNumber, s.id]));
-
+  // Stop numbers are unique within a sheet (both deploy paths renumber them
+  // 1..n), so they are what the preview rows are joined back to their
+  // persisted stops by. A stop number that does not come back is a caller bug:
+  // saying so beats writing a collection with no stop, or dropping it — a
+  // collection the driver never sees is goods left at a customer with no record.
+  const stopNumbers = new Set<number>();
   for (const stop of trip.stops) {
-    if ((stop.collections?.length ?? 0) > 0 && !stopIdByNumber.has(stop.stopNumber)) {
-      // Both deploy paths renumber stops 1..n before calling this, so a stop
-      // number that does not come back is a caller bug. Saying so beats writing
-      // a collection with no stop, or dropping it silently — a collection the
-      // driver never sees is goods left at a customer with no record.
+    if ((stop.collections?.length ?? 0) > 0 && stopNumbers.has(stop.stopNumber)) {
       throw new Error(
-        `saveTripSheet: stop number ${stop.stopNumber} carries collections but did not persist — stop numbers must be unique within a sheet`
+        `saveTripSheet: stop number ${stop.stopNumber} carries collections but is not unique — stop numbers must be unique within a sheet`
       );
     }
+    stopNumbers.add(stop.stopNumber);
   }
 
-  const collectionRows = trip.stops.flatMap((stop) =>
-    (stop.collections ?? []).map((collection) => ({
-      collectionNo: collection.collectionNo,
-      type: collection.type,
-      upliftSubtype: collection.upliftSubtype ?? null,
-      notes: collection.notes ?? null,
-      originalInvoiceNo: collection.originalInvoiceNo ?? null,
-      invoiceNoNormalized: normalizedInvoiceNoOrNull(collection.originalInvoiceNo, pattern),
-      invoiceId:
-        invoiceIds.get(normalizedInvoiceNoOrNull(collection.originalInvoiceNo, pattern) ?? "") ?? null,
-      exceptionReason: null,
-      expectedQty: collection.expectedQty ?? null,
-      sourceFileId: collection.sourceFileId ?? null,
-      sourceFilePath: collection.sourceFilePath ?? null,
-      // Copied now so the row still names its customer after completion has
-      // detached it from the stop.
-      customerName: stop.customerName || null,
-      tripSheetId: created.id,
-      stopId: stopIdByNumber.get(stop.stopNumber)!,
-    }))
+  // A DATA collection's lines, by its number (unique on the trip).
+  const dataLines = new Map(
+    trip.stops.flatMap((stop) =>
+      (stop.collections ?? [])
+        .filter((c) => c.collectionSource === "DATA" && (c.lines?.length ?? 0) > 0)
+        .map((c) => [c.collectionNo, c.lines!] as const)
+    )
   );
+
+  // The trip, its stops, its collections and their lines in ONE transaction:
+  // a run that went live without its collections would be reported deployed
+  // (a manual trip's draft — the only other record of them — is then deleted),
+  // and a collection marked READY must never stand without its lines.
+  const now = new Date();
+  const { created, stops, collections } = await db.$transaction(async (tx) => {
+    // The scoped client stamps tenantId on the sheet AND on the nested stops.
+    const created = await tx.tripSheet.create({
+      data: {
+        sourceFilename: trip.sourceFilename,
+        uploadedBy: trip.uploadedBy,
+        driverId: trip.driverId,
+        regNo: trip.regNo || null,
+        vehicleId,
+        status,
+        ...(trip.source ? { source: trip.source } : {}),
+        importTemplateId: trip.importTemplateId ?? null,
+        ...(trip.mappingSnapshot !== undefined ? { mappingSnapshot: trip.mappingSnapshot } : {}),
+        stops: {
+          create: trip.stops.map((stop) => ({
+            stopNumber: stop.stopNumber,
+            invoiceNumber: stop.invoiceNumber,
+            invoiceNoNormalized: normalizedInvoiceNoOrNull(stop.invoiceNumber, pattern),
+            customerName: stop.customerName,
+            address: stop.address || "",
+            nop: stop.nop || 0,
+            invoiceFile: stop.invoiceFile,
+            status: (stop.status || "PENDING") as PrismaStopStatus,
+          })),
+        },
+      },
+    });
+
+    const stops = await tx.stop.findMany({
+      where: { tripSheetId: created.id },
+      orderBy: { stopNumber: "asc" },
+    });
+
+    // Collections are written after the stops rather than nested inside them:
+    // Collection carries composite foreign keys to BOTH the trip sheet and the
+    // stop, and a nested create under Stop has no way to name the trip sheet
+    // that is being created in the same statement.
+    const stopIdByNumber = new Map(stops.map((s) => [s.stopNumber, s.id]));
+    const collectionRows = trip.stops.flatMap((stop) =>
+      (stop.collections ?? []).map((collection) => ({
+        collectionNo: collection.collectionNo,
+        type: collection.type,
+        upliftSubtype: collection.upliftSubtype ?? null,
+        notes: collection.notes ?? null,
+        // DATA: its lines arrive with it (written below), so it is READY as
+        // deployed and never looked for in the collections folder.
+        ...(collection.collectionSource === "DATA"
+          ? {
+              collectionSource: "DATA" as const,
+              sheetStatus: (collection.lines?.length ? "READY" : "MISSING") as "READY" | "MISSING",
+              sheetSource: "DATA",
+              sheetReadAt: now,
+              sheetCheckedAt: now,
+            }
+          : {}),
+        originalInvoiceNo: collection.originalInvoiceNo ?? null,
+        invoiceNoNormalized: normalizedInvoiceNoOrNull(collection.originalInvoiceNo, pattern),
+        invoiceId:
+          invoiceIds.get(normalizedInvoiceNoOrNull(collection.originalInvoiceNo, pattern) ?? "") ?? null,
+        exceptionReason: null,
+        expectedQty: collection.expectedQty ?? null,
+        sourceFileId: collection.sourceFileId ?? null,
+        sourceFilePath: collection.sourceFilePath ?? null,
+        // Copied now so the row still names its customer after completion has
+        // detached it from the stop.
+        customerName: stop.customerName || null,
+        tripSheetId: created.id,
+        stopId: stopIdByNumber.get(stop.stopNumber)!,
+      }))
+    );
+    if (collectionRows.some((c) => !c.stopId)) {
+      throw new Error("saveTripSheet: a stop carrying collections did not persist");
+    }
+
+    let collections: Awaited<ReturnType<typeof tx.collection.findMany>> = [];
+    if (collectionRows.length > 0) {
+      await tx.collection.createMany({ data: collectionRows });
+      collections = await tx.collection.findMany({
+        where: { tripSheetId: created.id },
+        orderBy: { collectionNo: "asc" },
+      });
+      const lineRows = collections.flatMap((c) =>
+        (dataLines.get(c.collectionNo) ?? []).map((l, idx) => ({
+          collectionId: c.id,
+          lineNo: idx + 1,
+          itemCode: l.itemCode,
+          shortName: l.shortName,
+          description: l.description,
+          qtyListed: l.qtyListed,
+          reasonCode: l.reasonCode,
+          type: l.type,
+        }))
+      );
+      if (lineRows.length > 0) await tx.collectionLine.createMany({ data: lineRows });
+    }
+    return { created, stops, collections };
+  });
 
   // Date and customer off each new invoice's PDF, after the response.
   scheduleInvoiceHeaders(tenantId, { ids: [...invoiceIds.values()], limit: 50 });
-
-  let collections: Awaited<ReturnType<typeof db.collection.findMany>> = [];
-  if (collectionRows.length > 0) {
-    await db.collection.createMany({ data: collectionRows });
-    // Each collection's office sheet, read into lines after the response.
+  // Each office sheet (PDF collections only), read into lines after the response.
+  if (collections.some((c) => c.collectionSource === "PDF")) {
     scheduleCollectionSheets(tenantId, { tripSheetIds: [created.id], minIntervalMs: 0 });
-    collections = await db.collection.findMany({
-      where: { tripSheetId: created.id },
-      orderBy: { collectionNo: "asc" },
-    });
   }
 
   const collectionsByStop = new Map<string, typeof collections>();
@@ -463,7 +514,7 @@ export async function saveTripSheet(
     entityId: created.id,
     userName: trip.uploadedBy,
     details: `Trip sheet deployed: ${trip.sourceFilename} for driver ${trip.driverName} (${trip.stops.length} stops${
-      collectionRows.length ? `, ${collectionRows.length} collections` : ""
+      collections.length ? `, ${collections.length} collections` : ""
     })`,
     tenantId,
   });
@@ -498,6 +549,7 @@ const TRIP_COLLECTION_SELECT = {
   collectionNo: true,
   type: true,
   upliftSubtype: true,
+  collectionSource: true,
   notes: true,
   originalInvoiceNo: true,
   status: true,
@@ -1499,6 +1551,7 @@ interface RawCollection {
   collectionNo: string;
   type: CollectionType;
   upliftSubtype: UpliftSubtype | null;
+  collectionSource: "PDF" | "DATA";
   notes: string | null;
   originalInvoiceNo: string | null;
   status: CollectionStatus;
@@ -1536,6 +1589,7 @@ function mapCollection(collection: RawCollection): TripCollection {
     collectionNo: collection.collectionNo,
     type: collection.type,
     upliftSubtype: collection.upliftSubtype,
+    collectionSource: collection.collectionSource,
     notes: collection.notes,
     originalInvoiceNo: collection.originalInvoiceNo,
     status: collection.status,
@@ -1998,14 +2052,19 @@ export async function renormalizeInvoiceNumbers(
   invoiceConflicts: number;
   draftDeliveries: number;
   draftConflicts: number;
+  draftCollections: number;
 }> {
   const db = scopedPrisma(tenantId);
 
-  const [stops, collections, invoices, draftDeliveries] = await Promise.all([
+  const [stops, collections, invoices, draftDeliveries, draftCollections] = await Promise.all([
     db.stop.findMany({ select: { invoiceNumber: true, invoiceNoNormalized: true } }),
     db.collection.findMany({ select: { originalInvoiceNo: true, invoiceNoNormalized: true } }),
     db.invoice.findMany({ select: { id: true, invoiceNo: true, invoiceNoNormalized: true } }),
     db.tripDraftDelivery.findMany({ select: { id: true, invoiceNo: true, invoiceNoNormalized: true } }),
+    db.tripDraftCollection.findMany({
+      where: { invoiceNo: { not: null } },
+      select: { invoiceNo: true, invoiceNoNormalized: true },
+    }),
   ]);
 
   // The invoice registry is keyed on the normalized number, so a new pattern
@@ -2103,6 +2162,22 @@ export async function renormalizeInvoiceNumbers(
     );
   }
 
+  // A draft collection's invoice number is what its quantity cap and the
+  // builder's line lookup key on. Not a hold (no unique), so by raw value.
+  const draftCollectionChanges = stale(
+    draftCollections,
+    (c) => c.invoiceNo,
+    (c) => c.invoiceNoNormalized
+  );
+  if (apply) {
+    await mapWithConcurrency(
+      [...draftCollectionChanges.changes],
+      ([raw, next]) =>
+        db.tripDraftCollection.updateMany({ where: { invoiceNo: raw }, data: { invoiceNoNormalized: next } }),
+      4
+    );
+  }
+
   return {
     stops: stopChanges.count,
     collections: collectionChanges.count,
@@ -2110,5 +2185,6 @@ export async function renormalizeInvoiceNumbers(
     invoiceConflicts,
     draftDeliveries: draftChanges.length - draftConflicts,
     draftConflicts,
+    draftCollections: draftCollectionChanges.count,
   };
 }

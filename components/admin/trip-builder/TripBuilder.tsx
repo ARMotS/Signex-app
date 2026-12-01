@@ -9,6 +9,11 @@
  *
  * Two invoices at one stop deploy as two consecutive stops for the same
  * customer, exactly as an Excel sheet with those two rows would.
+ *
+ * A stop can also carry collections (session 8, CollectionCard): against an
+ * invoice, or custom. They deploy as the sheet's collection rows would — so
+ * a collection stop for a customer who also gets a delivery on this trip is
+ * carried on that delivery's stop, as an uploaded sheet groups them.
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -18,8 +23,9 @@ import ConfirmDialog from "@/components/ui/ConfirmDialog";
 import { DocChip, StatusBadge, TripSourceBadge } from "@/components/ui/Chips";
 import InvoicePickerDialog, { type PickedInvoice } from "@/components/admin/InvoicePicker";
 import InvoiceReviewPanel from "@/components/admin/InvoiceReviewPanel";
+import CollectionCard, { collectionToInput, nextLineUid, type LocalCollection } from "@/components/admin/trip-builder/CollectionCard";
 import { draftReadiness, readNop, type DraftInput } from "@/lib/trip-draft-input";
-import type { DraftView, DraftDeliveryView } from "@/lib/trip-draft";
+import type { DraftView, DraftDeliveryView, DraftCollectionView } from "@/lib/trip-draft";
 
 const SAVE_DELAY_MS = 700;
 
@@ -43,6 +49,7 @@ interface LocalStop {
   uid: string;
   customerName: string;
   deliveries: LocalDelivery[];
+  collections: LocalCollection[];
 }
 
 interface LocalDraft {
@@ -70,6 +77,85 @@ interface VehicleOption {
 let uidCounter = 0;
 const nextUid = () => `s${++uidCounter}`;
 
+function collectionFromView(c: DraftCollectionView): LocalCollection {
+  return {
+    uid: nextUid(),
+    collectionNo: c.collectionNo,
+    invoiceNo: c.invoiceNo,
+    invoiceKey: c.invoiceNoNormalized,
+    recordId: c.recordId,
+    kind: c.kind,
+    reason: c.reason,
+    reasonNote: c.reasonNote ?? "",
+    notes: c.notes ?? "",
+    nop: c.nop,
+    lines: c.lines.map((l) => ({ ...l, uid: nextLineUid(), qty: String(l.qty) })),
+    proofOfDelivery: c.proofOfDelivery,
+    linesStatus: c.linesStatus,
+  };
+}
+
+/**
+ * The server's collections for one stop. After the builder's own save
+ * (`prev` holds what was sent, plus any line still being typed): keep what
+ * is on screen and take only what the server decides — the number, proof of
+ * delivery, the lines' status — so a half-typed item is not wiped by the save.
+ */
+function collectionsFromView(v: DraftCollectionView[], prev: LocalCollection[] | null): LocalCollection[] {
+  if (!prev || prev.length !== v.length) return v.map(collectionFromView);
+  return v.map((c, i) => ({
+    ...prev[i],
+    collectionNo: c.collectionNo,
+    recordId: c.recordId,
+    // A save answers without the proof lookup (null): keep what is shown.
+    proofOfDelivery: c.proofOfDelivery ?? prev[i].proofOfDelivery,
+    linesStatus: c.linesStatus,
+  }));
+}
+
+/** Proof of delivery from `prev`, where `next` has none (a save's view), by collection number. */
+function keepProofFrom(next: LocalDraft, prev: LocalDraft | null): LocalDraft {
+  if (!prev) return next;
+  const proofOf = new Map(
+    prev.stops.flatMap((s) => s.collections).filter((c) => c.collectionNo).map((c) => [c.collectionNo!, c.proofOfDelivery])
+  );
+  return {
+    ...next,
+    stops: next.stops.map((s) => ({
+      ...s,
+      collections: s.collections.map((c) =>
+        c.proofOfDelivery === null && c.collectionNo && proofOf.has(c.collectionNo)
+          ? { ...c, proofOfDelivery: proofOf.get(c.collectionNo)! }
+          : c
+      ),
+    })),
+  };
+}
+
+/**
+ * After a save that answered while newer edits were pending: give the
+ * collections it numbered their numbers, matched by uid through what was sent
+ * (the server's collections come back in the order they were sent). Without
+ * this the next save sent them unnumbered again and each got a fresh number.
+ */
+function adoptCollectionNumbers(latest: LocalDraft, sent: LocalDraft, v: DraftView): LocalDraft {
+  const numberOf = new Map<string, string>();
+  sent.stops.forEach((s, i) =>
+    s.collections.forEach((c, k) => {
+      const issued = v.stops[i]?.collections[k]?.collectionNo;
+      if (!c.collectionNo && issued) numberOf.set(c.uid, issued);
+    })
+  );
+  if (numberOf.size === 0) return latest;
+  return {
+    ...latest,
+    stops: latest.stops.map((s) => ({
+      ...s,
+      collections: s.collections.map((c) => (!c.collectionNo && numberOf.has(c.uid) ? { ...c, collectionNo: numberOf.get(c.uid)! } : c)),
+    })),
+  };
+}
+
 /**
  * The server's draft as the builder holds it. With `prev` (the builder's own
  * copy, after its own save): stops keep their uid — the React key — so the
@@ -85,6 +171,7 @@ function fromView(v: DraftView, prev?: LocalDraft | null): LocalDraft {
     stops: v.stops.map((s, i) => ({
       uid: same ? same[i].uid : nextUid(),
       customerName: same && same[i].customerName.trim() === s.customerName ? same[i].customerName : s.customerName,
+      collections: collectionsFromView(s.collections, same ? same[i].collections : null),
       deliveries: s.deliveries.map((d) => ({
         key: d.invoiceNoNormalized,
         invoiceNo: d.invoiceNo,
@@ -107,6 +194,7 @@ function toInput(l: LocalDraft): DraftInput {
     stops: l.stops.map((s) => ({
       customerName: s.customerName.trim(),
       deliveries: s.deliveries.map((d) => ({ invoiceNo: d.invoiceNo, pdfFilename: d.pdfFilename, nop: d.nop })),
+      collections: s.collections.map(collectionToInput),
     })),
   };
 }
@@ -132,8 +220,12 @@ export default function TripBuilder({ draftId }: { draftId: string }) {
   const [vehicles, setVehicles] = useState<VehicleOption[]>([]);
   const [suggestions, setSuggestions] = useState<string[]>([]);
 
-  /** Which stop the picker adds to; "new" groups the picks into stops by customer. */
-  const [pickerFor, setPickerFor] = useState<number | "new" | null>(null);
+  /**
+   * Which stop the picker adds to ("new" groups the picks into stops by
+   * customer), and what for: invoices to deliver, or the invoice a
+   * collection goes back against.
+   */
+  const [pickerFor, setPickerFor] = useState<{ target: number | "new"; purpose: "deliver" | "collect" } | null>(null);
   const [checking, setChecking] = useState<string | null>(null);
   const [dragFrom, setDragFrom] = useState<number | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -207,6 +299,12 @@ export default function TripBuilder({ draftId }: { draftId: string }) {
             setLocal((prev) => fromView(json.draft, prev));
             setSaveState("saved");
           } else {
+            // Edits are pending: keep them, but take the collection numbers
+            // this save issued, so the next save does not issue new ones. Into
+            // the ref at once as well: a save queued behind this one reads it
+            // before React has rendered the update.
+            if (localRef.current) localRef.current = adoptCollectionNumbers(localRef.current, current, json.draft);
+            setLocal((prev) => (prev ? adoptCollectionNumbers(prev, current, json.draft) : prev));
             setSaveState("dirty");
           }
           return true;
@@ -225,7 +323,8 @@ export default function TripBuilder({ draftId }: { draftId: string }) {
         if (res.status === 409 || res.status === 400 || res.status === 404) {
           // Refused (an invoice taken meanwhile, a deactivated driver…): back
           // to what is saved, and say why.
-          if (base) setLocal(fromView(base));
+          // The last save answered without the proof lookup: keep what was shown.
+          if (base) setLocal((prev) => keepProofFrom(fromView(base), prev));
           version.current += 1;
           savedVersion.current = version.current;
           setSaveState("saved");
@@ -282,8 +381,28 @@ export default function TripBuilder({ draftId }: { draftId: string }) {
   // ─── Derived ──────────────────────────────────────────────────────────
 
   const keysOnTrip = useMemo(() => new Set(local?.stops.flatMap((s) => s.deliveries.map((d) => d.key)) ?? []), [local]);
+  // By the normalized number, as the server checks: IV-365 and INV-365 are one invoice.
+  const collectedOnTrip = useMemo(
+    () => new Set(local?.stops.flatMap((s) => s.collections.map((c) => c.invoiceKey ?? "")).filter(Boolean) ?? []),
+    [local]
+  );
   const missing = useMemo(() => (local ? draftReadiness(toInput(local)) : []), [local]);
   const invoiceCount = keysOnTrip.size;
+  const collectionCount = local?.stops.reduce((n, s) => n + s.collections.length, 0) ?? 0;
+  /**
+   * A customer's collections deploy on that customer's FIRST delivery stop
+   * (the sheet's grouping), wherever they were put — say so on any stop whose
+   * collections move.
+   */
+  const carriedTo = useMemo(() => {
+    const map = new Map<number, number>();
+    local?.stops.forEach((s, i) => {
+      if (s.collections.length === 0 || !s.customerName.trim()) return;
+      const j = local.stops.findIndex((o) => o.deliveries.length > 0 && sameCustomer(o.customerName, s.customerName));
+      if (j >= 0 && j !== i) map.set(i, j);
+    });
+    return map;
+  }, [local]);
   const heldElsewhere = useMemo(
     () => local?.stops.flatMap((s) => s.deliveries).filter((d) => d.allocation && d.allocation !== "AVAILABLE") ?? [],
     [local]
@@ -321,11 +440,84 @@ export default function TripBuilder({ draftId }: { draftId: string }) {
         const name = p.customerName ?? "";
         const existing = name ? stops.find((s) => sameCustomer(s.customerName, name)) : undefined;
         if (existing) existing.deliveries.push(asDelivery(p));
-        else stops.push({ uid: nextUid(), customerName: name, deliveries: [asDelivery(p)] });
+        else stops.push({ uid: nextUid(), customerName: name, deliveries: [asDelivery(p)], collections: [] });
       }
       return { ...d, stops };
     });
   };
+
+  const newCollection = (patch: Partial<LocalCollection>): LocalCollection => ({
+    uid: nextUid(),
+    collectionNo: null,
+    invoiceNo: null,
+    invoiceKey: null,
+    recordId: null,
+    kind: "CREDIT_RETURN",
+    reason: null,
+    reasonNote: "",
+    notes: "",
+    nop: 0,
+    lines: [],
+    proofOfDelivery: null,
+    linesStatus: null,
+    ...patch,
+  });
+
+  /** A collection against the picked invoice, on that stop (or its customer's). */
+  const addCollectionFor = (target: number | "new", picked: PickedInvoice[]) => {
+    const p = picked[0];
+    if (!p || collectedOnTrip.has(p.key)) return;
+    const collection = newCollection({
+      invoiceNo: p.invoiceNo,
+      invoiceKey: p.key,
+      recordId: p.recordId,
+      proofOfDelivery: p.proofOfDelivery,
+    });
+    edit((d) => {
+      const stops = d.stops.map((s) => ({ ...s, collections: [...s.collections] }));
+      let stop = target !== "new" ? stops[target] : undefined;
+      if (target === "new") {
+        const name = p.customerName ?? "";
+        stop = name ? stops.find((s) => sameCustomer(s.customerName, name)) : undefined;
+        if (!stop) {
+          stop = { uid: nextUid(), customerName: name, deliveries: [], collections: [] };
+          stops.push(stop);
+        }
+      }
+      if (!stop) return d;
+      stop.collections.push(collection);
+      if (!stop.customerName.trim()) stop.customerName = p.customerName ?? "";
+      return { ...d, stops };
+    });
+  };
+
+  const addCustomCollection = (stopIndex: number | "new") =>
+    edit((d) => {
+      const collection = newCollection({
+        lines: [{ uid: nextLineUid(), itemCode: null, shortName: null, description: "", qty: "1", uom: null }],
+      });
+      if (stopIndex === "new") {
+        return { ...d, stops: [...d.stops, { uid: nextUid(), customerName: "", deliveries: [], collections: [collection] }] };
+      }
+      return {
+        ...d,
+        stops: d.stops.map((s, i) => (i === stopIndex ? { ...s, collections: [...s.collections, collection] } : s)),
+      };
+    });
+
+  const setCollection = (stopIndex: number, uid: string, next: LocalCollection) =>
+    edit((d) => ({
+      ...d,
+      stops: d.stops.map((s, i) =>
+        i === stopIndex ? { ...s, collections: s.collections.map((c) => (c.uid === uid ? next : c)) } : s
+      ),
+    }));
+
+  const removeCollection = (stopIndex: number, uid: string) =>
+    edit((d) => ({
+      ...d,
+      stops: d.stops.map((s, i) => (i === stopIndex ? { ...s, collections: s.collections.filter((c) => c.uid !== uid) } : s)),
+    }));
 
   const moveStop = (from: number, to: number) => {
     if (from === to) return;
@@ -505,7 +697,9 @@ export default function TripBuilder({ draftId }: { draftId: string }) {
         {local.stops.length === 0 && (
           <div className="bg-ink-card border border-dashed border-ink-border rounded px-5 py-10 text-center">
             <p className="text-sm text-ink-black">No stops yet.</p>
-            <p className="text-xs text-ink-muted mt-1">Add invoices — each customer becomes a stop, in the order you add them.</p>
+            <p className="text-xs text-ink-muted mt-1">
+              Add invoices or collections — each customer becomes a stop, in the order you add them.
+            </p>
           </div>
         )}
 
@@ -585,6 +779,12 @@ export default function TripBuilder({ draftId }: { draftId: string }) {
               </div>
             </div>
 
+            {carriedTo.has(i) && (
+              <p className="px-3 sm:px-4 mt-2 text-xs text-ink-muted">
+                {stop.deliveries.length > 0 ? "Its collections deploy" : "Deploys"} on stop {carriedTo.get(i)! + 1}, with this
+                customer&apos;s first delivery, as an uploaded sheet groups them.
+              </p>
+            )}
             <ul className="mt-3 border-t border-ink-border divide-y divide-ink-border">
               {stop.deliveries.map((d) => {
                 const held = d.allocation && d.allocation !== "AVAILABLE";
@@ -637,20 +837,53 @@ export default function TripBuilder({ draftId }: { draftId: string }) {
                   </li>
                 );
               })}
-              <li className="px-3 sm:px-4 py-2.5">
-                <button type="button" className="act" onClick={() => setPickerFor(i)}>
+              {stop.collections.map((c) => (
+                <li key={c.uid} className="px-3 sm:px-4 py-2.5">
+                  <CollectionCard
+                    draftId={draftId}
+                    value={c}
+                    onChange={(next) => setCollection(i, c.uid, next)}
+                    onRemove={() => removeCollection(i, c.uid)}
+                  />
+                </li>
+              ))}
+              <li className="px-3 sm:px-4 py-2.5 flex flex-wrap gap-2">
+                <button type="button" className="act" onClick={() => setPickerFor({ target: i, purpose: "deliver" })}>
                   <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round"><line x1="12" y1="5" x2="12" y2="19" /><line x1="5" y1="12" x2="19" y2="12" /></svg>
-                  Add invoice to this stop
+                  Add invoice
+                </button>
+                <button
+                  type="button"
+                  className="act"
+                  onClick={() => setPickerFor({ target: i, purpose: "collect" })}
+                  disabled={stop.collections.length >= 20}
+                >
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round"><polyline points="9 14 4 9 9 4" /><path d="M20 20v-7a4 4 0 0 0-4-4H4" /></svg>
+                  Collect against an invoice
+                </button>
+                <button type="button" className="act" onClick={() => addCustomCollection(i)} disabled={stop.collections.length >= 20}>
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round"><polyline points="9 14 4 9 9 4" /><path d="M20 20v-7a4 4 0 0 0-4-4H4" /></svg>
+                  Custom collection
                 </button>
               </li>
             </ul>
           </div>
         ))}
 
-        <button type="button" className="act act-primary" onClick={() => setPickerFor("new")}>
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round"><line x1="12" y1="5" x2="12" y2="19" /><line x1="5" y1="12" x2="19" y2="12" /></svg>
-          Add invoices
-        </button>
+        <div className="flex flex-wrap gap-2">
+          <button type="button" className="act act-primary" onClick={() => setPickerFor({ target: "new", purpose: "deliver" })}>
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round"><line x1="12" y1="5" x2="12" y2="19" /><line x1="5" y1="12" x2="19" y2="12" /></svg>
+            Add invoices
+          </button>
+          <button type="button" className="act" onClick={() => setPickerFor({ target: "new", purpose: "collect" })}>
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round"><polyline points="9 14 4 9 9 4" /><path d="M20 20v-7a4 4 0 0 0-4-4H4" /></svg>
+            Collect against an invoice
+          </button>
+          <button type="button" className="act" onClick={() => addCustomCollection("new")}>
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round"><polyline points="9 14 4 9 9 4" /><path d="M20 20v-7a4 4 0 0 0-4-4H4" /></svg>
+            Custom collection stop
+          </button>
+        </div>
       </section>
       <datalist id="trip-builder-customers">
         {suggestions.map((s) => (
@@ -663,7 +896,9 @@ export default function TripBuilder({ draftId }: { draftId: string }) {
         <div className="flex flex-wrap items-start gap-4">
           <div className="flex-1 min-w-[14rem]">
             <p className="font-mono text-sm text-ink-black">
-              {invoiceCount} invoice{invoiceCount === 1 ? "" : "s"} · {local.stops.length} stop{local.stops.length === 1 ? "" : "s"}
+              {invoiceCount} invoice{invoiceCount === 1 ? "" : "s"}
+              {collectionCount > 0 && ` · ${collectionCount} collection${collectionCount === 1 ? "" : "s"}`} · {local.stops.length} stop
+              {local.stops.length === 1 ? "" : "s"}
             </p>
             {missing.length > 0 ? (
               <ul className="mt-1.5 space-y-0.5">
@@ -701,19 +936,39 @@ export default function TripBuilder({ draftId }: { draftId: string }) {
         </div>
       </section>
 
-      {pickerFor !== null && (
+      {pickerFor !== null && pickerFor.purpose === "deliver" && (
         <InvoicePickerDialog
-          title={pickerFor === "new" ? "Add invoices" : `Add to stop ${pickerFor + 1}`}
+          title={pickerFor.target === "new" ? "Add invoices" : `Add to stop ${pickerFor.target + 1}`}
           subtitle={
-            pickerFor === "new"
+            pickerFor.target === "new"
               ? "Each customer becomes a stop; an invoice for a customer already on the trip joins that stop."
-              : local.stops[pickerFor]?.customerName || undefined
+              : local.stops[pickerFor.target]?.customerName || undefined
           }
           draftId={draftId}
           disabledReason={(row) => (keysOnTrip.has(row.key) ? "Already on this trip" : null)}
           onCancel={() => setPickerFor(null)}
           onConfirm={(picked) => {
-            addPicked(pickerFor, picked);
+            addPicked(pickerFor.target, picked);
+            setPickerFor(null);
+          }}
+        />
+      )}
+      {pickerFor !== null && pickerFor.purpose === "collect" && (
+        <InvoicePickerDialog
+          title={pickerFor.target === "new" ? "Collect against an invoice" : `Collect at stop ${pickerFor.target + 1}`}
+          subtitle={
+            pickerFor.target === "new"
+              ? "Pick the invoice the goods go back against. Signed invoices carry proof of delivery."
+              : local.stops[pickerFor.target]?.customerName || "Pick the invoice the goods go back against."
+          }
+          confirmLabel={() => "Collect against it"}
+          draftId={draftId}
+          purpose="collect"
+          single
+          disabledReason={(row) => (collectedOnTrip.has(row.key) ? "Already collected on this trip" : null)}
+          onCancel={() => setPickerFor(null)}
+          onConfirm={(picked) => {
+            addCollectionFor(pickerFor.target, picked);
             setPickerFor(null);
           }}
         />
@@ -730,8 +985,9 @@ export default function TripBuilder({ draftId }: { draftId: string }) {
           onConfirm={deleteDraft}
         >
           <p className="text-sm text-ink-muted">
-            Its {invoiceCount} invoice{invoiceCount === 1 ? "" : "s"} go back to available. Nothing was sent to a driver. The number {draft.tripNumber} is not
-            used again.
+            Its {invoiceCount} invoice{invoiceCount === 1 ? "" : "s"} go back to available
+            {collectionCount > 0 ? ` and its ${collectionCount} collection${collectionCount === 1 ? "" : "s"} are dropped` : ""}. Nothing was sent to a
+            driver. The number {draft.tripNumber} is not used again.
           </p>
         </ConfirmDialog>
       )}

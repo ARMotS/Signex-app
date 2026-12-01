@@ -25,7 +25,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import { createPortal } from "react-dom";
 import Pager from "@/components/ui/Pager";
 import { DocChip, StatusBadge, type Tone } from "@/components/ui/Chips";
-import type { PickerInvoice, PickerState } from "@/lib/invoice-picker";
+import type { PickerInvoice, PickerPurpose, PickerState } from "@/lib/invoice-picker";
 import type { InvoiceIndexStatus } from "@/lib/invoice-index";
 
 /** What a consumer receives for each picked invoice. */
@@ -37,6 +37,8 @@ export interface PickedInvoice {
   recordId: string | null;
   invoiceDate: string | null;
   customerName: string | null;
+  /** Signed for, or handed to a courier — Signex holds proof it was delivered. */
+  proofOfDelivery: boolean;
 }
 
 interface PickerResponse {
@@ -76,6 +78,7 @@ export function toPicked(r: PickerInvoice): PickedInvoice {
     recordId: r.recordId,
     invoiceDate: r.invoiceDate,
     customerName: r.customerName,
+    proofOfDelivery: r.proofOfDelivery,
   };
 }
 
@@ -306,11 +309,20 @@ export function InvoicePicker({
   onChange,
   disabledReason,
   draftId,
+  purpose = "deliver",
+  single = false,
 }: {
   value: PickedInvoice[];
   onChange: (next: PickedInvoice[]) => void;
   /** The draft trip being built: its own invoices are not shown as held by it. */
   draftId?: string;
+  /**
+   * "collect": picking the invoice a collection goes back against — any
+   * numbered invoice can be picked, and one with no proof of delivery says so.
+   */
+  purpose?: PickerPurpose;
+  /** One invoice only: picking another replaces it. */
+  single?: boolean;
   /** A consumer's own rule on top of availability (a courier dispatch: one customer). */
   disabledReason?: (row: PickerInvoice, picked: PickedInvoice[]) => string | null;
 }) {
@@ -319,6 +331,7 @@ export function InvoicePicker({
   const [from, setFrom] = useState("");
   const [to, setTo] = useState("");
   const [showAll, setShowAll] = useState(false);
+  const collecting = purpose === "collect";
   const [page, setPage] = useState(1);
   const [size, setSize] = useState(PAGE_SIZE);
   const [data, setData] = useState<PickerResponse | null>(null);
@@ -352,9 +365,10 @@ export function InvoicePicker({
       p.set("tzOffset", String(new Date().getTimezoneOffset()));
       for (const n of extra?.names ?? []) p.append("name", n);
       if (draftId) p.set("draft", draftId);
+      if (collecting) p.set("purpose", "collect");
       return p;
     },
-    [q, from, to, showAll, page, size, draftId]
+    [q, from, to, showAll, page, size, draftId, collecting]
   );
 
   // Loading = the list shown does not answer the request in force. Derived,
@@ -403,6 +417,8 @@ export function InvoicePicker({
     const current = picked.get(r.key);
     if (current?.filename === r.filename) {
       onChange(value.filter((v) => v.key !== r.key));
+    } else if (single) {
+      onChange([toPicked(r)]);
     } else {
       // A second copy of the same invoice replaces the first, in place.
       onChange(current ? value.map((v) => (v.key === r.key ? toPicked(r) : v)) : [...value, toPicked(r)]);
@@ -416,8 +432,9 @@ export function InvoicePicker({
       const json: PickerResponse = await res.json();
       if (!res.ok) throw new Error();
       const named = json.named;
-      const add = named.filter((r) => r.selectable && !reasonFor(r) && !picked.has(r.key));
-      if (add.length) onChange([...value, ...add.map(toPicked)]);
+      const pickable = named.filter((r) => r.selectable && !reasonFor(r) && !picked.has(r.key));
+      const add = single ? pickable.slice(0, 1) : pickable;
+      if (add.length) onChange(single ? add.map(toPicked) : [...value, ...add.map(toPicked)]);
       const notPicked = named.filter((r) => !add.includes(r) && !picked.has(r.key));
       setUploadNote(
         [
@@ -489,7 +506,7 @@ export function InvoicePicker({
       </div>
 
       <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
-        <label className="flex items-center gap-2 text-sm text-ink-black cursor-pointer select-none">
+        <label className={`flex items-center gap-2 text-sm text-ink-black cursor-pointer select-none ${collecting ? "hidden" : ""}`}>
           <input
             type="checkbox"
             checked={showAll}
@@ -503,9 +520,11 @@ export function InvoicePicker({
         </label>
         <p className="text-xs font-mono text-ink-muted flex-1 min-w-[10rem]" aria-live="polite">
           {data
-            ? `${data.counts.available} available${
-                data.counts.all !== data.counts.available ? ` · ${data.counts.all - data.counts.available} not available` : ""
-              }${anyFilter ? " for this search" : ""}`
+            ? collecting
+              ? `${data.counts.available} invoice${data.counts.available === 1 ? "" : "s"}${anyFilter ? " for this search" : ""}`
+              : `${data.counts.available} available${
+                  data.counts.all !== data.counts.available ? ` · ${data.counts.all - data.counts.available} not available` : ""
+                }${anyFilter ? " for this search" : ""}`
             : ""}
         </p>
         {!uploadOpen && (
@@ -560,6 +579,10 @@ export function InvoicePicker({
               const checked = picked.get(r.key)?.filename === r.filename;
               const otherCopy = !checked && picked.has(r.key);
               const holder = heldBy(r);
+              // Collecting: where the invoice stands is information, not a
+              // block — and an unsigned one is flagged (no proof of delivery).
+              const showState = !r.selectable || (collecting && r.state !== "AVAILABLE");
+              const unproven = collecting && r.selectable && !r.proofOfDelivery;
               return (
                 <li key={r.filename}>
                   <label
@@ -585,9 +608,10 @@ export function InvoicePicker({
                     </div>
                     <div className={`min-w-0 col-start-2 sm:col-start-auto ${enabled ? "" : "opacity-70"}`}>
                       <p className="text-sm text-ink-black truncate">{r.customerName ?? <span className="text-ink-muted">Customer not read yet</span>}</p>
-                      {(!r.selectable || reason) && (
+                      {(showState || reason || unproven) && (
                         <div className="flex flex-wrap items-center gap-1.5 mt-1">
-                          {!r.selectable && <StatusBadge tone={STATE_TONE[r.state]}>{r.stateLabel}</StatusBadge>}
+                          {showState && <StatusBadge tone={STATE_TONE[r.state]}>{r.stateLabel}</StatusBadge>}
+                          {unproven && <StatusBadge tone="amber">No proof of delivery</StatusBadge>}
                           {(reason ?? holder) && <span className="text-xs text-ink-muted break-words">{reason ?? holder}</span>}
                         </div>
                       )}
@@ -637,6 +661,8 @@ export default function InvoicePickerDialog({
   initial = [],
   disabledReason,
   draftId,
+  purpose,
+  single,
   onCancel,
   onConfirm,
 }: {
@@ -647,6 +673,8 @@ export default function InvoicePickerDialog({
   initial?: PickedInvoice[];
   disabledReason?: (row: PickerInvoice, picked: PickedInvoice[]) => string | null;
   draftId?: string;
+  purpose?: PickerPurpose;
+  single?: boolean;
   onCancel: () => void;
   onConfirm: (picked: PickedInvoice[]) => void;
 }) {
@@ -691,7 +719,14 @@ export default function InvoicePickerDialog({
         </div>
 
         <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-4">
-          <InvoicePicker value={picked} onChange={setPicked} disabledReason={disabledReason} draftId={draftId} />
+          <InvoicePicker
+            value={picked}
+            onChange={setPicked}
+            disabledReason={disabledReason}
+            draftId={draftId}
+            purpose={purpose}
+            single={single}
+          />
         </div>
 
         <div className="border-t border-ink-border bg-ink-surface/50 px-4 sm:px-6 py-3 space-y-2">

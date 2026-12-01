@@ -437,12 +437,17 @@ export function buildCollectionLookup(
  * so the folder is listed once per collection, not on every view.
  *
  * Returns the filename, or null if there is still nothing to show.
+ *
+ * A DATA collection (entered in Signex) never has a document: its number is
+ * the trip's ({tripNumber}-C{n}), and a loose match onto an office sheet would
+ * put someone else's paperwork in front of the driver and into the receipt.
  */
 export async function resolveCollectionSource(
   tenantId: string,
-  collection: { id: string; collectionNo: string; sourceFilePath: string | null }
+  collection: { id: string; collectionNo: string; sourceFilePath: string | null; collectionSource: "PDF" | "DATA" }
 ): Promise<string | null> {
   if (collection.sourceFilePath) return collection.sourceFilePath;
+  if (collection.collectionSource === "DATA") return null;
 
   const listing = await listCollectionFolder(tenantId);
   if (listing.error) return null;
@@ -452,7 +457,7 @@ export async function resolveCollectionSource(
 
   // Conditional on still being unmatched, so a concurrent office edit wins.
   await scopedPrisma(tenantId).collection.updateMany({
-    where: { id: collection.id, sourceFilePath: null },
+    where: { id: collection.id, sourceFilePath: null, collectionSource: "PDF" },
     data: { sourceFilePath: doc.filename, sourceFileId: doc.itemId ?? null },
   });
   return doc.filename;

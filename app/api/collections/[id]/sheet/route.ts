@@ -34,10 +34,22 @@ async function loadOpen(ctx: Awaited<ReturnType<typeof getScope>>, id: string) {
       tripSheetId: true,
       sheetStatus: true,
       sourceFilePath: true,
+      collectionSource: true,
     },
   });
   if (!collection) {
     return { error: NextResponse.json({ error: "Collection not found" }, { status: 404 }) };
+  }
+  if (collection.collectionSource === "DATA") {
+    return {
+      error: NextResponse.json(
+        {
+          error: "This collection was entered in Signex — its lines are what the office booked, and it has no sheet to attach or read.",
+          code: "DATA_COLLECTION",
+        },
+        { status: 409 }
+      ),
+    };
   }
   if (!collection.tripSheetId || collection.status !== "PENDING") {
     return {

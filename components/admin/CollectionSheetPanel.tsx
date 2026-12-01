@@ -35,6 +35,8 @@ export interface SheetCollection {
   status: string;
   signedIncludesSource?: boolean;
   sheetStatus?: "MISSING" | "READY" | "NEEDS_REVIEW";
+  /** DATA: entered in the trip builder — its lines are the office's booking, there is no sheet. */
+  collectionSource?: "PDF" | "DATA";
   sheetIssues?: { code: string; level: "review" | "warning"; message: string }[] | null;
   /** Why the last attempt to read the sheet failed — shown, never swallowed. */
   sheetError?: string | null;
@@ -61,12 +63,14 @@ export default function CollectionSheetPanel({
   const fileRef = useRef<HTMLInputElement>(null);
 
   const status = collection.sheetStatus ?? "MISSING";
+  // Entered in Signex: nothing to attach, look for, re-read or approve.
+  const entered = collection.collectionSource === "DATA";
   const lines = collection.lines ?? [];
   const issues = collection.sheetIssues ?? [];
   const editable = collection.status === "PENDING";
   // Once the driver has recorded the outcome, show what came back beside the sheet.
   const collected = !editable && lines.some((l) => l.qtyCollected != null);
-  const badge = BADGE[status];
+  const badge = entered ? { label: "Lines", className: "act act-green" } : BADGE[status];
 
   const describe = (json: { status?: string; lines?: number; issues?: unknown[] }) =>
     `Read ${json.lines ?? 0} line${json.lines === 1 ? "" : "s"} — ${
@@ -129,7 +133,9 @@ export default function CollectionSheetPanel({
         }}
         className={badge.className}
         title={
-          status === "MISSING"
+          entered
+            ? `${lines.length} line(s) entered in Signex when the trip was built`
+            : status === "MISSING"
             ? collection.sheetError
               ? `The sheet could not be read: ${collection.sheetError}`
               : "No collection sheet found yet — the driver collects against the box count"
@@ -145,7 +151,7 @@ export default function CollectionSheetPanel({
           <line x1="3" y1="18" x2="3.01" y2="18" />
         </svg>
         {badge.label}
-        {status === "READY" && ` · ${lines.length} line${lines.length === 1 ? "" : "s"}`}
+        {(status === "READY" || entered) && ` · ${lines.length} line${lines.length === 1 ? "" : "s"}`}
       </button>
 
       {/* Rendered on the page body, not inside the trip card: the card's
@@ -165,10 +171,12 @@ export default function CollectionSheetPanel({
           >
             <div className="shrink-0 px-6 py-4 border-b border-ink-border">
               <h3 className="font-mono text-sm font-medium text-ink-black">
-                Collection sheet · {collection.collectionNo}
+                {entered ? "Collection" : "Collection sheet"} · {collection.collectionNo}
               </h3>
               <p className="text-xs text-ink-muted mt-1">
-                {status === "MISSING"
+                {entered
+                  ? "Entered in Signex when the trip was built — there is no office sheet. These lines are what the driver collects."
+                  : status === "MISSING"
                   ? "No sheet has been found in the collections folder yet. Until one is, the driver collects against the box count on the trip sheet."
                   : status === "NEEDS_REVIEW"
                   ? "Read, but something disagrees with the trip sheet. Check it, then approve or attach the right sheet."
@@ -258,7 +266,7 @@ export default function CollectionSheetPanel({
             </div>
 
             <div className="shrink-0 flex flex-wrap justify-end gap-2 px-6 py-4 border-t border-ink-border bg-ink-surface/50">
-              {!officeSheetDiscarded(collection) && (
+              {!entered && !officeSheetDiscarded(collection) && (
                 <a
                   href={`/api/collections/${collection.id}/source`}
                   target="_blank"
@@ -268,7 +276,7 @@ export default function CollectionSheetPanel({
                   Open sheet
                 </a>
               )}
-              {editable && (
+              {editable && !entered && (
                 <>
                   <input
                     ref={fileRef}
