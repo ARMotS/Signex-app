@@ -918,8 +918,25 @@ export async function deployDraft(
 ): Promise<{ ok: true; tripSheets: number; totalStops: number } | { ok: false; status: number; body: Record<string, unknown> }> {
   const db = scopedPrisma(tenantId);
   const now = new Date();
-  const before = await db.tripDraft.findFirst({ where: { id }, select: { updatedAt: true } });
+  const before = await db.tripDraft.findFirst({ where: { id }, select: { updatedAt: true, tripNumber: true } });
   if (!before) return { ok: false, status: 404, body: { error: "Draft trip not found", code: "NOT_FOUND" } };
+  // Already live (or completed) under its number: a deploy whose draft delete
+  // failed. Deploying it again would send its collections out twice —
+  // ALREADY_ON_RUN guards deliveries only.
+  const [liveRun, archivedRun] = await Promise.all([
+    db.tripSheet.count({ where: { source: "MANUAL", sourceFilename: before.tripNumber } }),
+    db.completedTripSheet.count({ where: { source: "MANUAL", sourceFilename: before.tripNumber } }),
+  ]);
+  if (liveRun + archivedRun > 0) {
+    return {
+      ok: false,
+      status: 409,
+      body: {
+        error: `${before.tripNumber} has already been deployed. This draft is left over — delete it.`,
+        code: "ALREADY_DEPLOYED",
+      },
+    };
+  }
   if (!opts.basedOn) {
     return { ok: false, status: 400, body: { error: "Preview the trip again before deploying it.", code: "BASED_ON_REQUIRED" } };
   }

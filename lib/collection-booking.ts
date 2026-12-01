@@ -15,14 +15,16 @@
  *
  * NOT_AVAILABLE / REFUSED brought nothing back and book nothing.
  *
- * Bookings are matched to the invoice's lines with the credit note's own
- * matcher (`matchCreditLines`: product code, then description), so a line
- * read off an office sheet, typed by hand, or copied from the invoice all
- * land on the same invoice line the way a credit note would find them. Never
- * by InvoiceLine id: those rows are recreated on every read.
+ * A booking lands on an invoice line, in this order:
+ *   1. the line it was booked from (`lineNo`, a position hint) while that
+ *      line still has the same code and description;
+ *   2. lines with its product code (or short name);
+ *   3. with no code, lines with exactly its description — any length, so a
+ *      line printed only as "Tape" can be booked;
+ *   4. else the credit note's looser description rule (one contains the
+ *      other, 6+ characters), for an office sheet that worded it differently.
+ * Never by InvoiceLine id: those rows are recreated on every read.
  */
-
-import { matchCreditLines, type CollectedLine } from "./credit-note";
 
 /** An invoice line, quantities only. */
 export interface InvoiceLineQty {
@@ -36,44 +38,78 @@ export interface InvoiceLineQty {
 
 /** Something booked against the invoice: a collection line, or a draft's. */
 export interface Booking {
+  /** The invoice line it was booked from (draft lines only) — a hint. */
+  lineNo?: number | null;
   itemCode: string | null;
   shortName: string | null;
   description: string;
   qty: number;
 }
 
-const poolOf = (lines: InvoiceLineQty[]): CollectedLine[] =>
-  lines.map((l) => ({
-    id: String(l.lineNo),
-    collectionId: "invoice",
-    collectionNo: "",
-    itemCode: l.itemCode,
-    shortName: l.shortName,
-    description: l.description,
-    qtyCollected: l.qty,
-    type: "CREDIT_RETURN",
-  }));
+const codeKey = (s: string | null | undefined) => (s ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+const textKey = (s: string | null | undefined) => (s ?? "").toUpperCase().replace(/[^A-Z0-9]+/g, " ").trim();
 
-const asCreditLines = (bookings: Booking[]) =>
-  bookings.map((b, i) => ({
-    lineNo: i + 1,
-    productCode: b.itemCode,
-    shortName: b.shortName,
-    description: b.description,
-    qty: b.qty,
-  }));
+/** The invoice lines a booking may draw on, best first. */
+function candidatesFor(b: Booking, lines: InvoiceLineQty[]): InvoiceLineQty[] {
+  const code = codeKey(b.itemCode);
+  const text = textKey(b.description);
+  let found: InvoiceLineQty[];
+  if (code) {
+    found = lines.filter((l) => codeKey(l.itemCode) === code || codeKey(l.shortName) === code);
+  } else {
+    found = text ? lines.filter((l) => !codeKey(l.itemCode) && textKey(l.description) === text) : [];
+    if (found.length === 0) found = text ? lines.filter((l) => textKey(l.description) === text) : [];
+  }
+  if (found.length === 0 && text.length >= 6) {
+    found = lines.filter((l) => {
+      const t = textKey(l.description);
+      return t.length >= 6 && (t === text || t.includes(text) || text.includes(t));
+    });
+  }
+  const hinted = b.lineNo
+    ? lines.find(
+        (l) => l.lineNo === b.lineNo && codeKey(l.itemCode) === code && textKey(l.description) === text
+      )
+    : undefined;
+  return hinted ? [hinted, ...found.filter((l) => l !== hinted)] : found;
+}
+
+interface Allocation {
+  /** Per booking, in order: how much found no room on the invoice. */
+  uncovered: number[];
+  /** Per booking: whether anything on the invoice matched it at all. */
+  matched: boolean[];
+  /** Per invoice line: how much the bookings took. */
+  taken: Map<number, number>;
+}
+
+/** Bookings draw on the invoice's lines in order, each taking what is left. */
+function allocate(lines: InvoiceLineQty[], bookings: Booking[]): Allocation {
+  const left = new Map(lines.map((l) => [l.lineNo, l.qty]));
+  const taken = new Map<number, number>(lines.map((l) => [l.lineNo, 0]));
+  const uncovered: number[] = [];
+  const matched: boolean[] = [];
+  for (const b of bookings) {
+    const candidates = candidatesFor(b, lines);
+    let need = b.qty;
+    for (const l of candidates) {
+      if (need <= 0) break;
+      const room = left.get(l.lineNo) ?? 0;
+      if (room <= 0) continue;
+      const take = Math.min(need, room);
+      left.set(l.lineNo, room - take);
+      taken.set(l.lineNo, (taken.get(l.lineNo) ?? 0) + take);
+      need = Math.round((need - take) * 1000) / 1000;
+    }
+    uncovered.push(Math.max(0, need));
+    matched.push(candidates.length > 0);
+  }
+  return { uncovered, matched, taken };
+}
 
 /** Per invoice line (by lineNo): how many are already booked by `bookings`. */
 export function bookedPerLine(lines: InvoiceLineQty[], bookings: Booking[]): Map<number, number> {
-  const booked = new Map<number, number>(lines.map((l) => [l.lineNo, 0]));
-  if (bookings.length === 0) return booked;
-  for (const m of matchCreditLines(asCreditLines(bookings), poolOf(lines))) {
-    for (const a of m.allocations) {
-      const lineNo = Number(a.collectionLineId);
-      booked.set(lineNo, (booked.get(lineNo) ?? 0) + a.qty);
-    }
-  }
-  return booked;
+  return allocate(lines, bookings).taken;
 }
 
 export interface Overbooking {
@@ -96,14 +132,16 @@ export interface Overbooking {
  */
 export function overbookings(lines: InvoiceLineQty[], others: Booking[], mine: Booking[]): Overbooking[] {
   if (mine.length === 0) return [];
-  const matches = matchCreditLines(asCreditLines([...others, ...mine]), poolOf(lines));
-  return matches
-    .slice(others.length)
-    .map((m, i) => ({
-      description: mine[i].description,
-      qty: mine[i].qty,
-      over: m.uncoveredQty,
-      reason: m.status === "NOT_COLLECTED" ? ("NOT_ON_INVOICE" as const) : ("OVER" as const),
-    }))
+  const { uncovered, matched } = allocate(lines, [...others, ...mine]);
+  return mine
+    .map((b, i) => {
+      const k = others.length + i;
+      return {
+        description: b.description,
+        qty: b.qty,
+        over: uncovered[k],
+        reason: matched[k] ? ("OVER" as const) : ("NOT_ON_INVOICE" as const),
+      };
+    })
     .filter((o) => o.over > 0);
 }

@@ -82,6 +82,7 @@ function collectionFromView(c: DraftCollectionView): LocalCollection {
     uid: nextUid(),
     collectionNo: c.collectionNo,
     invoiceNo: c.invoiceNo,
+    invoiceKey: c.invoiceNoNormalized,
     recordId: c.recordId,
     kind: c.kind,
     reason: c.reason,
@@ -110,6 +111,25 @@ function collectionsFromView(v: DraftCollectionView[], prev: LocalCollection[] |
     proofOfDelivery: c.proofOfDelivery ?? prev[i].proofOfDelivery,
     linesStatus: c.linesStatus,
   }));
+}
+
+/** Proof of delivery from `prev`, where `next` has none (a save's view), by collection number. */
+function keepProofFrom(next: LocalDraft, prev: LocalDraft | null): LocalDraft {
+  if (!prev) return next;
+  const proofOf = new Map(
+    prev.stops.flatMap((s) => s.collections).filter((c) => c.collectionNo).map((c) => [c.collectionNo!, c.proofOfDelivery])
+  );
+  return {
+    ...next,
+    stops: next.stops.map((s) => ({
+      ...s,
+      collections: s.collections.map((c) =>
+        c.proofOfDelivery === null && c.collectionNo && proofOf.has(c.collectionNo)
+          ? { ...c, proofOfDelivery: proofOf.get(c.collectionNo)! }
+          : c
+      ),
+    })),
+  };
 }
 
 /**
@@ -303,7 +323,8 @@ export default function TripBuilder({ draftId }: { draftId: string }) {
         if (res.status === 409 || res.status === 400 || res.status === 404) {
           // Refused (an invoice taken meanwhile, a deactivated driver…): back
           // to what is saved, and say why.
-          if (base) setLocal(fromView(base));
+          // The last save answered without the proof lookup: keep what was shown.
+          if (base) setLocal((prev) => keepProofFrom(fromView(base), prev));
           version.current += 1;
           savedVersion.current = version.current;
           setSaveState("saved");
@@ -360,26 +381,25 @@ export default function TripBuilder({ draftId }: { draftId: string }) {
   // ─── Derived ──────────────────────────────────────────────────────────
 
   const keysOnTrip = useMemo(() => new Set(local?.stops.flatMap((s) => s.deliveries.map((d) => d.key)) ?? []), [local]);
+  // By the normalized number, as the server checks: IV-365 and INV-365 are one invoice.
   const collectedOnTrip = useMemo(
-    () =>
-      new Set(
-        local?.stops.flatMap((s) => s.collections.map((c) => (c.invoiceNo ?? "").toUpperCase()).filter(Boolean)) ?? []
-      ),
+    () => new Set(local?.stops.flatMap((s) => s.collections.map((c) => c.invoiceKey ?? "")).filter(Boolean) ?? []),
     [local]
   );
   const missing = useMemo(() => (local ? draftReadiness(toInput(local)) : []), [local]);
   const invoiceCount = keysOnTrip.size;
   const collectionCount = local?.stops.reduce((n, s) => n + s.collections.length, 0) ?? 0;
   /**
-   * A collection-only stop whose customer also gets a delivery on this trip
-   * deploys on that delivery's stop (the sheet's grouping) — say so there.
+   * A customer's collections deploy on that customer's FIRST delivery stop
+   * (the sheet's grouping), wherever they were put — say so on any stop whose
+   * collections move.
    */
   const carriedTo = useMemo(() => {
     const map = new Map<number, number>();
     local?.stops.forEach((s, i) => {
-      if (s.deliveries.length > 0 || s.collections.length === 0 || !s.customerName.trim()) return;
+      if (s.collections.length === 0 || !s.customerName.trim()) return;
       const j = local.stops.findIndex((o) => o.deliveries.length > 0 && sameCustomer(o.customerName, s.customerName));
-      if (j >= 0) map.set(i, j);
+      if (j >= 0 && j !== i) map.set(i, j);
     });
     return map;
   }, [local]);
@@ -430,6 +450,7 @@ export default function TripBuilder({ draftId }: { draftId: string }) {
     uid: nextUid(),
     collectionNo: null,
     invoiceNo: null,
+    invoiceKey: null,
     recordId: null,
     kind: "CREDIT_RETURN",
     reason: null,
@@ -445,9 +466,10 @@ export default function TripBuilder({ draftId }: { draftId: string }) {
   /** A collection against the picked invoice, on that stop (or its customer's). */
   const addCollectionFor = (target: number | "new", picked: PickedInvoice[]) => {
     const p = picked[0];
-    if (!p || collectedOnTrip.has(p.invoiceNo.toUpperCase())) return;
+    if (!p || collectedOnTrip.has(p.key)) return;
     const collection = newCollection({
       invoiceNo: p.invoiceNo,
+      invoiceKey: p.key,
       recordId: p.recordId,
       proofOfDelivery: p.proofOfDelivery,
     });
@@ -759,7 +781,8 @@ export default function TripBuilder({ draftId }: { draftId: string }) {
 
             {carriedTo.has(i) && (
               <p className="px-3 sm:px-4 mt-2 text-xs text-ink-muted">
-                Deploys on stop {carriedTo.get(i)! + 1} with this customer&apos;s delivery, as an uploaded sheet groups them.
+                {stop.deliveries.length > 0 ? "Its collections deploy" : "Deploys"} on stop {carriedTo.get(i)! + 1}, with this
+                customer&apos;s first delivery, as an uploaded sheet groups them.
               </p>
             )}
             <ul className="mt-3 border-t border-ink-border divide-y divide-ink-border">
@@ -942,7 +965,7 @@ export default function TripBuilder({ draftId }: { draftId: string }) {
           draftId={draftId}
           purpose="collect"
           single
-          disabledReason={(row) => (collectedOnTrip.has(row.invoiceNo.toUpperCase()) ? "Already collected on this trip" : null)}
+          disabledReason={(row) => (collectedOnTrip.has(row.key) ? "Already collected on this trip" : null)}
           onCancel={() => setPickerFor(null)}
           onConfirm={(picked) => {
             addCollectionFor(pickerFor.target, picked);

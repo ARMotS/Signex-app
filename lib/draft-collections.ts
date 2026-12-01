@@ -18,18 +18,23 @@ import { readInvoiceAllocations } from "./invoice-allocation";
 import { nameKeyOf } from "./invoice-index";
 import { checkIfSigned } from "./invoices";
 import { bookedPerLine, type Booking, type InvoiceLineQty } from "./collection-booking";
+import { mapWithConcurrency } from "./concurrency";
 
 /**
  * The tables these reads touch, on the scoped client or on a transaction
  * opened from it — a save re-checks its booking inside its own transaction.
  */
-export type BookingReader = Pick<ReturnType<typeof scopedPrisma>, "invoice" | "collection" | "tripDraftCollection">;
+export type BookingReader = Pick<
+  ReturnType<typeof scopedPrisma>,
+  "invoice" | "collection" | "tripDraftCollection" | "tripSheet" | "completedTripSheet"
+>;
 
 /** The invoice behind a collection, as its lines stand. */
 export interface CollectionInvoice {
   id: string;
   invoiceNo: string;
   invoiceNoNormalized: string;
+  pdfFilename: string | null;
   /** Null = not read yet · OK · NEEDS_REVIEW · FAILED. */
   linesStatus: string | null;
   linesSource: string | null;
@@ -50,6 +55,7 @@ export async function readCollectionInvoices(
       id: true,
       invoiceNo: true,
       invoiceNoNormalized: true,
+      pdfFilename: true,
       linesStatus: true,
       linesSource: true,
       lines: {
@@ -131,9 +137,22 @@ export async function readInvoiceBookings(
         invoiceNoNormalized: { in: wanted },
         ...(opts.exceptDraftId ? { draftId: { not: opts.exceptDraftId } } : {}),
       },
-      select: { invoiceNoNormalized: true, lines: true },
+      select: { invoiceNoNormalized: true, lines: true, draft: { select: { tripNumber: true } } },
     }),
   ]);
+
+  // A draft left behind by a deploy whose delete failed: its trip is live (or
+  // completed) and its collections are counted there. Counting the draft too
+  // would refuse other drafts units that are free.
+  const tripNumbers = [...new Set(drafts.map((d) => d.draft.tripNumber))];
+  const deployed = new Set<string>();
+  if (tripNumbers.length > 0) {
+    const [live, archived] = await Promise.all([
+      db.tripSheet.findMany({ where: { source: "MANUAL", sourceFilename: { in: tripNumbers } }, select: { sourceFilename: true } }),
+      db.completedTripSheet.findMany({ where: { source: "MANUAL", sourceFilename: { in: tripNumbers } }, select: { sourceFilename: true } }),
+    ]);
+    for (const t of [...live, ...archived]) deployed.add(t.sourceFilename);
+  }
 
   for (const c of collections) {
     const list = result.get(c.invoiceNoNormalized!);
@@ -148,6 +167,7 @@ export async function readInvoiceBookings(
     }
   }
   for (const d of drafts) {
+    if (deployed.has(d.draft.tripNumber)) continue;
     const list = result.get(d.invoiceNoNormalized!);
     if (!list) continue;
     for (const l of storedDraftLines(d.lines)) list.push(l);
@@ -209,9 +229,13 @@ export async function provenDeliveries(tenantId: string, keys: string[]): Promis
       for (const r of records) if (filedKeys.has(nameKeyOf(r.pdfFilename!))) proven.add(r.invoiceNoNormalized);
       return proven;
     }
-    for (const r of records.slice(0, SIGNED_LOOKUPS_MAX)) {
-      if (await checkIfSigned(tenantId, r.pdfFilename!)) proven.add(r.invoiceNoNormalized);
-    }
+    await mapWithConcurrency(
+      records.slice(0, SIGNED_LOOKUPS_MAX),
+      async (r) => {
+        if (await checkIfSigned(tenantId, r.pdfFilename!)) proven.add(r.invoiceNoNormalized);
+      },
+      4
+    );
   } catch {
     // The database's answer stands.
   }
@@ -230,6 +254,8 @@ export interface CollectableInvoice {
   id: string;
   invoiceNo: string;
   invoiceNoNormalized: string;
+  /** A PDF is on file to read the lines from (a stub has none: they are typed). */
+  hasPdf: boolean;
   linesStatus: string | null;
   linesSource: string | null;
   proofOfDelivery: boolean;
@@ -260,6 +286,7 @@ export async function readCollectable(
     id: invoice.id,
     invoiceNo: invoice.invoiceNo,
     invoiceNoNormalized: key,
+    hasPdf: !!invoice.pdfFilename,
     linesStatus: invoice.linesStatus,
     linesSource: invoice.linesSource,
     proofOfDelivery: proven.has(key),

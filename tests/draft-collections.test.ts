@@ -246,6 +246,30 @@ describe("collection booking — the quantity cap", () => {
     ]);
   });
 
+  it("a line printed with no code and a short description can be booked, and counts as booked", () => {
+    const short: InvoiceLineQty[] = [{ lineNo: 1, itemCode: null, shortName: null, description: "Tape", qty: 5, uom: null }];
+    expect(overbookings(short, [], [{ itemCode: null, shortName: null, description: "Tape", qty: 2 }])).toEqual([]);
+    expect([...bookedPerLine(short, [{ itemCode: null, shortName: null, description: "tape", qty: 2 }])]).toEqual([[1, 2]]);
+    expect(overbookings(short, [{ itemCode: null, shortName: null, description: "Tape", qty: 4 }], [{ itemCode: null, shortName: null, description: "Tape", qty: 2 }])).toEqual([
+      { description: "Tape", qty: 2, over: 1, reason: "OVER" },
+    ]);
+  });
+
+  it("two identical lines: a booking draws first on the line it was booked from", () => {
+    const twice: InvoiceLineQty[] = [
+      { lineNo: 2, itemCode: "BAT-100", shortName: null, description: "Battery", qty: 4, uom: null },
+      { lineNo: 4, itemCode: "BAT-100", shortName: null, description: "Battery", qty: 4, uom: null },
+    ];
+    expect([...bookedPerLine(twice, [{ lineNo: 4, itemCode: "BAT-100", shortName: null, description: "Battery", qty: 3 }])]).toEqual([
+      [2, 0],
+      [4, 3],
+    ]);
+    // Together they still cap at the two lines' total.
+    expect(overbookings(twice, [{ itemCode: "BAT-100", shortName: null, description: "Battery", qty: 6 }], [{ lineNo: 2, itemCode: "BAT-100", shortName: null, description: "Battery", qty: 3 }])).toEqual([
+      { description: "Battery", qty: 3, over: 1, reason: "OVER" },
+    ]);
+  });
+
   it("an item not on the invoice does not fit at all", () => {
     expect(overbookings(invoice, [], [{ itemCode: "ZZZ", shortName: null, description: "Garden hose", qty: 1 }])).toEqual([
       { description: "Garden hose", qty: 1, over: 1, reason: "NOT_ON_INVOICE" },

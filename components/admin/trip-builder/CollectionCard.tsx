@@ -54,6 +54,8 @@ export interface LocalCollection {
   uid: string;
   collectionNo: string | null;
   invoiceNo: string | null;
+  /** The invoice's normalized number — what "one collection per invoice" is checked by. */
+  invoiceKey: string | null;
   recordId: string | null;
   kind: CollectKind;
   reason: ReturnReason | null;
@@ -300,7 +302,9 @@ function InvoiceLinesBooking({
           {!ready && (
             <p className="text-xs text-ink-black">
               {invoice.linesStatus === null
-                ? "Reading the invoice's lines…"
+                ? invoice.hasPdf
+                  ? "Reading the invoice's lines…"
+                  : "There is no PDF on file for this invoice. Type its lines in below to book from them."
                 : invoice.linesStatus === "NEEDS_REVIEW"
                   ? "The invoice's lines need a look before goods are booked from them. Correct them or confirm they are right below."
                   : "The invoice's lines could not be read. Type them in below to book from them."}

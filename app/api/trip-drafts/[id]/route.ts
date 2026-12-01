@@ -6,6 +6,9 @@ import { readDraftInput } from "@/lib/trip-draft-input";
 
 type Ctx = { params: Promise<{ id: string }> };
 
+/** Loading a draft looks up proof of delivery (by name, over Graph when the index is not ready). */
+export const maxDuration = 30;
+
 // Every lookup is scoped: another scope's draft is not found (404), the same
 // answer as an id that exists nowhere.
 

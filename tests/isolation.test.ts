@@ -9760,6 +9760,34 @@ suite("cross-ADMIN isolation", () => {
           await db().vehicle.delete({ where: { id: vehicle.id } });
         }
       });
+      it("a draft left behind by a deploy is neither deployed again nor counted twice", async () => {
+        const { POST: deploy } = await import("@/app/api/trip-drafts/[id]/deploy/route");
+        const { readInvoiceBookings } = await import("@/lib/draft-collections");
+        const inv = await invoiceWithLines(f.a, "IV-8856", "OK", [{ code: "INV-24", description: "Pure sine inverter 24V", qty: 5 }]);
+        const draft = await createDraft(f.a);
+        // The run this draft already became (its delete failed after the deploy).
+        const run = await db().tripSheet.create({
+          data: { tenantId: f.a.tenantId, driverId: f.a.driver.id, uploadedBy: "test", sourceFilename: draft.tripNumber, source: "MANUAL", status: "ACTIVE" },
+          select: { id: true },
+        });
+        try {
+          expect((await putDraft(f.a, draft.id, { tripDate: "2026-12-01", stops: [collectionStop(collectionAgainst("IV-8856", 2))], basedOn: draft.updatedAt })).status).toBe(200);
+          // Its booking is the live run's now — not counted a second time.
+          expect((await readInvoiceBookings(f.a.tenantId, ["8856"])).get("8856")).toEqual([]);
+          useSession(adminSession(f.a));
+          const res = await deploy(
+            req(`/api/trip-drafts/${draft.id}/deploy`, { method: "POST", body: { basedOn: await versionOf(draft.id) } }),
+            params({ id: draft.id })
+          );
+          expect(res.status).toBe(409);
+          expect((await res.json()).code).toBe("ALREADY_DEPLOYED");
+          expect(await db().collection.count({ where: { tenantId: f.a.tenantId, collectionNo: { startsWith: draft.tripNumber } } })).toBe(0);
+        } finally {
+          await db().tripSheet.delete({ where: { id: run.id } });
+          await db().tripDraft.deleteMany({ where: { id: draft.id } });
+          await db().invoice.delete({ where: { id: inv.id } });
+        }
+      });
     });
   });
 });
