@@ -14,9 +14,19 @@
  * invoice, or custom. They deploy as the sheet's collection rows would — so
  * a collection stop for a customer who also gets a delivery on this trip is
  * carried on that delivery's stop, as an uploaded sheet groups them.
+ *
+ * Layout: ONE action bar above the list (sticky) adds everything; where it
+ * lands is automatic (a customer already on the trip → that stop, else a new
+ * stop at the end). Each stop is a card that shows only its own things and
+ * opens on its header; collapsed, it still shows what is missing (amber
+ * edge + badge), and the checklist under the list opens the stop it names.
+ * A stop opens by itself when it first appears with something missing, or
+ * when something was just added to it — never because a problem appeared
+ * while it was being edited, so fixing one never snaps it shut.
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import ConfirmDialog from "@/components/ui/ConfirmDialog";
@@ -24,7 +34,8 @@ import { DocChip, StatusBadge, TripSourceBadge } from "@/components/ui/Chips";
 import InvoicePickerDialog, { type PickedInvoice } from "@/components/admin/InvoicePicker";
 import InvoiceReviewPanel from "@/components/admin/InvoiceReviewPanel";
 import CollectionCard, { collectionToInput, nextLineUid, type LocalCollection } from "@/components/admin/trip-builder/CollectionCard";
-import { draftReadiness, readNop, type DraftInput } from "@/lib/trip-draft-input";
+import { draftIssues, readNop, type DraftInput, type DraftIssue } from "@/lib/trip-draft-input";
+import { customerKeyOf, planPicks } from "@/lib/trip-builder-plan";
 import type { DraftView, DraftDeliveryView, DraftCollectionView } from "@/lib/trip-draft";
 
 const SAVE_DELAY_MS = 700;
@@ -32,6 +43,12 @@ const SAVE_DELAY_MS = 700;
 const INPUT_CLASS =
   "w-full px-3 py-2 bg-ink-surface border border-ink-border rounded text-sm text-ink-black placeholder:text-ink-muted-light focus:outline-none focus:border-ink-green focus:ring-1 focus:ring-ink-green/20 transition-colors";
 const LABEL_CLASS = "block text-[11px] font-medium text-ink-muted uppercase tracking-wide mb-1";
+/** A required field still empty: amber until it is filled. */
+const NEEDED_CLASS = "!border-[color:var(--tone-amber-fg)] !bg-[color:var(--tone-amber-bg)]/50";
+const MENU_ITEM = "w-full min-h-10 px-3 text-left text-sm text-ink-black rounded hover:bg-ink-surface disabled:opacity-40";
+/** Up / down / ⋯ on a stop: 44px on a phone (no drag there), compact from sm. */
+const ICON_BUTTON =
+  "inline-flex items-center justify-center w-11 h-11 sm:w-8 sm:h-8 rounded text-ink-muted hover:bg-ink-surface hover:text-ink-black disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-ink-muted transition-colors";
 
 interface LocalDelivery {
   key: string;
@@ -199,7 +216,8 @@ function toInput(l: LocalDraft): DraftInput {
   };
 }
 
-const sameCustomer = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase();
+/** One customer, compared as everywhere in the builder (`customerKeyOf`). */
+const sameCustomer = (a: string, b: string) => !!customerKeyOf(a) && customerKeyOf(a) === customerKeyOf(b);
 
 function vehicleLabel(v: VehicleOption): string {
   const what = [v.make, v.model].filter(Boolean).join(" ") || v.type;
@@ -225,9 +243,15 @@ export default function TripBuilder({ draftId }: { draftId: string }) {
    * customer), and what for: invoices to deliver, or the invoice a
    * collection goes back against.
    */
-  const [pickerFor, setPickerFor] = useState<{ target: number | "new"; purpose: "deliver" | "collect" } | null>(null);
+  const [pickerFor, setPickerFor] = useState<{ target: number | "new"; purpose: "deliver" | "collect"; keepOnTarget: boolean } | null>(null);
   const [checking, setChecking] = useState<string | null>(null);
   const [dragFrom, setDragFrom] = useState<number | null>(null);
+  /** Stops shown open, by uid. */
+  const [openStops, setOpenStops] = useState<Set<string>>(() => new Set());
+  /** Stops seen so far (a new uid is a stop that just appeared). */
+  const seenStops = useRef(new Set<string>());
+  /** Stops something was just added to: open them when they render. */
+  const openOnArrival = useRef(new Set<string>());
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
@@ -386,7 +410,59 @@ export default function TripBuilder({ draftId }: { draftId: string }) {
     () => new Set(local?.stops.flatMap((s) => s.collections.map((c) => c.invoiceKey ?? "")).filter(Boolean) ?? []),
     [local]
   );
-  const missing = useMemo(() => (local ? draftReadiness(toInput(local)) : []), [local]);
+  const issues = useMemo(() => (local ? draftIssues(toInput(local)) : []), [local]);
+  /** Each stop's own problems, by index — its badge and amber edge. */
+  const stopIssues = useMemo(() => {
+    const map = new Map<number, DraftIssue[]>();
+    for (const issue of issues) {
+      if (typeof issue.target !== "object") continue;
+      map.set(issue.target.stop, [...(map.get(issue.target.stop) ?? []), issue]);
+    }
+    return map;
+  }, [issues]);
+
+  // Open a stop the first time it appears with something missing (a draft
+  // loaded or reloaded), and any stop something was just added to.
+  useEffect(() => {
+    if (!local) return;
+    const toOpen: string[] = [];
+    local.stops.forEach((s, i) => {
+      const added = openOnArrival.current.delete(s.uid);
+      const fresh = !seenStops.current.has(s.uid);
+      seenStops.current.add(s.uid);
+      if (added || (fresh && stopIssues.has(i))) toOpen.push(s.uid);
+    });
+    if (toOpen.length > 0) setOpenStops((prev) => new Set([...prev, ...toOpen]));
+  }, [local, stopIssues]);
+
+  const toggleStop = (uid: string) =>
+    setOpenStops((prev) => {
+      const next = new Set(prev);
+      if (next.has(uid)) next.delete(uid);
+      else next.add(uid);
+      return next;
+    });
+
+  /** The checklist's link: open the stop (or field) it names and bring it into view. */
+  const goTo = (issue: DraftIssue) => {
+    const t = issue.target;
+    let el: HTMLElement | null = null;
+    let focus: HTMLElement | null = null;
+    if (t === "driver" || t === "vehicle") {
+      el = focus = document.getElementById(`trip-${t}`);
+    } else if (t === "stops") {
+      el = focus = document.getElementById("trip-add-invoices");
+    } else {
+      const stop = local?.stops[t.stop];
+      if (!stop) return;
+      flushSync(() => setOpenStops((prev) => new Set(prev).add(stop.uid)));
+      const c = t.collection !== undefined ? stop.collections[t.collection] : undefined;
+      el = document.getElementById(c ? `collection-${c.uid}` : `stop-${stop.uid}`);
+      if (!c) focus = document.getElementById(`stop-customer-${stop.uid}`);
+    }
+    el?.scrollIntoView({ behavior: "smooth", block: "start" });
+    focus?.focus({ preventScroll: true });
+  };
   const invoiceCount = keysOnTrip.size;
   const collectionCount = local?.stops.reduce((n, s) => n + s.collections.length, 0) ?? 0;
   /**
@@ -412,7 +488,38 @@ export default function TripBuilder({ draftId }: { draftId: string }) {
 
   // ─── Edits ────────────────────────────────────────────────────────────
 
-  const addPicked = (target: number | "new", picked: PickedInvoice[]) => {
+  /**
+   * Put picked jobs where `planPicks` says (the same plan the picker showed):
+   * an existing stop, or a new stop at the end per customer. `place` adds
+   * one group's picks to its stop. Every stop touched opens.
+   */
+  const applyPlan = <P extends PickedInvoice>(
+    target: number | "new",
+    picks: P[],
+    keepOnTarget: boolean,
+    place: (stop: LocalStop, picks: P[]) => LocalStop
+  ) =>
+    edit((d) => {
+      const plan = planPicks(d.stops, picks, {
+        target: target === "new" ? undefined : target,
+        keepOnTarget,
+      });
+      const stops = [...d.stops];
+      for (const g of plan.groups) {
+        if (g.stop !== null) {
+          const s = stops[g.stop];
+          stops[g.stop] = place({ ...s, customerName: s.customerName.trim() ? s.customerName : g.customerName }, g.picks);
+          openOnArrival.current.add(s.uid);
+        } else {
+          const uid = nextUid();
+          stops.push(place({ uid, customerName: g.customerName, deliveries: [], collections: [] }, g.picks));
+          openOnArrival.current.add(uid);
+        }
+      }
+      return { ...d, stops };
+    });
+
+  const addPicked = (target: number | "new", picked: PickedInvoice[], keepOnTarget = false) => {
     const fresh = picked.filter((p) => !keysOnTrip.has(p.key));
     if (fresh.length === 0) return;
     const asDelivery = (p: PickedInvoice): LocalDelivery => ({
@@ -425,25 +532,7 @@ export default function TripBuilder({ draftId }: { draftId: string }) {
       allocationLabel: null,
       heldBy: null,
     });
-    edit((d) => {
-      const stops = d.stops.map((s) => ({ ...s, deliveries: [...s.deliveries] }));
-      if (target !== "new") {
-        const stop = stops[target];
-        if (!stop) return d;
-        stop.deliveries.push(...fresh.map(asDelivery));
-        if (!stop.customerName.trim()) stop.customerName = fresh.find((p) => p.customerName)?.customerName ?? "";
-        return { ...d, stops };
-      }
-      // Grouped by customer: an invoice joins the stop already visiting its
-      // customer, else opens a new stop at the end.
-      for (const p of fresh) {
-        const name = p.customerName ?? "";
-        const existing = name ? stops.find((s) => sameCustomer(s.customerName, name)) : undefined;
-        if (existing) existing.deliveries.push(asDelivery(p));
-        else stops.push({ uid: nextUid(), customerName: name, deliveries: [asDelivery(p)], collections: [] });
-      }
-      return { ...d, stops };
-    });
+    applyPlan(target, fresh, keepOnTarget, (stop, picks) => ({ ...stop, deliveries: [...stop.deliveries, ...picks.map(asDelivery)] }));
   };
 
   const newCollection = (patch: Partial<LocalCollection>): LocalCollection => ({
@@ -464,7 +553,7 @@ export default function TripBuilder({ draftId }: { draftId: string }) {
   });
 
   /** A collection against the picked invoice, on that stop (or its customer's). */
-  const addCollectionFor = (target: number | "new", picked: PickedInvoice[]) => {
+  const addCollectionFor = (target: number | "new", picked: PickedInvoice[], keepOnTarget = false) => {
     const p = picked[0];
     if (!p || collectedOnTrip.has(p.key)) return;
     const collection = newCollection({
@@ -473,22 +562,7 @@ export default function TripBuilder({ draftId }: { draftId: string }) {
       recordId: p.recordId,
       proofOfDelivery: p.proofOfDelivery,
     });
-    edit((d) => {
-      const stops = d.stops.map((s) => ({ ...s, collections: [...s.collections] }));
-      let stop = target !== "new" ? stops[target] : undefined;
-      if (target === "new") {
-        const name = p.customerName ?? "";
-        stop = name ? stops.find((s) => sameCustomer(s.customerName, name)) : undefined;
-        if (!stop) {
-          stop = { uid: nextUid(), customerName: name, deliveries: [], collections: [] };
-          stops.push(stop);
-        }
-      }
-      if (!stop) return d;
-      stop.collections.push(collection);
-      if (!stop.customerName.trim()) stop.customerName = p.customerName ?? "";
-      return { ...d, stops };
-    });
+    applyPlan(target, [p], keepOnTarget, (stop) => ({ ...stop, collections: [...stop.collections, collection] }));
   };
 
   const addCustomCollection = (stopIndex: number | "new") =>
@@ -497,8 +571,11 @@ export default function TripBuilder({ draftId }: { draftId: string }) {
         lines: [{ uid: nextLineUid(), itemCode: null, shortName: null, description: "", qty: "1", uom: null }],
       });
       if (stopIndex === "new") {
-        return { ...d, stops: [...d.stops, { uid: nextUid(), customerName: "", deliveries: [], collections: [collection] }] };
+        const uid = nextUid();
+        openOnArrival.current.add(uid);
+        return { ...d, stops: [...d.stops, { uid, customerName: "", deliveries: [], collections: [collection] }] };
       }
+      if (d.stops[stopIndex]) openOnArrival.current.add(d.stops[stopIndex].uid);
       return {
         ...d,
         stops: d.stops.map((s, i) => (i === stopIndex ? { ...s, collections: [...s.collections, collection] } : s)),
@@ -694,6 +771,45 @@ export default function TripBuilder({ draftId }: { draftId: string }) {
 
       {/* Stops */}
       <section aria-label="Stops" className="space-y-3">
+        {/* One action bar adds everything; where it lands is automatic. */}
+        <div className="sticky top-0 z-20 -mx-1 px-1 py-2.5 bg-ink-surface border-b border-ink-border flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-sm font-medium text-ink-black">
+            Stops <span className="text-ink-muted font-normal">· {local.stops.length}</span>
+          </h2>
+          <div className="flex gap-2 w-full sm:w-auto">
+            <button
+              id="trip-add-invoices"
+              type="button"
+              className="act act-primary flex-1 sm:flex-none justify-center"
+              onClick={() => setPickerFor({ target: "new", purpose: "deliver", keepOnTarget: false })}
+            >
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19" /><line x1="5" y1="12" x2="19" y2="12" /></svg>
+              <span className="sm:hidden">Invoices</span>
+              <span className="hidden sm:inline">Add invoices</span>
+            </button>
+            <button
+              type="button"
+              className="act flex-1 sm:flex-none justify-center"
+              onClick={() => setPickerFor({ target: "new", purpose: "collect", keepOnTarget: false })}
+              title="A collection against an invoice joins that customer's stop, or opens a new one"
+            >
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" aria-hidden="true"><polyline points="9 14 4 9 9 4" /><path d="M20 20v-7a4 4 0 0 0-4-4H4" /></svg>
+              <span className="sm:hidden">Collect</span>
+              <span className="hidden sm:inline">Collect against an invoice</span>
+            </button>
+            <button
+              type="button"
+              className="act flex-1 sm:flex-none justify-center"
+              onClick={() => addCustomCollection("new")}
+              title="A new stop at the end — type its customer there"
+            >
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M21 8 12 3 3 8v8l9 5 9-5z" /><path d="M3 8l9 5 9-5M12 13v8" /></svg>
+              <span className="sm:hidden">Custom</span>
+              <span className="hidden sm:inline">Custom collection</span>
+            </button>
+          </div>
+        </div>
+
         {local.stops.length === 0 && (
           <div className="bg-ink-card border border-dashed border-ink-border rounded px-5 py-10 text-center">
             <p className="text-sm text-ink-black">No stops yet.</p>
@@ -703,187 +819,256 @@ export default function TripBuilder({ draftId }: { draftId: string }) {
           </div>
         )}
 
-        {local.stops.map((stop, i) => (
-          <div
-            key={stop.uid}
-            onDragOver={(e) => {
-              if (dragFrom !== null) e.preventDefault();
-            }}
-            onDrop={(e) => {
-              e.preventDefault();
-              if (dragFrom !== null) moveStop(dragFrom, i);
-              setDragFrom(null);
-            }}
-            className={`bg-ink-card border rounded transition-colors ${
-              dragFrom !== null && dragFrom !== i ? "border-dashed border-ink-green/50" : "border-ink-border"
-            } ${dragFrom === i ? "opacity-50" : ""}`}
-          >
-            <div className="flex items-start gap-2 px-3 sm:px-4 pt-3">
-              <span
-                draggable
-                onDragStart={(e) => {
-                  setDragFrom(i);
-                  e.dataTransfer.effectAllowed = "move";
-                }}
-                onDragEnd={() => setDragFrom(null)}
-                className="hidden sm:flex cursor-grab active:cursor-grabbing text-ink-muted hover:text-ink-black mt-2 select-none"
-                title="Drag to reorder"
-                aria-hidden="true"
-              >
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
-                  <circle cx="9" cy="6" r="1.6" /><circle cx="15" cy="6" r="1.6" />
-                  <circle cx="9" cy="12" r="1.6" /><circle cx="15" cy="12" r="1.6" />
-                  <circle cx="9" cy="18" r="1.6" /><circle cx="15" cy="18" r="1.6" />
-                </svg>
-              </span>
-              <span className="font-mono text-xs text-ink-muted mt-2.5 w-14 shrink-0">Stop {i + 1}</span>
-              <div className="flex-1 min-w-0">
-                <label htmlFor={`stop-customer-${stop.uid}`} className="sr-only">
-                  Customer for stop {i + 1}
-                </label>
-                <input
-                  id={`stop-customer-${stop.uid}`}
-                  value={stop.customerName}
-                  list="trip-builder-customers"
-                  placeholder="Customer"
-                  maxLength={200}
-                  onChange={(e) => {
-                    setStop(i, { customerName: e.target.value });
-                    suggest(e.target.value);
+        {local.stops.map((stop, i) => {
+          const open = openStops.has(stop.uid);
+          const problems = stopIssues.get(i) ?? [];
+          const badges = [...new Set(problems.map((p) => p.badge).filter((b): b is string => !!b))];
+          const held = stop.deliveries.some((d) => d.allocation && d.allocation !== "AVAILABLE");
+          const nop = stop.deliveries.reduce((n, d) => n + d.nop, 0);
+          const chips = [
+            ...stop.deliveries.map((d) => (
+              <DocChip
+                key={`d-${d.key}`}
+                kind="INV"
+                number={d.invoiceNo}
+                tone={d.allocation && d.allocation !== "AVAILABLE" ? "red" : "idle"}
+              />
+            )),
+            ...stop.collections.map((c) => (
+              <DocChip
+                key={`c-${c.uid}`}
+                kind={c.invoiceNo ? "CR" : c.kind === "CREDIT_RETURN" ? "CO" : "UPL"}
+                number={c.collectionNo ?? "new"}
+                tone="violet"
+              />
+            )),
+          ];
+          const MAX_CHIPS = 3;
+          const edge = held
+            ? "border-[color:var(--tone-red-fg)]/40"
+            : problems.length > 0
+              ? "border-[color:var(--tone-amber-fg)]/50"
+              : "border-ink-border";
+          const stopTags = (
+            <>
+              {chips.slice(0, MAX_CHIPS)}
+              {chips.length > MAX_CHIPS && <span className="text-xs text-ink-muted">+{chips.length - MAX_CHIPS} more</span>}
+              {held && <StatusBadge tone="red">Allocated elsewhere</StatusBadge>}
+              {badges.length > 0 && <StatusBadge tone="amber">{badges.join(" · ")}</StatusBadge>}
+            </>
+          );
+          const customerNeeded = !stop.customerName.trim() && (stop.deliveries.length > 0 || stop.collections.length > 0);
+          return (
+            <div
+              key={stop.uid}
+              id={`stop-${stop.uid}`}
+              onDragOver={(e) => {
+                if (dragFrom !== null) e.preventDefault();
+              }}
+              onDrop={(e) => {
+                e.preventDefault();
+                if (dragFrom !== null) moveStop(dragFrom, i);
+                setDragFrom(null);
+              }}
+              className={`scroll-mt-28 bg-ink-card border rounded transition-colors ${
+                dragFrom !== null && dragFrom !== i ? "border-dashed border-ink-green/50" : edge
+              } ${dragFrom === i ? "opacity-50" : ""}`}
+            >
+              <div className="flex items-center gap-1 pl-1.5 pr-1 sm:pr-2 py-1">
+                <span
+                  draggable
+                  onDragStart={(e) => {
+                    setDragFrom(i);
+                    e.dataTransfer.effectAllowed = "move";
                   }}
-                  className={INPUT_CLASS}
-                />
-              </div>
-              <div className="flex items-center gap-1 shrink-0 mt-0.5">
-                <button type="button" className="act act-icon" disabled={i === 0} onClick={() => moveStop(i, i - 1)} aria-label={`Move stop ${i + 1} up`}>
-                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><polyline points="18 15 12 9 6 15" /></svg>
-                </button>
+                  onDragEnd={() => setDragFrom(null)}
+                  className="hidden sm:flex cursor-grab active:cursor-grabbing text-ink-muted-light hover:text-ink-black px-1 select-none"
+                  title="Drag to reorder"
+                  aria-hidden="true"
+                >
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
+                    <circle cx="9" cy="6" r="1.6" /><circle cx="15" cy="6" r="1.6" />
+                    <circle cx="9" cy="12" r="1.6" /><circle cx="15" cy="12" r="1.6" />
+                    <circle cx="9" cy="18" r="1.6" /><circle cx="15" cy="18" r="1.6" />
+                  </svg>
+                </span>
                 <button
                   type="button"
-                  className="act act-icon"
-                  disabled={i === local.stops.length - 1}
-                  onClick={() => moveStop(i, i + 1)}
-                  aria-label={`Move stop ${i + 1} down`}
+                  onClick={() => toggleStop(stop.uid)}
+                  aria-expanded={open}
+                  aria-controls={`stop-body-${stop.uid}`}
+                  className="flex-1 min-w-0 min-h-11 flex items-center gap-2 sm:gap-3 px-1.5 py-1.5 text-left rounded hover:bg-ink-surface/60 transition-colors"
                 >
-                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><polyline points="6 9 12 15 18 9" /></svg>
+                  {/* A disclosure arrow, left of the number: ▸ closed, ▾ open — never mistaken for move up / down. */}
+                  <svg
+                    width="14"
+                    height="14"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2.4"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    className={`text-ink-muted shrink-0 transition-transform ${open ? "rotate-90" : ""}`}
+                    aria-hidden="true"
+                  >
+                    <polyline points="9 6 15 12 9 18" />
+                  </svg>
+                  <span className="w-6 h-6 rounded-full bg-ink-surface border border-ink-border text-xs font-medium text-ink-black inline-flex items-center justify-center shrink-0">
+                    {i + 1}
+                  </span>
+                  {stop.customerName.trim() ? (
+                    <span className="text-sm font-medium text-ink-black truncate min-w-0 sm:max-w-[18rem]">{stop.customerName}</span>
+                  ) : (
+                    <span className="text-sm italic text-ink-muted truncate min-w-0">No customer yet</span>
+                  )}
+                  {/* From sm the chips sit on the header line; on a phone they get their own row below. */}
+                  <span className="hidden sm:flex flex-1 flex-wrap items-center gap-1.5 min-w-0">{stopTags}</span>
+                  <span className="flex-1 sm:hidden" />
+                  {stop.deliveries.length > 0 && (
+                    <span className="hidden sm:inline text-xs text-ink-muted whitespace-nowrap shrink-0">NOP {nop}</span>
+                  )}
+                  <span className="sr-only">{open ? "Collapse" : "Expand"} stop {i + 1}</span>
                 </button>
-                <button
-                  type="button"
-                  className="act act-icon act-danger"
-                  onClick={() => edit((d) => ({ ...d, stops: d.stops.filter((_, j) => j !== i) }))}
-                  aria-label={`Remove stop ${i + 1}`}
-                  title="Remove stop (releases its invoices)"
-                >
-                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round"><line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" /></svg>
-                </button>
-              </div>
-            </div>
-
-            {carriedTo.has(i) && (
-              <p className="px-3 sm:px-4 mt-2 text-xs text-ink-muted">
-                {stop.deliveries.length > 0 ? "Its collections deploy" : "Deploys"} on stop {carriedTo.get(i)! + 1}, with this
-                customer&apos;s first delivery, as an uploaded sheet groups them.
-              </p>
-            )}
-            <ul className="mt-3 border-t border-ink-border divide-y divide-ink-border">
-              {stop.deliveries.map((d) => {
-                const held = d.allocation && d.allocation !== "AVAILABLE";
-                const open = checking === d.key;
-                return (
-                  <li key={d.key} className="px-3 sm:px-4 py-2.5">
-                    <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-                      <DocChip kind="INV" number={d.invoiceNo} tone={held ? "red" : "idle"} title={d.pdfFilename} />
-                      <span className="text-xs text-ink-muted">Delivery</span>
-                      {held && (
-                        <span className="flex items-center gap-1.5 min-w-0">
-                          <StatusBadge tone="red">{d.allocationLabel}</StatusBadge>
-                          {d.heldBy && <span className="text-xs text-ink-muted truncate">{d.heldBy}</span>}
-                        </span>
-                      )}
-                      <span className="flex-1" />
-                      <label className="flex items-center gap-1.5 text-xs text-ink-muted">
-                        NOP
-                        <input
-                          type="number"
-                          inputMode="numeric"
-                          min={0}
-                          max={9999}
-                          value={d.nop}
-                          onChange={(e) => setNop(i, d.key, e.target.value)}
-                          className="w-16 px-2 py-1 bg-ink-surface border border-ink-border rounded text-sm text-ink-black text-right focus:outline-none focus:border-ink-green"
-                          aria-label={`Parcels for invoice ${d.invoiceNo}`}
-                        />
-                      </label>
-                      {d.recordId && (
-                        <button type="button" className="act" onClick={() => setChecking(open ? null : d.key)} aria-expanded={open}>
-                          {open ? "Close" : "Check invoice"}
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        className="act act-icon"
-                        onClick={() => removeDelivery(i, d.key)}
-                        aria-label={`Remove invoice ${d.invoiceNo}`}
-                        title="Remove (releases the invoice)"
-                      >
-                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round"><line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" /></svg>
-                      </button>
-                    </div>
-                    {open && d.recordId && (
-                      <div className="mt-3">
-                        <InvoiceReviewPanel invoiceId={d.recordId} />
-                      </div>
-                    )}
-                  </li>
-                );
-              })}
-              {stop.collections.map((c) => (
-                <li key={c.uid} className="px-3 sm:px-4 py-2.5">
-                  <CollectionCard
-                    draftId={draftId}
-                    value={c}
-                    onChange={(next) => setCollection(i, c.uid, next)}
-                    onRemove={() => removeCollection(i, c.uid)}
+                <div className="flex items-center shrink-0">
+                  <button
+                    type="button"
+                    className={ICON_BUTTON}
+                    disabled={i === 0}
+                    onClick={() => moveStop(i, i - 1)}
+                    aria-label={`Move stop ${i + 1} up`}
+                  >
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><polyline points="18 15 12 9 6 15" /></svg>
+                  </button>
+                  <button
+                    type="button"
+                    className={ICON_BUTTON}
+                    disabled={i === local.stops.length - 1}
+                    onClick={() => moveStop(i, i + 1)}
+                    aria-label={`Move stop ${i + 1} down`}
+                  >
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9" /></svg>
+                  </button>
+                  <StopMenu
+                    stopNumber={i + 1}
+                    canAddCollection={stop.collections.length < 20}
+                    onAddInvoices={() => setPickerFor({ target: i, purpose: "deliver", keepOnTarget: false })}
+                    onCollect={() => setPickerFor({ target: i, purpose: "collect", keepOnTarget: false })}
+                    onAddCustom={() => addCustomCollection(i)}
+                    onRemove={() => edit((d) => ({ ...d, stops: d.stops.filter((_, j) => j !== i) }))}
                   />
-                </li>
-              ))}
-              <li className="px-3 sm:px-4 py-2.5 flex flex-wrap gap-2">
-                <button type="button" className="act" onClick={() => setPickerFor({ target: i, purpose: "deliver" })}>
-                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round"><line x1="12" y1="5" x2="12" y2="19" /><line x1="5" y1="12" x2="19" y2="12" /></svg>
-                  Add invoice
-                </button>
-                <button
-                  type="button"
-                  className="act"
-                  onClick={() => setPickerFor({ target: i, purpose: "collect" })}
-                  disabled={stop.collections.length >= 20}
-                >
-                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round"><polyline points="9 14 4 9 9 4" /><path d="M20 20v-7a4 4 0 0 0-4-4H4" /></svg>
-                  Collect against an invoice
-                </button>
-                <button type="button" className="act" onClick={() => addCustomCollection(i)} disabled={stop.collections.length >= 20}>
-                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round"><polyline points="9 14 4 9 9 4" /><path d="M20 20v-7a4 4 0 0 0-4-4H4" /></svg>
-                  Custom collection
-                </button>
-              </li>
-            </ul>
-          </div>
-        ))}
+                </div>
+              </div>
 
-        <div className="flex flex-wrap gap-2">
-          <button type="button" className="act act-primary" onClick={() => setPickerFor({ target: "new", purpose: "deliver" })}>
-            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round"><line x1="12" y1="5" x2="12" y2="19" /><line x1="5" y1="12" x2="19" y2="12" /></svg>
-            Add invoices
-          </button>
-          <button type="button" className="act" onClick={() => setPickerFor({ target: "new", purpose: "collect" })}>
-            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round"><polyline points="9 14 4 9 9 4" /><path d="M20 20v-7a4 4 0 0 0-4-4H4" /></svg>
-            Collect against an invoice
-          </button>
-          <button type="button" className="act" onClick={() => addCustomCollection("new")}>
-            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round"><polyline points="9 14 4 9 9 4" /><path d="M20 20v-7a4 4 0 0 0-4-4H4" /></svg>
-            Custom collection stop
-          </button>
-        </div>
+              {chips.length + badges.length > 0 || held || stop.deliveries.length > 0 ? (
+                <div
+                  className="sm:hidden flex flex-wrap items-center gap-1.5 pl-[3.25rem] pr-3 pb-2.5 -mt-1 cursor-pointer"
+                  onClick={() => toggleStop(stop.uid)}
+                >
+                  {stopTags}
+                  {stop.deliveries.length > 0 && <span className="text-xs text-ink-muted whitespace-nowrap">NOP {nop}</span>}
+                </div>
+              ) : null}
+
+              {open && (
+                <div id={`stop-body-${stop.uid}`} className="border-t border-ink-border">
+                  <div className="px-3 sm:px-4 pt-3">
+                    <label htmlFor={`stop-customer-${stop.uid}`} className={LABEL_CLASS}>
+                      Customer{customerNeeded ? " (required)" : ""}
+                    </label>
+                    <input
+                      id={`stop-customer-${stop.uid}`}
+                      value={stop.customerName}
+                      list="trip-builder-customers"
+                      placeholder="Customer name"
+                      maxLength={200}
+                      onChange={(e) => {
+                        setStop(i, { customerName: e.target.value });
+                        suggest(e.target.value);
+                      }}
+                      className={`${INPUT_CLASS} ${customerNeeded ? NEEDED_CLASS : ""}`}
+                    />
+                    {carriedTo.has(i) && (
+                      <p className="mt-2 text-xs text-ink-muted">
+                        {stop.deliveries.length > 0 ? "Its collections deploy" : "Deploys"} on stop {carriedTo.get(i)! + 1}, with this
+                        customer&apos;s first delivery, as an uploaded sheet groups them.
+                      </p>
+                    )}
+                  </div>
+                  {stop.deliveries.length + stop.collections.length === 0 ? (
+                    <p className="px-3 sm:px-4 py-3 text-xs text-ink-muted">
+                      Nothing on this stop yet. Add to it from its ⋯ menu.
+                    </p>
+                  ) : (
+                    <ul className="mt-3 border-t border-ink-border divide-y divide-ink-border">
+                      {stop.deliveries.map((d) => {
+                        const heldDelivery = d.allocation && d.allocation !== "AVAILABLE";
+                        const reviewing = checking === d.key;
+                        return (
+                          <li key={d.key} className="px-3 sm:px-4 py-2.5">
+                            <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+                              <DocChip kind="INV" number={d.invoiceNo} tone={heldDelivery ? "red" : "idle"} title={d.pdfFilename} />
+                              <span className="text-xs text-ink-muted">Delivery</span>
+                              {heldDelivery && (
+                                <span className="flex items-center gap-1.5 min-w-0">
+                                  <StatusBadge tone="red">{d.allocationLabel}</StatusBadge>
+                                  {d.heldBy && <span className="text-xs text-ink-muted truncate">{d.heldBy}</span>}
+                                </span>
+                              )}
+                              <span className="flex-1" />
+                              <label className="flex items-center gap-1.5 text-xs text-ink-muted">
+                                NOP
+                                <input
+                                  type="number"
+                                  inputMode="numeric"
+                                  min={0}
+                                  max={9999}
+                                  value={d.nop}
+                                  onChange={(e) => setNop(i, d.key, e.target.value)}
+                                  className="w-16 px-2 py-1 bg-ink-surface border border-ink-border rounded text-sm text-ink-black text-right focus:outline-none focus:border-ink-green"
+                                  aria-label={`Parcels for invoice ${d.invoiceNo}`}
+                                />
+                              </label>
+                              {d.recordId && (
+                                <button type="button" className="act" onClick={() => setChecking(reviewing ? null : d.key)} aria-expanded={reviewing}>
+                                  {reviewing ? "Close" : "Check invoice"}
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="act act-icon"
+                                onClick={() => removeDelivery(i, d.key)}
+                                aria-label={`Remove invoice ${d.invoiceNo}`}
+                                title="Remove (releases the invoice)"
+                              >
+                                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" /></svg>
+                              </button>
+                            </div>
+                            {reviewing && d.recordId && (
+                              <div className="mt-3">
+                                <InvoiceReviewPanel invoiceId={d.recordId} />
+                              </div>
+                            )}
+                          </li>
+                        );
+                      })}
+                      {stop.collections.map((c) => (
+                        <li key={c.uid} className="px-3 sm:px-4 py-2.5">
+                          <CollectionCard
+                            draftId={draftId}
+                            value={c}
+                            onChange={(next) => setCollection(i, c.uid, next)}
+                            onRemove={() => removeCollection(i, c.uid)}
+                          />
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        })}
       </section>
       <datalist id="trip-builder-customers">
         {suggestions.map((s) => (
@@ -900,14 +1085,25 @@ export default function TripBuilder({ draftId }: { draftId: string }) {
               {collectionCount > 0 && ` · ${collectionCount} collection${collectionCount === 1 ? "" : "s"}`} · {local.stops.length} stop
               {local.stops.length === 1 ? "" : "s"}
             </p>
-            {missing.length > 0 ? (
-              <ul className="mt-1.5 space-y-0.5">
-                {missing.map((m) => (
-                  <li key={m} className="text-xs text-ink-muted">
-                    • {m}
-                  </li>
-                ))}
-              </ul>
+            {issues.length > 0 ? (
+              <>
+                <p className="text-xs text-ink-muted mt-1.5">
+                  {issues.length} thing{issues.length === 1 ? "" : "s"} to finish before deploy:
+                </p>
+                <ul className="mt-1 space-y-0.5">
+                  {issues.map((issue, k) => (
+                    <li key={`${k}-${issue.text}`}>
+                      <button
+                        type="button"
+                        onClick={() => goTo(issue)}
+                        className="text-left text-xs text-ink-green underline underline-offset-2 hover:text-ink-black"
+                      >
+                        {issue.text}
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </>
             ) : (
               <p className="text-xs text-ink-muted mt-1">
                 Ready to review. The preview checks every invoice&apos;s PDF and runs, exactly as for an uploaded sheet.
@@ -927,7 +1123,7 @@ export default function TripBuilder({ draftId }: { draftId: string }) {
             <button
               type="button"
               className="act act-primary"
-              disabled={missing.length > 0 || leaving || saveState === "saving"}
+              disabled={issues.length > 0 || leaving || saveState === "saving"}
               onClick={reviewAndDeploy}
             >
               {leaving ? "Opening preview…" : "Review & deploy"}
@@ -938,17 +1134,27 @@ export default function TripBuilder({ draftId }: { draftId: string }) {
 
       {pickerFor !== null && pickerFor.purpose === "deliver" && (
         <InvoicePickerDialog
-          title={pickerFor.target === "new" ? "Add invoices" : `Add to stop ${pickerFor.target + 1}`}
+          title={pickerFor.target === "new" ? "Add invoices" : `Add invoices to stop ${pickerFor.target + 1}`}
           subtitle={
             pickerFor.target === "new"
-              ? "Each customer becomes a stop; an invoice for a customer already on the trip joins that stop."
-              : local.stops[pickerFor.target]?.customerName || undefined
+              ? "Invoices for one customer share a stop — the one already visiting them, else a new stop at the end."
+              : local.stops[pickerFor.target]?.customerName || "This stop has no customer yet — it takes the first invoice's."
           }
           draftId={draftId}
+          suggestSameCustomer
           disabledReason={(row) => (keysOnTrip.has(row.key) ? "Already on this trip" : null)}
+          summary={(picked) => (
+            <PlanSummary
+              stops={local.stops}
+              picks={picked.filter((p) => !keysOnTrip.has(p.key))}
+              target={pickerFor.target}
+              keepOnTarget={pickerFor.keepOnTarget}
+              onKeepOnTarget={(keepOnTarget) => setPickerFor({ ...pickerFor, keepOnTarget })}
+            />
+          )}
           onCancel={() => setPickerFor(null)}
           onConfirm={(picked) => {
-            addPicked(pickerFor.target, picked);
+            addPicked(pickerFor.target, picked, pickerFor.keepOnTarget);
             setPickerFor(null);
           }}
         />
@@ -958,7 +1164,7 @@ export default function TripBuilder({ draftId }: { draftId: string }) {
           title={pickerFor.target === "new" ? "Collect against an invoice" : `Collect at stop ${pickerFor.target + 1}`}
           subtitle={
             pickerFor.target === "new"
-              ? "Pick the invoice the goods go back against. Signed invoices carry proof of delivery."
+              ? "Pick the invoice the goods go back against. It joins that customer's stop, else a new stop at the end."
               : local.stops[pickerFor.target]?.customerName || "Pick the invoice the goods go back against."
           }
           confirmLabel={() => "Collect against it"}
@@ -966,9 +1172,18 @@ export default function TripBuilder({ draftId }: { draftId: string }) {
           purpose="collect"
           single
           disabledReason={(row) => (collectedOnTrip.has(row.key) ? "Already collected on this trip" : null)}
+          summary={(picked) => (
+            <PlanSummary
+              stops={local.stops}
+              picks={picked}
+              target={pickerFor.target}
+              keepOnTarget={pickerFor.keepOnTarget}
+              onKeepOnTarget={(keepOnTarget) => setPickerFor({ ...pickerFor, keepOnTarget })}
+            />
+          )}
           onCancel={() => setPickerFor(null)}
           onConfirm={(picked) => {
-            addCollectionFor(pickerFor.target, picked);
+            addCollectionFor(pickerFor.target, picked, pickerFor.keepOnTarget);
             setPickerFor(null);
           }}
         />
@@ -990,6 +1205,163 @@ export default function TripBuilder({ draftId }: { draftId: string }) {
             driver. The number {draft.tripNumber} is not used again.
           </p>
         </ConfirmDialog>
+      )}
+    </div>
+  );
+}
+
+/**
+ * A stop's ⋯ menu: adding to THIS stop on purpose (the action bar places
+ * everything by customer by itself), and removing it.
+ */
+function StopMenu({
+  stopNumber,
+  canAddCollection,
+  onAddInvoices,
+  onCollect,
+  onAddCustom,
+  onRemove,
+}: {
+  stopNumber: number;
+  canAddCollection: boolean;
+  onAddInvoices: () => void;
+  onCollect: () => void;
+  onAddCustom: () => void;
+  onRemove: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const box = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const away = (e: PointerEvent) => {
+      if (box.current && !box.current.contains(e.target as Node)) setOpen(false);
+    };
+    const escape = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("pointerdown", away);
+    document.addEventListener("keydown", escape);
+    return () => {
+      document.removeEventListener("pointerdown", away);
+      document.removeEventListener("keydown", escape);
+    };
+  }, [open]);
+
+  const choose = (fn: () => void) => () => {
+    setOpen(false);
+    fn();
+  };
+
+  return (
+    <div ref={box} className="relative">
+      <button
+        type="button"
+        className={ICON_BUTTON}
+        onClick={() => setOpen((o) => !o)}
+        aria-label={`More for stop ${stopNumber}`}
+        aria-haspopup="menu"
+        aria-expanded={open}
+      >
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+          <circle cx="5" cy="12" r="1.8" />
+          <circle cx="12" cy="12" r="1.8" />
+          <circle cx="19" cy="12" r="1.8" />
+        </svg>
+      </button>
+      {open && (
+        <div role="menu" className="absolute right-0 top-full mt-1 z-30 w-64 bg-ink-card border border-ink-border rounded shadow-lg p-1">
+          <p className="px-3 pt-1.5 pb-1 text-[11px] font-medium text-ink-muted uppercase tracking-wide">Add to stop {stopNumber}</p>
+          <button type="button" role="menuitem" onClick={choose(onAddInvoices)} className={MENU_ITEM}>
+            Invoices
+          </button>
+          <button type="button" role="menuitem" disabled={!canAddCollection} onClick={choose(onCollect)} className={MENU_ITEM}>
+            Collection against an invoice
+          </button>
+          <button type="button" role="menuitem" disabled={!canAddCollection} onClick={choose(onAddCustom)} className={MENU_ITEM}>
+            Custom collection
+          </button>
+          <div className="my-1 border-t border-ink-border" role="separator" />
+          <button
+            type="button"
+            role="menuitem"
+            onClick={choose(onRemove)}
+            className="w-full min-h-10 px-3 text-left text-sm text-ink-red rounded hover:bg-[color:var(--tone-red-bg)]"
+            title="Releases its invoices"
+          >
+            Remove stop
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/**
+ * Where the picks will land, said in the picker before Add is pressed —
+ * `planPicks`, the rule the builder then applies. Picked for one stop, an
+ * invoice for another customer goes to its own customer's stop unless the
+ * office keeps it here on purpose.
+ */
+function PlanSummary({
+  stops,
+  picks,
+  target,
+  keepOnTarget,
+  onKeepOnTarget,
+}: {
+  stops: LocalStop[];
+  picks: PickedInvoice[];
+  target: number | "new";
+  keepOnTarget: boolean;
+  onKeepOnTarget: (keep: boolean) => void;
+}) {
+  if (picks.length === 0) return null;
+  const plan = planPicks(stops, picks, { target: target === "new" ? undefined : target, keepOnTarget });
+  const targetName = target === "new" ? "" : stops[target]?.customerName.trim() || plan.groups.find((g) => g.stop === target)?.customerName || "";
+  const others = plan.otherCustomer;
+  return (
+    <div className="space-y-1.5">
+      <ul className="space-y-0.5">
+        {plan.groups.map((g, k) => (
+          <li key={k} className="flex flex-wrap items-baseline gap-x-1.5 text-xs text-ink-black">
+            <span className="font-mono">{g.picks.map((p) => p.invoiceNo).join(", ")}</span>
+            <span className="text-ink-muted" aria-hidden="true">→</span>
+            <span>
+              {g.stop !== null ? (
+                <>
+                  stop {g.stop + 1}
+                  {g.customerName ? ` · ${g.customerName}` : ""}
+                </>
+              ) : (
+                <>new stop · {g.customerName || <span className="italic text-ink-muted">customer not read yet</span>}</>
+              )}
+            </span>
+          </li>
+        ))}
+      </ul>
+      {target !== "new" && others.length > 0 && (
+        <div className="rounded border border-[color:var(--tone-amber-fg)]/30 bg-[color:var(--tone-amber-bg)] px-2.5 py-2 space-y-1">
+          <p className="text-xs text-ink-black">
+            {others.map((p) => p.invoiceNo).join(", ")} {others.length === 1 ? "is" : "are"} for{" "}
+            {[...new Set(others.map((p) => p.customerName?.trim()))].join(", ")}
+            {targetName ? `, not ${targetName}` : ""}.
+          </p>
+          <label className="flex items-start gap-2 text-xs text-ink-black cursor-pointer">
+            <input
+              type="checkbox"
+              checked={keepOnTarget}
+              onChange={(e) => onKeepOnTarget(e.target.checked)}
+              className="mt-0.5 w-4 h-4 rounded border-ink-border accent-[#00C07F]"
+            />
+            <span>
+              Keep {others.length === 1 ? "it" : "them"} on stop {target + 1} anyway
+              <span className="block text-ink-muted">
+                Delivered — and emailed — as {targetName || "this stop's customer"}. Use it for a cash sale or a name spelt differently.
+              </span>
+            </span>
+          </label>
+        </div>
       )}
     </div>
   );

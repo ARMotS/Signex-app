@@ -319,22 +319,51 @@ export function readDraftInput(body: unknown): { ok: true; value: DraftInput } |
  * special request its notes).
  */
 export function draftReadiness(d: DraftInput): string[] {
-  const missing: string[] = [];
-  if (!d.driverId) missing.push("Choose a driver.");
-  if (!d.vehicleId) missing.push("Choose the vehicle.");
+  return draftIssues(d).map((i) => i.text);
+}
+
+/**
+ * One thing still to finish, and where: the builder links each to its field
+ * (the driver / vehicle select, or a stop it opens) and badges the stop with
+ * `badge` while it is collapsed. `collection` is the collection's index on
+ * that stop, for a problem that belongs to one collection.
+ */
+export interface DraftIssue {
+  text: string;
+  target: "driver" | "vehicle" | "stops" | { stop: number; collection?: number };
+  badge?: string;
+}
+
+export function draftIssues(d: DraftInput): DraftIssue[] {
+  const issues: DraftIssue[] = [];
+  if (!d.driverId) issues.push({ text: "Choose a driver.", target: "driver" });
+  if (!d.vehicleId) issues.push({ text: "Choose the vehicle.", target: "vehicle" });
   const jobs = d.stops.reduce((n, s) => n + s.deliveries.length + s.collections.length, 0);
-  if (jobs === 0) missing.push("Add at least one invoice or collection.");
+  if (jobs === 0) issues.push({ text: "Add at least one invoice or collection.", target: "stops" });
   d.stops.forEach((s, i) => {
     if ((s.deliveries.length > 0 || s.collections.length > 0) && !s.customerName) {
-      missing.push(`Stop ${i + 1} needs a customer.`);
+      issues.push({ text: `Stop ${i + 1} needs a customer.`, target: { stop: i }, badge: "Needs customer" });
     }
     s.collections.forEach((c, k) => {
       const name = c.invoiceNo ? `Stop ${i + 1}: the collection against ${c.invoiceNo}` : `Stop ${i + 1}, collection ${k + 1}`;
-      if (c.lines.length === 0) missing.push(c.invoiceNo ? `${name} has no lines chosen.` : `${name} has no items.`);
-      if (c.kind === "CREDIT_RETURN" && c.invoiceNo && !c.reason) missing.push(`${name} needs a return reason.`);
-      if (c.reason === "Other" && !c.reasonNote) missing.push(`${name}: say what the other reason is.`);
-      if (c.kind === "SPECIAL_REQUEST" && !c.notes) missing.push(`${name}: a special request needs notes.`);
+      const target = { stop: i, collection: k };
+      if (c.lines.length === 0) {
+        issues.push(
+          c.invoiceNo
+            ? { text: `${name} has no lines chosen.`, target, badge: "No lines chosen" }
+            : { text: `${name} has no items.`, target, badge: "No items" }
+        );
+      }
+      if (c.kind === "CREDIT_RETURN" && c.invoiceNo && !c.reason) {
+        issues.push({ text: `${name} needs a return reason.`, target, badge: "Needs return reason" });
+      }
+      if (c.reason === "Other" && !c.reasonNote) {
+        issues.push({ text: `${name}: say what the other reason is.`, target, badge: "Needs reason detail" });
+      }
+      if (c.kind === "SPECIAL_REQUEST" && !c.notes) {
+        issues.push({ text: `${name}: a special request needs notes.`, target, badge: "Needs notes" });
+      }
     });
   });
-  return missing;
+  return issues;
 }

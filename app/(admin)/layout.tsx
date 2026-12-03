@@ -455,7 +455,9 @@ export default function AdminLayout({
         {/* ─── Content ─────────────────────────────────────────────────── */}
         {/* 16px gutter on a phone: 24px either side left too little room for
             the trip cards and invoice tables. */}
-        <main className="flex-1 p-4 sm:p-6 md:p-8 pb-24 md:pb-8 overflow-y-auto bg-ink-surface">
+        {/* The page scrolls, not <main>: clip (not auto) so <main> is no scroll
+            container and 'sticky' inside a page sticks to the window. */}
+        <main className="flex-1 p-4 sm:p-6 md:p-8 pb-24 md:pb-8 overflow-x-clip bg-ink-surface">
           <LiveSyncProvider onAuthProblem={checkSession} onBadges={setBadges}>
             {needsBranch ? <ChooseBranch data={scopes} /> : children}
           </LiveSyncProvider>
