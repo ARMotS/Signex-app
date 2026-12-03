@@ -21,12 +21,13 @@
  * ancestor would otherwise pin a fixed dialog inside its card).
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import Pager from "@/components/ui/Pager";
 import { DocChip, StatusBadge, type Tone } from "@/components/ui/Chips";
 import type { PickerInvoice, PickerPurpose, PickerState } from "@/lib/invoice-picker";
 import type { InvoiceIndexStatus } from "@/lib/invoice-index";
+import { companyKey } from "@/lib/courier-sheet";
 
 /** What a consumer receives for each picked invoice. */
 export interface PickedInvoice {
@@ -311,6 +312,7 @@ export function InvoicePicker({
   draftId,
   purpose = "deliver",
   single = false,
+  suggestSameCustomer = false,
 }: {
   value: PickedInvoice[];
   onChange: (next: PickedInvoice[]) => void;
@@ -323,6 +325,12 @@ export function InvoicePicker({
   purpose?: PickerPurpose;
   /** One invoice only: picking another replaces it. */
   single?: boolean;
+  /**
+   * After an invoice is picked, look up the other invoices still available
+   * for that customer and offer them in one press (the manual trip builder:
+   * one stop delivers them all).
+   */
+  suggestSameCustomer?: boolean;
   /** A consumer's own rule on top of availability (a courier dispatch: one customer). */
   disabledReason?: (row: PickerInvoice, picked: PickedInvoice[]) => string | null;
 }) {
@@ -411,6 +419,48 @@ export function InvoicePicker({
     if (!r.selectable) return null; // its state already says why
     return disabledReason?.(r, value) ?? null;
   };
+
+  // ── Same customer ──
+  // The customer of the invoice picked last. Searching by that name finds
+  // the candidates; the company key (case, punctuation, &/and ignored)
+  // decides — a search also matches "ACME" inside "ACME TOOLS".
+  const lastCustomer = useMemo(() => {
+    if (!suggestSameCustomer || single) return null;
+    for (let i = value.length - 1; i >= 0; i--) {
+      const name = value[i].customerName?.trim();
+      if (name && companyKey(name)) return name;
+    }
+    return null;
+  }, [suggestSameCustomer, single, value]);
+  const [sameCustomer, setSameCustomer] = useState<{ customer: string; rows: PickerInvoice[] } | null>(null);
+  const [dismissedCustomers, setDismissedCustomers] = useState<Set<string>>(() => new Set());
+
+  useEffect(() => {
+    if (!lastCustomer) return;
+    const ctrl = new AbortController();
+    const params = new URLSearchParams({ q: lastCustomer, page: "1", size: "200", tzOffset: String(new Date().getTimezoneOffset()) });
+    if (draftId) params.set("draft", draftId);
+    fetch(`/api/invoices/picker?${params}`, { signal: ctrl.signal })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((json: PickerResponse | null) => {
+        if (json) setSameCustomer({ customer: lastCustomer, rows: json.items });
+      })
+      .catch(() => {});
+    return () => ctrl.abort();
+    // reloadTick: an upload may have added one.
+  }, [lastCustomer, draftId, reloadTick]);
+
+  const suggestions = useMemo(() => {
+    if (!lastCustomer || !sameCustomer || sameCustomer.customer !== lastCustomer) return [];
+    const key = companyKey(lastCustomer);
+    if (dismissedCustomers.has(key)) return [];
+    const seen = new Set<string>();
+    return sameCustomer.rows.filter((r) => {
+      if (seen.has(r.key)) return false; // two copies of one invoice: offer one
+      seen.add(r.key);
+      return r.selectable && !picked.has(r.key) && companyKey(r.customerName ?? "") === key && !disabledReason?.(r, value);
+    });
+  }, [lastCustomer, sameCustomer, dismissedCustomers, picked, disabledReason, value]);
 
   const toggle = (r: PickerInvoice) => {
     if (!r.selectable || reasonFor(r)) return;
@@ -549,6 +599,35 @@ export function InvoicePicker({
         <p className="text-xs text-ink-muted">Reading the invoice folder directly while its index is being built — this can take a few seconds.</p>
       )}
 
+      {suggestions.length > 0 && (
+        <div
+          className="flex flex-wrap items-center gap-2 rounded border border-ink-green/30 bg-[#E9F8F1] px-3 py-2"
+          role="status"
+        >
+          <div className="flex-1 min-w-[14rem] space-y-1">
+            <p className="text-xs text-ink-black">
+              {suggestions.length} more available for <span className="font-medium">{lastCustomer}</span> — they can go on the same stop.
+            </p>
+            <div className="flex flex-wrap gap-1.5">
+              {suggestions.slice(0, 8).map((r) => (
+                <DocChip key={r.key} kind="INV" number={r.invoiceNo} />
+              ))}
+              {suggestions.length > 8 && <span className="text-xs text-ink-muted">+{suggestions.length - 8} more</span>}
+            </div>
+          </div>
+          <button type="button" className="act act-primary" onClick={() => onChange([...value, ...suggestions.map(toPicked)])}>
+            {suggestions.length === 1 ? "Pick it too" : `Pick all ${suggestions.length}`}
+          </button>
+          <button
+            type="button"
+            className="act"
+            onClick={() => setDismissedCustomers((d) => new Set(d).add(companyKey(lastCustomer ?? "")))}
+          >
+            Not now
+          </button>
+        </div>
+      )}
+
       {/* The list */}
       <div className="border border-ink-border rounded overflow-hidden">
         {error ? (
@@ -663,6 +742,8 @@ export default function InvoicePickerDialog({
   draftId,
   purpose,
   single,
+  suggestSameCustomer,
+  summary,
   onCancel,
   onConfirm,
 }: {
@@ -675,6 +756,9 @@ export default function InvoicePickerDialog({
   draftId?: string;
   purpose?: PickerPurpose;
   single?: boolean;
+  suggestSameCustomer?: boolean;
+  /** Said above the buttons once something is picked: what Add will do with it. */
+  summary?: (picked: PickedInvoice[]) => ReactNode;
   onCancel: () => void;
   onConfirm: (picked: PickedInvoice[]) => void;
 }) {
@@ -726,6 +810,7 @@ export default function InvoicePickerDialog({
             draftId={draftId}
             purpose={purpose}
             single={single}
+            suggestSameCustomer={suggestSameCustomer}
           />
         </div>
 
@@ -750,6 +835,7 @@ export default function InvoicePickerDialog({
               ))}
             </ul>
           )}
+          {summary && picked.length > 0 && <div className="max-h-40 overflow-y-auto">{summary(picked)}</div>}
           <div className="flex items-center gap-2">
             <p className="text-xs font-mono text-ink-muted flex-1">{picked.length ? `${picked.length} picked` : "Nothing picked yet"}</p>
             <button type="button" className="act" onClick={onCancel}>

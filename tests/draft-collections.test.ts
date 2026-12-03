@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import {
   COLLECT_KINDS,
+  draftIssues,
   draftReadiness,
   readDraftInput,
   returnReasonText,
@@ -130,6 +131,25 @@ describe("draftReadiness — collections", () => {
     ]);
     // A custom credit return (no invoice) needs no reason.
     expect(draftReadiness(draft({ invoiceNo: null, reason: null }))).toEqual([]);
+  });
+
+  it("each issue names the stop (and collection) it belongs to, with a short badge for the collapsed stop", () => {
+    const d: DraftInput = {
+      ...base,
+      vehicleId: null,
+      stops: [
+        { customerName: "Acme", deliveries: [{ invoiceNo: "IV-9", pdfFilename: "IV-9.pdf", nop: 1 }], collections: [] },
+        { customerName: "", deliveries: [], collections: [collection({ reason: null }), collection({ invoiceNo: null, lines: [] })] },
+      ],
+    };
+    expect(draftIssues(d)).toEqual([
+      { text: "Choose the vehicle.", target: "vehicle" },
+      { text: "Stop 2 needs a customer.", target: { stop: 1 }, badge: "Needs customer" },
+      { text: "Stop 2: the collection against IV-1 needs a return reason.", target: { stop: 1, collection: 0 }, badge: "Needs return reason" },
+      { text: "Stop 2, collection 2 has no items.", target: { stop: 1, collection: 1 }, badge: "No items" },
+    ]);
+    // The readiness list is the same issues, in words.
+    expect(draftReadiness(d)).toEqual(draftIssues(d).map((i) => i.text));
   });
 });
 

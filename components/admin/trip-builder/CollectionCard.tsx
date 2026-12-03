@@ -34,6 +34,8 @@ import type { CollectableInvoice } from "@/lib/draft-collections";
 const INPUT_CLASS =
   "w-full px-2.5 py-1.5 bg-ink-surface border border-ink-border rounded text-sm text-ink-black placeholder:text-ink-muted-light focus:outline-none focus:border-ink-green focus:ring-1 focus:ring-ink-green/20 transition-colors";
 const LABEL_CLASS = "block text-[11px] font-medium text-ink-muted uppercase tracking-wide mb-1";
+/** A required field still empty: amber until it is filled, like the stop it sits on. */
+const NEEDED_CLASS = "!border-[color:var(--tone-amber-fg)] !bg-[color:var(--tone-amber-bg)]/50";
 const NUMBER_CLASS =
   "w-16 px-2 py-1 bg-ink-surface border border-ink-border rounded text-sm text-ink-black text-right focus:outline-none focus:border-ink-green disabled:opacity-40";
 
@@ -114,7 +116,10 @@ export default function CollectionCard({
   const set = (patch: Partial<LocalCollection>) => onChange({ ...value, ...patch });
 
   return (
-    <div className="rounded border border-[color:var(--tone-violet-fg)]/25 bg-[color:var(--tone-violet-bg)]/40 p-3 space-y-3">
+    <div
+      id={`collection-${value.uid}`}
+      className="rounded border border-[color:var(--tone-violet-fg)]/25 bg-[color:var(--tone-violet-bg)]/40 p-3 space-y-3 scroll-mt-28"
+    >
       <div className="flex flex-wrap items-center gap-2">
         <DocChip kind={chipKind} number={value.collectionNo ?? "new"} tone="violet" title={value.collectionNo ? undefined : "Numbered when saved"} />
         <span className="text-xs text-ink-muted">Collection</span>
@@ -159,7 +164,7 @@ export default function CollectionCard({
             value={value.notes}
             onChange={(e) => set({ notes: e.target.value })}
             placeholder="Where to find the goods, who to ask…"
-            className={`${INPUT_CLASS} resize-y`}
+            className={`${INPUT_CLASS} resize-y ${value.kind === "SPECIAL_REQUEST" && !value.notes.trim() ? NEEDED_CLASS : ""}`}
           />
         </div>
         <div>
@@ -403,13 +408,13 @@ function InvoiceLinesBooking({
       <div className="grid grid-cols-1 sm:grid-cols-[12rem_minmax(0,1fr)] gap-3">
         <div>
           <label className={LABEL_CLASS} htmlFor={`col-reason-${value.uid}`}>
-            Return reason
+            Return reason{value.reason ? "" : " (required)"}
           </label>
           <select
             id={`col-reason-${value.uid}`}
             value={value.reason ?? ""}
             onChange={(e) => onChange({ ...value, reason: (e.target.value || null) as ReturnReason | null })}
-            className={INPUT_CLASS}
+            className={`${INPUT_CLASS} ${value.reason ? "" : NEEDED_CLASS}`}
           >
             <option value="">Choose a reason…</option>
             {RETURN_REASONS.map((r) => (
@@ -429,7 +434,7 @@ function InvoiceLinesBooking({
             maxLength={DRAFT_LIMITS.reasonNote}
             onChange={(e) => onChange({ ...value, reasonNote: e.target.value })}
             placeholder="Printed on the receipt beside each line"
-            className={INPUT_CLASS}
+            className={`${INPUT_CLASS} ${value.reason === "Other" && !value.reasonNote.trim() ? NEEDED_CLASS : ""}`}
           />
         </div>
       </div>
@@ -442,6 +447,8 @@ function InvoiceLinesBooking({
 function CustomItems({ value, onChange }: { value: LocalCollection; onChange: (next: LocalCollection) => void }) {
   const setLine = (uid: string, patch: Partial<LocalLine>) =>
     onChange({ ...value, lines: value.lines.map((l) => (l.uid === uid ? { ...l, ...patch } : l)) });
+  // No complete item yet: the empty descriptions are what is missing.
+  const noItems = collectionToInput(value).lines.length === 0;
   const addLine = () =>
     onChange({
       ...value,
@@ -489,7 +496,7 @@ function CustomItems({ value, onChange }: { value: LocalCollection; onChange: (n
               onChange={(e) => setLine(l.uid, { description: e.target.value })}
               placeholder="Description"
               aria-label={`Item ${i + 1} description`}
-              className={INPUT_CLASS}
+              className={`${INPUT_CLASS} ${noItems && !l.description.trim() ? NEEDED_CLASS : ""}`}
             />
             <input
               type="number"
