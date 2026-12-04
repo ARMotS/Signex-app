@@ -3,8 +3,9 @@
 /**
  * Editing a trip after it went out — the toolbar on an open trip card
  * (Trip Sheets page), for Trip program sheets and manual trips alike:
- * add invoices, reorder the stops still to do, change the vehicle, and the
- * list of what has been changed (which the driver's run also shows).
+ * add invoices, add a collection (session 9b), reorder the stops still to
+ * do, change the vehicle, and the list of what has been changed (which the
+ * driver's run also shows).
  *
  * The rules are lib/trip-edit-rules.ts, shared with the server, so what this
  * says will happen (which stop number an invoice gets, which numbers a
@@ -15,12 +16,15 @@ import { useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } fr
 import { createPortal } from "react-dom";
 import InvoicePickerDialog, { type PickedInvoice } from "@/components/admin/InvoicePicker";
 import { DocChip, StatusBadge } from "@/components/ui/Chips";
+import CollectionCard, { collectionToInput, nextLineUid, type LocalCollection } from "@/components/admin/trip-builder/CollectionCard";
 import { companyKey } from "@/lib/courier-sheet";
+import { collectionIssues } from "@/lib/trip-draft-input";
 import {
   EDIT_CUSTOMER_MAX,
   isStopLocked,
   placeNewStops,
   planStopNumbers,
+  stopForCollection,
   type OfficeEdit,
 } from "@/lib/trip-edit-rules";
 
@@ -36,7 +40,7 @@ export interface EditableTrip {
     invoiceNumber: string;
     customerName: string;
     status: string;
-    collections?: { status: string }[] | null;
+    collections?: { status: string; originalInvoiceNo?: string | null }[] | null;
   }[];
   officeEdits?: OfficeEdit[];
 }
@@ -75,6 +79,7 @@ function Dialog({
   footer,
   onClose,
   busy,
+  wide,
 }: {
   title: string;
   subtitle?: string;
@@ -82,6 +87,8 @@ function Dialog({
   footer: ReactNode;
   onClose: () => void;
   busy?: boolean;
+  /** Room for a table (an invoice's lines). */
+  wide?: boolean;
 }) {
   const mounted = useSyncExternalStore(
     () => () => {},
@@ -107,7 +114,7 @@ function Dialog({
         role="dialog"
         aria-modal="true"
         aria-label={title}
-        className="bg-white w-full sm:max-w-lg sm:mx-4 rounded-t-lg sm:rounded-lg shadow-xl max-h-[92vh] flex flex-col overflow-hidden"
+        className={`bg-white w-full ${wide ? "sm:max-w-2xl" : "sm:max-w-lg"} sm:mx-4 rounded-t-lg sm:rounded-lg shadow-xl max-h-[92vh] flex flex-col overflow-hidden`}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="px-5 pt-5 pb-3 border-b border-ink-border">
@@ -278,6 +285,238 @@ function AddInvoices({ trip, onClose, onDone }: { trip: EditableTrip; onClose: (
         ))}
       </div>
       {error && <p className="mt-3 text-xs text-ink-red">{error}</p>}
+    </Dialog>
+  );
+}
+
+// ─── Add a collection (session 9b) ─────────────────────────────────────────
+
+/**
+ * The trip builder's collection card, on a live run. Against an invoice the
+ * picker chooses it (any registered invoice — "No proof of delivery" is a
+ * warning) and its lines are booked within what is left; custom is typed.
+ * It joins the customer's stop still to do, else a new stop at the end —
+ * shown before it is sent, by the rules the server applies.
+ */
+function AddCollection({ trip, onClose, onDone }: { trip: EditableTrip; onClose: () => void; onDone: (msg: string) => void }) {
+  const [mode, setMode] = useState<"choose" | "pick" | "form">("choose");
+  const [customerName, setCustomerName] = useState("");
+  const [collection, setCollection] = useState<LocalCollection | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const blank = (patch: Partial<LocalCollection>): LocalCollection => ({
+    uid: "live-collection",
+    collectionNo: null,
+    invoiceNo: null,
+    invoiceKey: null,
+    recordId: null,
+    kind: "CREDIT_RETURN",
+    reason: null,
+    reasonNote: "",
+    notes: "",
+    nop: 0,
+    lines: [],
+    proofOfDelivery: null,
+    linesStatus: null,
+    ...patch,
+  });
+
+  // An invoice already being collected on this run (by its number as
+  // written): the server checks the normalized number too.
+  const pendingAgainst = useMemo(
+    () =>
+      new Set(
+        trip.stops.flatMap((s) =>
+          (s.collections ?? [])
+            .filter((c) => c.status === "PENDING" && c.originalInvoiceNo)
+            .map((c) => c.originalInvoiceNo!.trim().toUpperCase())
+        )
+      ),
+    [trip.stops]
+  );
+
+  // Where it will land: the same rule the server applies.
+  const placement = useMemo(() => {
+    if (!customerName.trim()) return null;
+    const join = stopForCollection(trip.stops, customerName, companyKey);
+    if (join) return { joins: true, stopNumber: join.stopNumber, customerName: join.customerName };
+    const order = placeNewStops(
+      trip.stops.filter((s) => !isStopLocked(s)),
+      [{ ref: "new", customerName }],
+      companyKey
+    );
+    const numbers = planStopNumbers([...trip.stops, { id: "new", stopNumber: 0, invoiceNumber: "", status: "PENDING" }], order);
+    return { joins: false, stopNumber: numbers?.get("new") ?? null, customerName };
+  }, [customerName, trip.stops]);
+
+  const customers = useMemo(
+    () => [...new Set(trip.stops.filter((s) => !isStopLocked(s)).map((s) => s.customerName).filter(Boolean))],
+    [trip.stops]
+  );
+
+  if (mode === "pick") {
+    return (
+      <InvoicePickerDialog
+        title={`Collect against an invoice — ${trip.driverName}'s run`}
+        subtitle="Pick the invoice the goods go back against. It joins that customer's stop still to do, else a new stop at the end."
+        confirmLabel={() => "Collect against it"}
+        purpose="collect"
+        single
+        disabledReason={(row) => (pendingAgainst.has(row.invoiceNo.trim().toUpperCase()) ? "Already being collected on this run" : null)}
+        onCancel={() => setMode(collection ? "form" : "choose")}
+        onConfirm={(picked: PickedInvoice[]) => {
+          const p = picked[0];
+          if (!p) return;
+          setCollection(
+            blank({ invoiceNo: p.invoiceNo, invoiceKey: p.key, recordId: p.recordId, proofOfDelivery: p.proofOfDelivery })
+          );
+          setCustomerName((p.customerName ?? "").trim());
+          setError(null);
+          setMode("form");
+        }}
+      />
+    );
+  }
+
+  if (mode === "choose" || !collection) {
+    return (
+      <Dialog
+        title={`Add a collection to ${trip.driverName}'s run`}
+        subtitle={trip.sourceFilename}
+        onClose={onClose}
+        footer={
+          <button type="button" className="act" onClick={onClose}>
+            Cancel
+          </button>
+        }
+      >
+        <div className="grid gap-2 sm:grid-cols-2">
+          <button
+            type="button"
+            className="text-left border border-ink-border rounded p-3 hover:border-ink-green hover:bg-ink-surface/40 transition-colors"
+            onClick={() => setMode("pick")}
+          >
+            <span className="block text-sm font-medium text-ink-black">Against an invoice</span>
+            <span className="block text-xs text-ink-muted mt-1">A credit return, booked from the invoice&apos;s own lines.</span>
+          </button>
+          <button
+            type="button"
+            className="text-left border border-ink-border rounded p-3 hover:border-ink-green hover:bg-ink-surface/40 transition-colors"
+            onClick={() => {
+              setCollection(blank({ lines: [{ uid: nextLineUid(), itemCode: null, shortName: null, description: "", qty: "1", uom: null }] }));
+              setMode("form");
+            }}
+          >
+            <span className="block text-sm font-medium text-ink-black">Custom collection</span>
+            <span className="block text-xs text-ink-muted mt-1">Crates, a parcel, documents — typed items, no invoice.</span>
+          </button>
+        </div>
+      </Dialog>
+    );
+  }
+
+  const input = collectionToInput(collection);
+  const issues = [
+    ...(customerName.trim() ? [] : ["Give the collection a customer."]),
+    ...collectionIssues(input, collection.invoiceNo ? `The collection against ${collection.invoiceNo}` : "The collection").map((i) => i.text),
+  ];
+
+  const submit = async () => {
+    setSaving(true);
+    setError(null);
+    try {
+      const res = await fetch(`/api/trip-sheet/live/${encodeURIComponent(trip.id)}/collections`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ customerName: customerName.trim(), collection: input }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        setError(errorText(data, "Could not add the collection."));
+        return;
+      }
+      const added = data?.added as { collectionNo: string; stopNumber: number; newStop: boolean } | undefined;
+      onDone(
+        added
+          ? `Collection ${added.collectionNo} added ${added.newStop ? "as" : "to"} stop ${added.stopNumber}. ${trip.driverName}'s phone shows the change.`
+          : "Collection added."
+      );
+    } catch {
+      setError("Could not reach the server.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Dialog
+      title={`Add a collection to ${trip.driverName}'s run`}
+      subtitle={trip.sourceFilename}
+      onClose={onClose}
+      busy={saving}
+      wide
+      footer={
+        <>
+          <button
+            type="button"
+            className="act"
+            onClick={() => {
+              setError(null);
+              setMode(collection.invoiceNo ? "pick" : "choose");
+            }}
+            disabled={saving}
+          >
+            {collection.invoiceNo ? "Back to invoices" : "Back"}
+          </button>
+          <button type="button" className="act act-primary" onClick={submit} disabled={saving || issues.length > 0}>
+            {saving ? "Adding…" : "Add to the run"}
+          </button>
+        </>
+      }
+    >
+      <div className="space-y-3">
+        <label className="block">
+          <span className="block text-[11px] font-medium text-ink-muted uppercase tracking-wide mb-1">Customer</span>
+          <input
+            className={`${INPUT_CLASS} ${!customerName.trim() ? "!border-[color:var(--tone-amber-fg)]" : ""}`}
+            value={customerName}
+            maxLength={EDIT_CUSTOMER_MAX}
+            list={`live-collection-customers-${trip.id}`}
+            placeholder="Who the goods are collected from"
+            onChange={(e) => setCustomerName(e.target.value)}
+            disabled={saving}
+          />
+          <datalist id={`live-collection-customers-${trip.id}`}>
+            {customers.map((c) => (
+              <option key={c} value={c} />
+            ))}
+          </datalist>
+        </label>
+        {placement && (
+          <p className="text-xs text-ink-muted flex items-center gap-2 flex-wrap">
+            <StatusBadge tone={placement.joins ? "green" : "amber"}>
+              {placement.joins ? `Stop ${placement.stopNumber}` : `New stop ${placement.stopNumber ?? ""}`}
+            </StatusBadge>
+            {placement.joins
+              ? `Joins the visit to ${placement.customerName} still to do.`
+              : "No stop for this customer is still to do, so it goes at the end of the run."}
+          </p>
+        )}
+        <CollectionCard
+          collectableUrl={`/api/trip-sheet/live/${encodeURIComponent(trip.id)}/collectable`}
+          value={collection}
+          onChange={setCollection}
+        />
+        {issues.length > 0 && (
+          <ul className="text-xs text-ink-muted space-y-0.5">
+            {issues.map((t) => (
+              <li key={t}>· {t}</li>
+            ))}
+          </ul>
+        )}
+        {error && <p className="text-xs text-ink-red">{error}</p>}
+      </div>
     </Dialog>
   );
 }
@@ -484,7 +723,7 @@ function ChangeVehicle({ trip, onClose, onDone }: { trip: EditableTrip; onClose:
 // ─── The toolbar ──────────────────────────────────────────────────────────
 
 export default function LiveTripEdit({ trip, onChanged }: { trip: EditableTrip; onChanged: () => void }) {
-  const [open, setOpen] = useState<"add" | "reorder" | "vehicle" | null>(null);
+  const [open, setOpen] = useState<"add" | "collect" | "reorder" | "vehicle" | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [showEdits, setShowEdits] = useState(false);
   const toDo = trip.stops.filter((s) => !isStopLocked(s)).length;
@@ -506,6 +745,13 @@ export default function LiveTripEdit({ trip, onChanged }: { trip: EditableTrip; 
             <line x1="5" y1="12" x2="19" y2="12" />
           </svg>
           Add invoices
+        </button>
+        <button type="button" className="act" onClick={() => setOpen("collect")} title="Collect goods from a customer on this run">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+            <polyline points="9 14 4 9 9 4" />
+            <path d="M20 20v-7a4 4 0 0 0-4-4H4" />
+          </svg>
+          Add collection
         </button>
         <button
           type="button"
@@ -560,6 +806,7 @@ export default function LiveTripEdit({ trip, onChanged }: { trip: EditableTrip; 
       )}
 
       {open === "add" && <AddInvoices trip={trip} onClose={() => setOpen(null)} onDone={done} />}
+      {open === "collect" && <AddCollection trip={trip} onClose={() => setOpen(null)} onDone={done} />}
       {open === "reorder" && <ReorderStops trip={trip} onClose={() => setOpen(null)} onDone={done} />}
       {open === "vehicle" && <ChangeVehicle trip={trip} onClose={() => setOpen(null)} onDone={done} />}
     </div>

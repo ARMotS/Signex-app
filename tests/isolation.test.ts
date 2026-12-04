@@ -9797,14 +9797,18 @@ suite("cross-ADMIN isolation", () => {
   // the deploy's own checks in the caller's scope only, and each edit leaves
   // the note the driver's run shows.
   describe("editing a live trip", () => {
-    const deploy = async (fx: typeof f.a, stops: { invoice: string; customer: string; signed?: boolean }[]) => {
+    const deploy = async (
+      fx: typeof f.a,
+      stops: { invoice: string; customer: string; signed?: boolean }[],
+      sourceFilename = "live-edit.csv"
+    ) => {
       const { saveTripSheet } = await import("@/lib/trip-data");
       const trip = await saveTripSheet(fx.tenantId, {
         driverId: fx.driver.id,
         driverName: fx.driver.name,
         regNo: "REG-LIVE",
         uploadedBy: fx.admin.id,
-        sourceFilename: "live-edit.csv",
+        sourceFilename,
         stops: stops.map((s, i) => ({
           stopNumber: i + 1,
           invoiceNumber: s.invoice,
@@ -10099,6 +10103,243 @@ suite("cross-ADMIN isolation", () => {
       } finally {
         await db().tripSheet.deleteMany({ where: { id: { in: [trip.id, ...made] } } });
       }
+    });
+
+    describe("adding a collection (session 9b)", () => {
+      const addCollection = async (tripId: string, body: unknown) => {
+        const { POST } = await import("@/app/api/trip-sheet/live/[id]/collections/route");
+        return POST(req(`/api/trip-sheet/live/${tripId}/collections`, { method: "POST", body }), params({ id: tripId }));
+      };
+      const collectableOf = async (tripId: string, invoiceId: string) => {
+        const { GET } = await import("@/app/api/trip-sheet/live/[id]/collectable/route");
+        return GET(req(`/api/trip-sheet/live/${tripId}/collectable?invoice=${invoiceId}`), params({ id: tripId }));
+      };
+      const invoiceWithLines = (fx: typeof f.a, invoiceNo: string, linesStatus: string, qty: number) =>
+        db().invoice.create({
+          data: {
+            tenantId: fx.tenantId,
+            invoiceNo,
+            invoiceNoNormalized: invoiceNo.replace(/\D/g, ""),
+            pdfFilename: `${invoiceNo}.pdf`,
+            customerName: "Acme Trading",
+            linesStatus,
+            linesSource: "TEXT",
+            lines: { create: [{ lineNo: 1, itemCode: "INV-24", description: "Pure sine inverter 24V", qty }] },
+          },
+          select: { id: true },
+        });
+      const against = (invoiceNo: string, qty: number) => ({
+        invoiceNo,
+        kind: "CREDIT_RETURN",
+        reason: "Damaged",
+        reasonNote: "box crushed",
+        notes: "",
+        nop: 1,
+        lines: [{ lineNo: 1, itemCode: "INV-24", shortName: null, description: "Pure sine inverter 24V", qty, uom: "EACH" }],
+      });
+      const crates = (description = "Empty crates") => ({
+        invoiceNo: null,
+        kind: "EQUIPMENT_OR_CRATES",
+        notes: "Behind the loading bay",
+        nop: 0,
+        lines: [{ itemCode: null, description, qty: 4 }],
+      });
+      const createDraftFor = async (fx: typeof f.a) => {
+        const { POST } = await import("@/app/api/trip-drafts/route");
+        useSession(adminSession(fx));
+        const res = await POST(req("/api/trip-drafts", { method: "POST" }));
+        expect(res.status).toBe(201);
+        return (await res.json()).draft as { id: string; tripNumber: string };
+      };
+      const collectionsOf = (tripId: string) =>
+        db().collection.findMany({
+          where: { tripSheetId: tripId },
+          orderBy: { collectionNo: "asc" },
+          include: { lines: { orderBy: { lineNo: "asc" } }, stop: { select: { stopNumber: true, invoiceNumber: true } } },
+        });
+
+      it("another scope's trip or invoice is 404, a driver is refused, and nothing is written", async () => {
+        const trip = await deploy(f.a, [{ invoice: "IV-9701", customer: "Acme Trading" }], "ts-9701-p5.xlsx");
+        const invA = await invoiceWithLines(f.a, "IV-9702", "OK", 5);
+        const invB = await invoiceWithLines(f.b, "IV-9703", "OK", 5);
+        try {
+          useSession(adminSession(f.b));
+          expect((await addCollection(trip.id, { customerName: "Acme Trading", collection: crates() })).status).toBe(404);
+          expect((await collectableOf(trip.id, invA.id)).status).toBe(404);
+
+          useSession(adminSession(f.a));
+          // A's own trip, B's invoice: still 404 — and B's number is no invoice of A's.
+          expect((await collectableOf(trip.id, invB.id)).status).toBe(404);
+          const foreign = await addCollection(trip.id, { customerName: "Acme Trading", collection: against("IV-9703", 1) });
+          expect(foreign.status).toBe(400);
+          expect((await foreign.json()).code).toBe("INVOICE_NOT_FOUND");
+          // Incomplete: no reason against an invoice.
+          const noReason = await addCollection(trip.id, { customerName: "Acme Trading", collection: { ...against("IV-9702", 1), reason: null } });
+          expect(noReason.status).toBe(400);
+
+          useSession(driverSession(f.a));
+          expect((await addCollection(trip.id, { customerName: "Acme Trading", collection: crates() })).status).toBe(403);
+
+          expect(await db().collection.count({ where: { tripSheetId: trip.id } })).toBe(0);
+          expect((await stopsOf(trip.id)).length).toBe(1);
+          expect(await editsOf(trip.id)).toEqual([]);
+        } finally {
+          await db().tripSheet.delete({ where: { id: trip.id } });
+          await db().invoice.deleteMany({ where: { id: { in: [invA.id, invB.id] } } });
+        }
+      });
+
+      it("joins the customer's stop still to do, else a new stop at the end; numbered from the sheet, never reused", async () => {
+        const trip = await deploy(
+          f.a,
+          [
+            { invoice: "IV-9711", customer: "Acme Trading", signed: true },
+            { invoice: "IV-9712", customer: "Beta Stores" },
+            { invoice: "IV-9713", customer: "Gamma Ltd" },
+          ],
+          "ts-9711-p5.xlsx"
+        );
+        // A second run from the same sheet (another driver on it) shares the series.
+        const sibling = await deploy(f.a, [{ invoice: "IV-9714", customer: "Delta" }], "ts-9711-p5.xlsx");
+        // B's run from a sheet of the same name: its numbers are B's own.
+        const bTrip = await deploy(f.b, [{ invoice: "IV-9715", customer: "Beta Stores" }], "ts-9711-p5.xlsx");
+        try {
+          useSession(adminSession(f.b));
+          expect((await addCollection(bTrip.id, { customerName: "Beta Stores", collection: crates() })).status).toBe(200);
+
+          useSession(adminSession(f.a));
+          // Beta Stores still has its delivery to do: the collection rides on that stop.
+          const first = await addCollection(trip.id, { customerName: "BETA stores", collection: crates() });
+          expect(first.status).toBe(200);
+          expect((await first.json()).added).toMatchObject({ collectionNo: "ts-9711-p5-C1", stopNumber: 2, newStop: false, customerName: "Beta Stores" });
+
+          // Acme's only stop is signed: a new collection-only stop at the end.
+          const second = await addCollection(sibling.id, { customerName: "Delta", collection: crates("Pallets") });
+          expect((await second.json()).added).toMatchObject({ collectionNo: "ts-9711-p5-C2", newStop: false });
+          // A number removed from the series is never issued again.
+          await db().removedCollection.create({
+            data: {
+              tenantId: f.a.tenantId,
+              tripSheetId: trip.id,
+              driverId: f.a.driver.id,
+              driverName: f.a.driver.name,
+              stopNumber: 3,
+              collectionNo: "ts-9711-p5-C3",
+              type: "NON_CREDIT_UPLIFT",
+              customerName: "Gamma Ltd",
+              reason: "Customer rang",
+              removedBy: "dispatch",
+            },
+          });
+          const third = await addCollection(trip.id, { customerName: "Acme Trading", collection: crates() });
+          expect(third.status).toBe(200);
+          expect((await third.json()).added).toMatchObject({ collectionNo: "ts-9711-p5-C4", stopNumber: 4, newStop: true });
+
+          const stops = await stopsOf(trip.id);
+          expect(stops.map((s) => [s.stopNumber, s.invoiceNumber, s.customerName, s.status])).toEqual([
+            [1, "IV-9711", "Acme Trading", "SIGNED"],
+            [2, "IV-9712", "Beta Stores", "PENDING"],
+            [3, "IV-9713", "Gamma Ltd", "PENDING"],
+            [4, "", "Acme Trading", "PENDING"],
+          ]);
+          const collections = await collectionsOf(trip.id);
+          expect(
+            collections.map((c) => [c.collectionNo, c.stop?.stopNumber, c.type, c.upliftSubtype, c.collectionSource, c.sheetStatus, c.tenantId])
+          ).toEqual([
+            ["ts-9711-p5-C1", 2, "NON_CREDIT_UPLIFT", "EQUIPMENT_OR_CRATES", "DATA", "READY", f.a.tenantId],
+            ["ts-9711-p5-C4", 4, "NON_CREDIT_UPLIFT", "EQUIPMENT_OR_CRATES", "DATA", "READY", f.a.tenantId],
+          ]);
+          expect(collections[0].lines.map((l) => [l.lineNo, l.description, l.qtyListed, l.tenantId])).toEqual([[1, "Empty crates", 4, f.a.tenantId]]);
+          expect(collections[0].notes).toBe("Behind the loading bay");
+          // B's series started on its own.
+          expect((await collectionsOf(bTrip.id)).map((c) => c.collectionNo)).toEqual(["ts-9711-p5-C1"]);
+
+          // The driver is told, and the office's log has it.
+          const edits = await editsOf(trip.id);
+          expect(edits.map((e) => e.text)).toEqual([
+            "Collection ts-9711-p5-C1 added to stop 2 (Beta Stores)",
+            "Collection ts-9711-p5-C4 added as stop 4 (Acme Trading)",
+          ]);
+          expect(await db().auditLog.count({ where: { action: "TRIP_EDIT", entityId: trip.id, tenantId: f.a.tenantId } })).toBe(2);
+
+          // The driver's run lists it with its lines, on the stop it joined.
+          useSession(driverSession(f.a));
+          const { GET } = await import("@/app/api/trip-sheet/stops/route");
+          const run = await (await GET(req(`/api/trip-sheet/stops?driverId=${f.a.driver.id}`))).json();
+          const mine = run.tripSheets.find((t: { id: string }) => t.id === trip.id);
+          const beta = mine.stops.find((s: { stopNumber: number }) => s.stopNumber === 2);
+          expect(beta.collections.map((c: { collectionNo: string }) => c.collectionNo)).toEqual(["ts-9711-p5-C1"]);
+        } finally {
+          await db().tripSheet.deleteMany({ where: { id: { in: [trip.id, sibling.id, bTrip.id] } } });
+          await db().removedCollection.deleteMany({ where: { tripSheetId: trip.id } });
+        }
+      });
+
+      it("against an invoice: its lines checked, within what is left, once per run — as a draft's", async () => {
+        const trip = await deploy(f.a, [{ invoice: "IV-9721", customer: "Acme Trading" }], "SX-261204-01");
+        const inv = await invoiceWithLines(f.a, "IV-9722", "NEEDS_REVIEW", 5);
+        // B's invoice of the same number, fully booked on B's side: no bearing on A.
+        const invB = await invoiceWithLines(f.b, "IV-9722", "OK", 5);
+        const draft = await createDraftFor(f.a);
+        try {
+          useSession(adminSession(f.a));
+          const held = await addCollection(trip.id, { customerName: "Acme Trading", collection: against("IV-9722", 2) });
+          expect(held.status).toBe(409);
+          expect((await held.json()).code).toBe("INVOICE_NEEDS_REVIEW");
+
+          await db().invoice.update({ where: { id: inv.id }, data: { linesStatus: "OK" } });
+          // A draft holds 2 of the 5.
+          await db().tripDraftCollection.create({
+            data: {
+              tenantId: f.a.tenantId,
+              draftId: draft.id,
+              stopId: (await db().tripDraftStop.create({ data: { tenantId: f.a.tenantId, draftId: draft.id, position: 1, customerName: "Acme Trading" } })).id,
+              position: 1,
+              collectionNo: `${draft.tripNumber}-C1`,
+              type: "CREDIT_RETURN",
+              invoiceNo: "IV-9722",
+              invoiceNoNormalized: "9722",
+              nop: 0,
+              lines: [{ itemCode: "INV-24", shortName: null, description: "Pure sine inverter 24V", qty: 2, uom: null }],
+            },
+          });
+          useSession(adminSession(f.a));
+          const left = await (await collectableOf(trip.id, inv.id)).json();
+          expect(left.invoice.lines).toEqual([expect.objectContaining({ qty: 5, booked: 2, available: 3 })]);
+          const over = await addCollection(trip.id, { customerName: "Acme Trading", collection: against("IV-9722", 4) });
+          expect(over.status).toBe(409);
+          expect((await over.json()).code).toBe("OVER_COLLECTED");
+
+          const ok = await addCollection(trip.id, { customerName: "Acme Trading", collection: against("IV-9722", 3) });
+          expect(ok.status).toBe(200);
+          expect((await ok.json()).added).toMatchObject({ collectionNo: "SX-261204-01-C1", stopNumber: 1, newStop: false, invoiceNo: "IV-9722" });
+          const [c] = await collectionsOf(trip.id);
+          expect(c).toMatchObject({
+            type: "CREDIT_RETURN",
+            originalInvoiceNo: "IV-9722",
+            invoiceNoNormalized: "9722",
+            invoiceId: inv.id,
+            expectedQty: 1,
+            collectionSource: "DATA",
+            customerName: "Acme Trading",
+          });
+          expect(c.lines.map((l) => [l.itemCode, l.qtyListed, l.reasonCode, l.type])).toEqual([["INV-24", 3, "Damaged — box crushed", "CREDIT_RETURN"]]);
+
+          // Nothing left, and one pending collection per invoice per run.
+          const twice = await addCollection(trip.id, { customerName: "Acme Trading", collection: against("IV-9722", 1) });
+          expect(twice.status).toBe(409);
+          expect((await twice.json()).code).toBe("DUPLICATE_COLLECTION");
+          const leftNow = await (await collectableOf(trip.id, inv.id)).json();
+          expect(leftNow.invoice.lines[0]).toMatchObject({ booked: 5, available: 0 });
+          expect(await editsOf(trip.id)).toEqual([
+            expect.objectContaining({ text: "Collection SX-261204-01-C1 against invoice IV-9722 added to stop 1 (Acme Trading)" }),
+          ]);
+        } finally {
+          await db().tripSheet.delete({ where: { id: trip.id } });
+          await db().tripDraft.deleteMany({ where: { id: draft.id } });
+          await db().invoice.deleteMany({ where: { id: { in: [inv.id, invB.id] } } });
+        }
+      });
     });
   });
 

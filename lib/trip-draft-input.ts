@@ -163,7 +163,8 @@ export function readLineQty(raw: unknown): number | null {
   return n;
 }
 
-function readCollection(raw: unknown, where: string): { ok: true; value: DraftCollectionInput } | { ok: false; error: string } {
+/** One collection as the builder or the live-trip edit sends it. `where` names it in an error. */
+export function readCollection(raw: unknown, where: string): { ok: true; value: DraftCollectionInput } | { ok: false; error: string } {
   const c = (raw ?? {}) as Record<string, unknown>;
   const collectionNo = optionalText(c.collectionNo, 100);
   const invoiceNo = optionalText(c.invoiceNo, DRAFT_LIMITS.invoiceNo);
@@ -347,23 +348,34 @@ export function draftIssues(d: DraftInput): DraftIssue[] {
     s.collections.forEach((c, k) => {
       const name = c.invoiceNo ? `Stop ${i + 1}: the collection against ${c.invoiceNo}` : `Stop ${i + 1}, collection ${k + 1}`;
       const target = { stop: i, collection: k };
-      if (c.lines.length === 0) {
-        issues.push(
-          c.invoiceNo
-            ? { text: `${name} has no lines chosen.`, target, badge: "No lines chosen" }
-            : { text: `${name} has no items.`, target, badge: "No items" }
-        );
-      }
-      if (c.kind === "CREDIT_RETURN" && c.invoiceNo && !c.reason) {
-        issues.push({ text: `${name} needs a return reason.`, target, badge: "Needs return reason" });
-      }
-      if (c.reason === "Other" && !c.reasonNote) {
-        issues.push({ text: `${name}: say what the other reason is.`, target, badge: "Needs reason detail" });
-      }
-      if (c.kind === "SPECIAL_REQUEST" && !c.notes) {
-        issues.push({ text: `${name}: a special request needs notes.`, target, badge: "Needs notes" });
-      }
+      for (const issue of collectionIssues(c, name)) issues.push({ ...issue, target });
     });
   });
+  return issues;
+}
+
+/**
+ * What one collection still needs, named `name` in the text: something to
+ * collect, a return reason against an invoice ("Other" spelled out), notes on
+ * a special request. Shared by the builder and the live-trip edit.
+ */
+export function collectionIssues(c: DraftCollectionInput, name: string): { text: string; badge: string }[] {
+  const issues: { text: string; badge: string }[] = [];
+  if (c.lines.length === 0) {
+    issues.push(
+      c.invoiceNo
+        ? { text: `${name} has no lines chosen.`, badge: "No lines chosen" }
+        : { text: `${name} has no items.`, badge: "No items" }
+    );
+  }
+  if (c.kind === "CREDIT_RETURN" && c.invoiceNo && !c.reason) {
+    issues.push({ text: `${name} needs a return reason.`, badge: "Needs return reason" });
+  }
+  if (c.reason === "Other" && !c.reasonNote) {
+    issues.push({ text: `${name}: say what the other reason is.`, badge: "Needs reason detail" });
+  }
+  if (c.kind === "SPECIAL_REQUEST" && !c.notes) {
+    issues.push({ text: `${name}: a special request needs notes.`, badge: "Needs notes" });
+  }
   return issues;
 }

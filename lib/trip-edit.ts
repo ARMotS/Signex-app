@@ -31,18 +31,25 @@ import { normalizeInvoiceNo } from "./invoice-number";
 import { ALLOCATION_LABEL, readInvoiceAllocations } from "./invoice-allocation";
 import { buildTripPreview, type ParsedRow, type ParseResult } from "./trip-parser";
 import { deployGates } from "./trip-deploy";
-import { signedKeysOf } from "./trip-draft";
+import { checkCollectionBookings, lockCollectionBookings, signedKeysOf, typingOf } from "./trip-draft";
+import { readCollectionInvoices } from "./draft-collections";
 import { ensureInvoices, scheduleInvoiceHeaders } from "./invoice-registry";
 import { matchStopsToContacts, applyContactMatches } from "./contact-matcher";
 import { companyKey } from "./courier-sheet";
 import { lockInvoiceKeys, lockTrip, noteOfficeEdit } from "./trip-office-edits";
 import {
+  EDIT_CUSTOMER_MAX,
+  collectionNumberBase,
   isStopLocked,
+  nextCollectionNumber,
   placeNewStops,
   planStopNumbers,
+  stopForCollection,
+  tidyEditText,
   type AddDeliveryInput,
   type EditStop,
 } from "./trip-edit-rules";
+import { collectionIssues, readCollection, returnReasonText, type DraftCollectionInput } from "./trip-draft-input";
 
 export type EditResult<T> = ({ ok: true } & T) | { ok: false; status: number; body: { error: string; code: string; [k: string]: unknown } };
 
@@ -95,6 +102,43 @@ const STILL_TO_DO = {
     { collections: { some: { status: "PENDING" } } },
   ],
 } satisfies Prisma.StopWhereInput;
+
+type EditStopRow = Prisma.StopGetPayload<{ select: typeof EDIT_STOP_SELECT }>;
+
+/**
+ * Place new stops among the unlocked ones (after their customer's last, else
+ * at the end) and move the existing stops to make room — still-to-do stops
+ * only, conditionally: a stop done since it was read fails the whole edit.
+ * Returns every stop's number, the new ones by their `ref`.
+ */
+async function makeRoom(
+  tx: Pick<ReturnType<typeof scopedPrisma>, "stop">,
+  tripSheetId: string,
+  stops: EditStopRow[],
+  fresh: { ref: string; customerName: string; invoiceNumber: string }[]
+): Promise<Map<string, number>> {
+  const order = placeNewStops(
+    stops.filter((s) => !isStopLocked(s)),
+    fresh,
+    (name) => companyKey(name)
+  );
+  const planned: EditStop[] = [
+    ...stops,
+    ...fresh.map((f) => ({ id: f.ref, stopNumber: 0, invoiceNumber: f.invoiceNumber, status: "PENDING" })),
+  ];
+  const numbers = planStopNumbers(planned, order);
+  if (!numbers) throw new EditRefused(TRIP_CHANGED);
+  for (const s of stops) {
+    const n = numbers.get(s.id)!;
+    if (n === s.stopNumber) continue;
+    const moved = await tx.stop.updateMany({
+      where: { id: s.id, tripSheetId, ...STILL_TO_DO },
+      data: { stopNumber: n },
+    });
+    if (moved.count !== 1) throw new EditRefused(TRIP_CHANGED);
+  }
+  return numbers;
+}
 
 // ─── Add deliveries ──────────────────────────────────────────────────────
 
@@ -210,30 +254,8 @@ export async function addDeliveriesToTrip(
         orderBy: { stopNumber: "asc" },
         select: EDIT_STOP_SELECT,
       });
-      const fresh = newStops.map((s, i) => ({ ref: `new:${i}`, customerName: s.customerName, stop: s }));
-      const order = placeNewStops(
-        stops.filter((s) => !isStopLocked(s)),
-        fresh,
-        (name) => companyKey(name)
-      );
-      const planned: EditStop[] = [
-        ...stops,
-        ...fresh.map((f) => ({ id: f.ref, stopNumber: 0, invoiceNumber: f.stop.invoiceNumber, status: "PENDING" })),
-      ];
-      const numbers = planStopNumbers(planned, order);
-      if (!numbers) throw new EditRefused(TRIP_CHANGED);
-
-      // Existing stops make room (still to do only — a stop done since the
-      // read above fails the whole edit), then the new ones go in.
-      for (const s of stops) {
-        const n = numbers.get(s.id)!;
-        if (n === s.stopNumber) continue;
-        const moved = await tx.stop.updateMany({
-          where: { id: s.id, tripSheetId: trip.id, ...STILL_TO_DO },
-          data: { stopNumber: n },
-        });
-        if (moved.count !== 1) throw new EditRefused(TRIP_CHANGED);
-      }
+      const fresh = newStops.map((s, i) => ({ ref: `new:${i}`, customerName: s.customerName, invoiceNumber: s.invoiceNumber, stop: s }));
+      const numbers = await makeRoom(tx, trip.id, stops, fresh);
       const result: AddedDelivery[] = [];
       for (const f of fresh) {
         const created = await tx.stop.create({
@@ -295,6 +317,262 @@ export async function addDeliveriesToTrip(
       .map((a) => `${a.invoiceNo} (stop ${a.stopNumber}, ${a.customerName})`)
       .join(", ")}`,
     metadata: { edit: "add_deliveries", invoices: added.map((a) => a.invoiceNo) },
+    tenantId,
+  });
+
+  return { ok: true, added };
+}
+
+// ─── Add a collection (session 9b) ───────────────────────────────────────
+
+export interface AddCollectionInput {
+  customerName: string;
+  collection: DraftCollectionInput;
+}
+
+/**
+ * A collection to add to a live run, as the screen sends it: the builder's
+ * own collection rules (lib/trip-draft-input.ts) plus the customer. It must
+ * be complete — unlike a draft, there is no later step to finish it in.
+ */
+export function readAddCollection(
+  body: unknown
+): { ok: true; value: AddCollectionInput } | { ok: false; error: string } {
+  const b = (body ?? {}) as Record<string, unknown>;
+  const customerName = tidyEditText(b.customerName, EDIT_CUSTOMER_MAX);
+  if (!customerName) return { ok: false, error: "Give the collection a customer." };
+  const read = readCollection(b.collection, "The collection");
+  if (!read.ok) return read;
+  // The server numbers it, always.
+  const collection = { ...read.value, collectionNo: null };
+  const issues = collectionIssues(collection, collection.invoiceNo ? `The collection against ${collection.invoiceNo}` : "The collection");
+  if (issues.length > 0) return { ok: false, error: issues.map((i) => i.text).join(" ") };
+  return { ok: true, value: { customerName, collection } };
+}
+
+export interface AddedCollection {
+  collectionId: string;
+  collectionNo: string;
+  stopId: string;
+  stopNumber: number;
+  /** A collection-only stop was made for it (no unlocked stop for that customer). */
+  newStop: boolean;
+  customerName: string;
+  invoiceNo: string | null;
+}
+
+/**
+ * Add a DATA collection to a live run — the builder's collection, after
+ * deploy. Against an invoice it is checked exactly as a draft's is: the
+ * invoice registered, its lines read and right (INVOICE_NEEDS_REVIEW), the
+ * quantities within what is left (OVER_COLLECTED), under the same per-invoice
+ * lock a draft's save takes. One pending collection per invoice per run.
+ *
+ * It joins the last stop still to do for its customer, else becomes a
+ * collection-only stop at the end. Numbered {sheet}-C{n} past every number
+ * that sheet's series has issued (trip-edit-rules.ts), under a lock per
+ * series, so runs sharing a sheet never issue one number twice.
+ */
+export async function addCollectionToTrip(
+  tenantId: string,
+  tripSheetId: string,
+  input: AddCollectionInput,
+  by: string
+): Promise<EditResult<{ added: AddedCollection }>> {
+  const db = scopedPrisma(tenantId);
+  const trip = await db.tripSheet.findFirst({
+    where: { id: tripSheetId },
+    select: { id: true, sourceFilename: true, driverId: true },
+  });
+  if (!trip) return TRIP_NOT_FOUND;
+  const driver = await db.driver.findFirst({ where: { id: trip.driverId }, select: { name: true } });
+
+  const c = input.collection;
+  const pattern = await readInvoiceNoPattern(tenantId);
+  const key = c.invoiceNo ? normalizeInvoiceNo(c.invoiceNo, pattern) : null;
+  if (c.invoiceNo && !key) return refuse(400, "NO_NUMBER", `"${c.invoiceNo}" holds no invoice number.`);
+  const typing = typingOf(c.kind);
+  const reasonCode = c.kind === "CREDIT_RETURN" ? returnReasonText(c.reason, c.reasonNote) : null;
+  const base = collectionNumberBase(trip.sourceFilename);
+
+  let added: AddedCollection;
+  try {
+    added = await db.$transaction(async (tx) => {
+      if (!(await lockTrip(tenantId, tx, trip.id))) throw new EditRefused(TRIP_NOT_FOUND);
+
+      let invoiceId: string | null = null;
+      if (key) {
+        // The cap is checked under the lock every booking against this
+        // invoice takes (a draft's save too), so the last units go once.
+        await lockCollectionBookings(tenantId, tx, [key]);
+        const invoice = (await readCollectionInvoices(tenantId, [key], tx)).get(key);
+        if (!invoice) {
+          throw new EditRefused(
+            refuse(400, "INVOICE_NOT_FOUND", `${c.invoiceNo} is not a registered invoice. Pick it from the invoice list.`)
+          );
+        }
+        if (invoice.linesStatus !== "OK") {
+          throw new EditRefused(
+            refuse(
+              409,
+              "INVOICE_NEEDS_REVIEW",
+              `Check the lines of ${c.invoiceNo} first: a collection is booked from an invoice's lines, and they have not been read or need review.`,
+              { invoices: [{ invoiceNo: c.invoiceNo, linesStatus: invoice.linesStatus }] }
+            )
+          );
+        }
+        invoiceId = invoice.id;
+        const twice = await tx.collection.findFirst({
+          where: { tripSheetId: trip.id, invoiceNoNormalized: key, status: "PENDING" },
+          select: { collectionNo: true },
+        });
+        if (twice) {
+          throw new EditRefused(
+            refuse(
+              409,
+              "DUPLICATE_COLLECTION",
+              `${c.invoiceNo} already has a collection on this run (${twice.collectionNo}). Remove it and add one with every line, or wait until it is collected.`
+            )
+          );
+        }
+        const refusal = await checkCollectionBookings(tenantId, null, [{ invoiceNo: c.invoiceNo, key, lines: c.lines }], tx);
+        if (refusal) {
+          const { status, ok: _refused, ...body } = refusal;
+          void _refused;
+          throw new EditRefused({ ok: false, status, body });
+        }
+      }
+
+      // The number: one series per sheet, scope-wide — live, archived (the
+      // row outlives its trip), removed, or still held by a draft.
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`collection-no:${tenantId}:${base.toUpperCase()}`}, 0))`;
+      const series = { startsWith: `${base}-C`, mode: "insensitive" as const };
+      const issued = [
+        ...(await tx.collection.findMany({ where: { collectionNo: series }, select: { collectionNo: true } })),
+        ...(await tx.removedCollection.findMany({ where: { collectionNo: series }, select: { collectionNo: true } })),
+        ...(await tx.tripDraftCollection.findMany({ where: { collectionNo: series }, select: { collectionNo: true } })),
+      ].map((r) => r.collectionNo);
+      const collectionNo = nextCollectionNumber(base, issued);
+
+      const stops = await tx.stop.findMany({
+        where: { tripSheetId: trip.id },
+        orderBy: { stopNumber: "asc" },
+        select: EDIT_STOP_SELECT,
+      });
+      const join = stopForCollection(stops, input.customerName, (name) => companyKey(name));
+      let stop: { id: string; stopNumber: number; customerName: string };
+      if (join) {
+        // Still to do as we write (the row lock holds it so until commit):
+        // a stop finished meanwhile refuses, and the next try makes a new one.
+        const held = await tx.stop.updateMany({
+          where: { id: join.id, tripSheetId: trip.id, ...STILL_TO_DO },
+          data: { updatedAt: new Date() },
+        });
+        if (held.count !== 1) throw new EditRefused(TRIP_CHANGED);
+        stop = join;
+      } else {
+        const numbers = await makeRoom(tx, trip.id, stops, [
+          { ref: "new", customerName: input.customerName, invoiceNumber: "" },
+        ]);
+        stop = await tx.stop.create({
+          data: {
+            tripSheetId: trip.id,
+            stopNumber: numbers.get("new")!,
+            invoiceNumber: "",
+            invoiceNoNormalized: null,
+            customerName: input.customerName,
+            address: "",
+            nop: 0,
+            status: "PENDING",
+          },
+          select: { id: true, stopNumber: true, customerName: true },
+        });
+      }
+
+      // As a deployed DATA collection (saveTripSheet): its lines arrive with
+      // it, so it is READY and never looked for in the collections folder.
+      const now = new Date();
+      const created = await tx.collection.create({
+        data: {
+          collectionNo,
+          type: typing.type,
+          upliftSubtype: typing.upliftSubtype,
+          notes: c.notes,
+          collectionSource: "DATA",
+          sheetStatus: "READY",
+          sheetSource: "DATA",
+          sheetReadAt: now,
+          sheetCheckedAt: now,
+          originalInvoiceNo: c.invoiceNo,
+          invoiceNoNormalized: key,
+          invoiceId,
+          expectedQty: c.nop || null,
+          customerName: stop.customerName,
+          tripSheetId: trip.id,
+          stopId: stop.id,
+          status: "PENDING",
+        },
+        select: { id: true },
+      });
+      await tx.collectionLine.createMany({
+        data: c.lines.map((l, i) => ({
+          collectionId: created.id,
+          lineNo: i + 1,
+          itemCode: l.itemCode,
+          shortName: l.shortName,
+          description: l.description,
+          qtyListed: l.qty,
+          reasonCode,
+          type: typing.type,
+        })),
+      });
+
+      const what = c.invoiceNo ? `Collection ${collectionNo} against invoice ${c.invoiceNo}` : `Collection ${collectionNo}`;
+      await noteOfficeEdit(
+        tenantId,
+        tx,
+        trip.id,
+        join
+          ? `${what} added to stop ${stop.stopNumber} (${stop.customerName})`
+          : `${what} added as stop ${stop.stopNumber} (${stop.customerName})`
+      );
+      return {
+        collectionId: created.id,
+        collectionNo,
+        stopId: stop.id,
+        stopNumber: stop.stopNumber,
+        newStop: !join,
+        customerName: stop.customerName,
+        invoiceNo: c.invoiceNo,
+      };
+    });
+  } catch (err) {
+    if (err instanceof EditRefused) return err.result;
+    throw err;
+  }
+
+  // A new stop gets its contact as a deploy's would (the receipt's email).
+  if (added.newStop) {
+    try {
+      const [match] = await matchStopsToContacts(tenantId, [{ id: added.stopId, customerName: added.customerName }]);
+      if (match?.status === "auto" && match.contactId) {
+        await applyContactMatches(tenantId, [{ stopId: added.stopId, contactId: match.contactId }]);
+      }
+    } catch (err) {
+      console.error("addCollectionToTrip: linking the contact failed:", err);
+    }
+  }
+
+  await logAudit({
+    action: "TRIP_EDIT",
+    entity: "trip_sheet",
+    entityId: trip.id,
+    userName: by,
+    details: `Collection ${added.collectionNo}${added.invoiceNo ? ` against ${added.invoiceNo}` : ""} (${plural(
+      c.lines.length,
+      "line"
+    )}) added to ${trip.sourceFilename}${driver ? ` for driver ${driver.name}` : ""}: stop ${added.stopNumber}, ${added.customerName}`,
+    metadata: { edit: "add_collection", collectionNo: added.collectionNo, invoiceNo: added.invoiceNo, newStop: added.newStop },
     tenantId,
   });
 

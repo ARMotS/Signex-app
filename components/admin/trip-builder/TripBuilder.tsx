@@ -1055,7 +1055,7 @@ export default function TripBuilder({ draftId }: { draftId: string }) {
                       {stop.collections.map((c) => (
                         <li key={c.uid} className="px-3 sm:px-4 py-2.5">
                           <CollectionCard
-                            draftId={draftId}
+                            collectableUrl={`/api/trip-drafts/${draftId}/collectable`}
                             value={c}
                             onChange={(next) => setCollection(i, c.uid, next)}
                             onRemove={() => removeCollection(i, c.uid)}

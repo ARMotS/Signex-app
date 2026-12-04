@@ -2,11 +2,14 @@ import { describe, it, expect } from "vitest";
 import {
   OFFICE_EDITS_KEPT,
   appendOfficeEdit,
+  collectionNumberBase,
   isStopLocked,
+  nextCollectionNumber,
   placeNewStops,
   planStopNumbers,
   readAddDeliveries,
   readOfficeEdits,
+  stopForCollection,
   unseenOfficeEdits,
   type EditStop,
 } from "@/lib/trip-edit-rules";
@@ -111,5 +114,39 @@ describe("readAddDeliveries", () => {
         { invoiceNo: "IV-2", customerName: "B", nop: 3 },
       ],
     });
+  });
+});
+
+describe("collections added to a live run", () => {
+  it("number from the sheet: a manual trip's SX number, a sheet's file name without its extension", () => {
+    expect(collectionNumberBase("SX-P5-261204-01")).toBe("SX-P5-261204-01");
+    expect(collectionNumberBase("ts-102371-p5.xlsx")).toBe("ts-102371-p5");
+    expect(collectionNumberBase("Trip 12.XLS")).toBe("Trip 12");
+    expect(collectionNumberBase("export.csv")).toBe("export");
+    expect(collectionNumberBase("  ")).toBe("TRIP");
+  });
+
+  it("issue one past the highest number in the series, whatever else is listed", () => {
+    expect(nextCollectionNumber("ts-1-p5", [])).toBe("ts-1-p5-C1");
+    expect(nextCollectionNumber("ts-1-p5", ["ts-1-p5-C1", "TS-1-P5-c4", "ts-1-p5-C2"])).toBe("ts-1-p5-C5");
+    // Not this series: another sheet, a suffix that is not a bare number, an office number.
+    expect(nextCollectionNumber("ts-1-p5", ["ts-1-p5-C9x", "ts-1-p55-C7", "ts-1-p5-C", "1797", "ts-1-p5-C3-2"])).toBe("ts-1-p5-C1");
+  });
+
+  it("joins the customer's last stop still to do, never a done one", () => {
+    const stops = [
+      { ...stop("a", 1), customerName: "Acme Trading" },
+      { ...stop("b", 2), customerName: "Beta" },
+      { ...stop("c", 3), customerName: "ACME trading" },
+      { ...stop("d", 4, { status: "SIGNED" }), customerName: "Acme Trading" },
+    ];
+    expect(stopForCollection(stops, "acme  trading", companyKey)?.id).toBe("c");
+    expect(stopForCollection(stops, "Gamma", companyKey)).toBeNull();
+    expect(stopForCollection(stops, "", companyKey)).toBeNull();
+    // A collection-only stop whose collections all have an outcome is done.
+    const done = [{ ...stop("e", 1, { invoiceNumber: "", collections: [{ status: "COLLECTED" }] }), customerName: "Beta" }];
+    expect(stopForCollection(done, "Beta", companyKey)).toBeNull();
+    const pending = [{ ...stop("f", 1, { invoiceNumber: "", collections: [{ status: "PENDING" }] }), customerName: "Beta" }];
+    expect(stopForCollection(pending, "Beta", companyKey)?.id).toBe("f");
   });
 });

@@ -47,7 +47,7 @@ import {
   type StoredDraftLine,
 } from "./draft-collections";
 import { overbookings, type Overbooking } from "./collection-booking";
-import { lockInvoiceKeys } from "./trip-office-edits";
+import { lockInvoiceKeys, type EditTx } from "./trip-office-edits";
 import {
   deployGates,
   deployRaceRefusal,
@@ -167,7 +167,7 @@ const kindOf = (type: string, upliftSubtype: string | null): CollectKind =>
   type === "CREDIT_RETURN" ? "CREDIT_RETURN" : ((upliftSubtype ?? "COMPANY_PARCEL") as CollectKind);
 
 /** What is stored, from the builder's kind. */
-const typingOf = (kind: CollectKind) =>
+export const typingOf = (kind: CollectKind) =>
   kind === "CREDIT_RETURN"
     ? { type: "CREDIT_RETURN" as const, upliftSubtype: null }
     : { type: "NON_CREDIT_UPLIFT" as const, upliftSubtype: kind as Exclude<CollectKind, "CREDIT_RETURN"> };
@@ -499,9 +499,7 @@ export async function saveDraft(
       // rows it already held, so it needs no lock (its re-check is for a
       // re-read invoice, not a race).
       if (collectedKeys.size > 0) {
-        for (const key of [...collectedKeys].sort()) {
-          await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`draft-collection:${tenantId}:${key}`}, 0))`;
-        }
+        await lockCollectionBookings(tenantId, tx, [...collectedKeys]);
         const refusal = await checkCollectionBookings(tenantId, id, collections, tx);
         if (refusal) throw new BookingRefused(refusal);
       }
@@ -615,7 +613,24 @@ export async function saveDraft(
  * line booked beyond its quantity less what other collections and drafts have
  * taken. Null when they fit. Shared by the save and the deploy's preview.
  */
-type BookingRefusal = { ok: false; status: 409 | 400; code: string; error: string; invoices?: unknown[] };
+export type BookingRefusal = { ok: false; status: 409 | 400; code: string; error: string; invoices?: unknown[] };
+
+/**
+ * The lock every booking against an invoice's lines takes before checking
+ * the cap: a draft's save and a collection added to a live run. One per
+ * invoice, transaction-scoped, the scope in the key, sorted so two bookers
+ * never wait on each other in a cycle. It holds no row, so the raw call is
+ * safe on a scoped transaction.
+ */
+export async function lockCollectionBookings(
+  tenantId: string,
+  tx: Pick<EditTx, "$executeRaw">,
+  keys: string[]
+): Promise<void> {
+  for (const key of [...new Set(keys.filter(Boolean))].sort()) {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`draft-collection:${tenantId}:${key}`}, 0))`;
+  }
+}
 
 /** Rolls the save's transaction back with the refusal to answer. */
 class BookingRefused extends Error {
@@ -624,9 +639,10 @@ class BookingRefused extends Error {
   }
 }
 
-async function checkCollectionBookings(
+export async function checkCollectionBookings(
   tenantId: string,
-  draftId: string,
+  /** The draft whose own bookings are not counted against it; null when none is (a live trip). */
+  draftId: string | null,
   collections: { invoiceNo: string | null; key: string | null; lines: { itemCode: string | null; shortName: string | null; description: string; qty: number }[] }[],
   db?: BookingReader
 ): Promise<BookingRefusal | null> {
@@ -635,7 +651,7 @@ async function checkCollectionBookings(
   const keys = against.map((c) => c.key!);
   // One after the other on a transaction client: it is one connection.
   const invoices = await readCollectionInvoices(tenantId, keys, db);
-  const bookings = await readInvoiceBookings(tenantId, keys, { exceptDraftId: draftId, db });
+  const bookings = await readInvoiceBookings(tenantId, keys, { exceptDraftId: draftId ?? undefined, db });
 
   const unknown = against.filter((c) => !invoices.get(c.key!));
   if (unknown.length > 0) {
