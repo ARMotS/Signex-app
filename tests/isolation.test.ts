@@ -9790,4 +9790,316 @@ suite("cross-ADMIN isolation", () => {
       });
     });
   });
+  // ── Editing a live trip (session 9) ─────────────────────────────────
+  //
+  // Adding invoices, reordering and changing the vehicle after a run went
+  // out: another scope's trip is 404 for every edit, an added invoice passes
+  // the deploy's own checks in the caller's scope only, and each edit leaves
+  // the note the driver's run shows.
+  describe("editing a live trip", () => {
+    const deploy = async (fx: typeof f.a, stops: { invoice: string; customer: string; signed?: boolean }[]) => {
+      const { saveTripSheet } = await import("@/lib/trip-data");
+      const trip = await saveTripSheet(fx.tenantId, {
+        driverId: fx.driver.id,
+        driverName: fx.driver.name,
+        regNo: "REG-LIVE",
+        uploadedBy: fx.admin.id,
+        sourceFilename: "live-edit.csv",
+        stops: stops.map((s, i) => ({
+          stopNumber: i + 1,
+          invoiceNumber: s.invoice,
+          customerName: s.customer,
+          address: "",
+          nop: 1,
+          status: "PENDING",
+        })),
+      });
+      for (const [i, s] of stops.entries()) {
+        if (s.signed) await db().stop.update({ where: { id: trip.stops[i].id }, data: { status: "SIGNED", signedAt: new Date() } });
+      }
+      return trip;
+    };
+    const addDeliveries = async (tripId: string, invoices: unknown[]) => {
+      const { POST } = await import("@/app/api/trip-sheet/live/[id]/deliveries/route");
+      return POST(req(`/api/trip-sheet/live/${tripId}/deliveries`, { method: "POST", body: { invoices } }), params({ id: tripId }));
+    };
+    const patchTrip = async (tripId: string, body: unknown) => {
+      const { PATCH } = await import("@/app/api/trip-sheet/live/[id]/route");
+      return PATCH(req(`/api/trip-sheet/live/${tripId}`, { method: "PATCH", body }), params({ id: tripId }));
+    };
+    const stopsOf = (tripId: string) =>
+      db().stop.findMany({
+        where: { tripSheetId: tripId },
+        orderBy: { stopNumber: "asc" },
+        select: { id: true, stopNumber: true, invoiceNumber: true, customerName: true, invoiceFile: true, status: true },
+      });
+    const editsOf = async (tripId: string) =>
+      ((await db().tripSheet.findUnique({ where: { id: tripId }, select: { officeEdits: true } }))?.officeEdits ?? []) as {
+        at: string;
+        text: string;
+      }[];
+
+    /** Scope A's invoice folder over Graph, holding these PDFs (no signed copies). */
+    const withInvoiceFolderA = async <T>(files: string[], run: () => Promise<T>): Promise<T> => {
+      const fetchMock = vi.mocked(fetch);
+      const original = fetchMock.getMockImplementation()!;
+      fetchMock.mockImplementation(async (url: any, init: any) => {
+        const u = String(url);
+        if ((init?.method ?? "GET") === "GET" && u.includes("/items/invoice-folder-A/children")) {
+          graphCalls.push({ url: u, token: null });
+          return new Response(
+            JSON.stringify({
+              value: files.map((name) => ({ id: `item-${name}`, name, size: 900, file: {}, lastModifiedDateTime: "2026-12-03T08:00:00Z" })),
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        return original(url, init);
+      });
+      try {
+        return await run();
+      } finally {
+        fetchMock.mockImplementation(original);
+      }
+    };
+
+    it("another scope's trip is 404 for every edit, and nothing changes", async () => {
+      const trip = await deploy(f.a, [
+        { invoice: "IV-9101", customer: "Acme Trading" },
+        { invoice: "IV-9102", customer: "Beta Stores" },
+      ]);
+      const vehicle = await db().vehicle.create({
+        data: { registration: "CA 910-001", registrationKey: "CA910001", tenantId: f.b.tenantId },
+      });
+      try {
+        useSession(adminSession(f.b));
+        expect((await addDeliveries(trip.id, [{ invoiceNo: "IV-9103", customerName: "Acme Trading" }])).status).toBe(404);
+        expect((await patchTrip(trip.id, { action: "reorder", order: [trip.stops[1].id, trip.stops[0].id] })).status).toBe(404);
+        expect((await patchTrip(trip.id, { action: "vehicle", vehicleId: vehicle.id })).status).toBe(404);
+
+        // A's own admin cannot put B's vehicle on A's run either.
+        useSession(adminSession(f.a));
+        expect((await patchTrip(trip.id, { action: "vehicle", vehicleId: vehicle.id })).status).toBe(404);
+
+        // A driver is not the office.
+        useSession(driverSession(f.a));
+        expect((await patchTrip(trip.id, { action: "reorder", order: [trip.stops[1].id, trip.stops[0].id] })).status).toBe(403);
+        expect((await addDeliveries(trip.id, [{ invoiceNo: "IV-9103", customerName: "Acme Trading" }])).status).toBe(403);
+
+        const stops = await stopsOf(trip.id);
+        expect(stops.map((s) => s.invoiceNumber)).toEqual(["IV-9101", "IV-9102"]);
+        expect(await editsOf(trip.id)).toEqual([]);
+        expect((await db().tripSheet.findUnique({ where: { id: trip.id } }))?.regNo).toBe("REG-LIVE");
+      } finally {
+        await db().tripSheet.delete({ where: { id: trip.id } });
+        await db().vehicle.delete({ where: { id: vehicle.id } });
+      }
+    });
+
+    it("adds an invoice through the deploy's checks, next to its customer, and tells the driver", async () => {
+      const trip = await deploy(f.a, [
+        { invoice: "IV-9201", customer: "Acme Trading", signed: true },
+        { invoice: "IV-9202", customer: "Acme Trading" },
+        { invoice: "IV-9203", customer: "Beta Stores" },
+      ]);
+      let bTrip: { id: string } = { id: "" };
+      try {
+        useSession(adminSession(f.a));
+        // No PDF in the folder: refused, as a deploy is.
+        const missing = await withInvoiceFolderA([], () => addDeliveries(trip.id, [{ invoiceNo: "IV-9204", customerName: "Acme Trading" }]));
+        expect(missing.status).toBe(409);
+        expect((await missing.json()).code).toBe("MISSING_INVOICES");
+
+        // B has IV-9205 out on its own run: the same number here is A's own invoice.
+        bTrip = await deploy(f.b, [{ invoice: "IV-9205", customer: "Acme Trading" }]);
+        const res = await withInvoiceFolderA(["IV-9204.pdf", "IV-9205.pdf"], () =>
+          addDeliveries(trip.id, [
+            { invoiceNo: "IV-9204", customerName: "ACME trading", nop: 3 },
+            { invoiceNo: "IV-9205", customerName: "Gamma Ltd" },
+          ])
+        );
+        expect(res.status).toBe(200);
+        const body = await res.json();
+        expect(body.added.map((a: { invoiceNo: string; stopNumber: number }) => [a.invoiceNo, a.stopNumber])).toEqual([
+          ["IV-9204", 3],
+          ["IV-9205", 5],
+        ]);
+
+        const stops = await stopsOf(trip.id);
+        expect(stops.map((s) => [s.stopNumber, s.invoiceNumber])).toEqual([
+          [1, "IV-9201"],
+          [2, "IV-9202"],
+          [3, "IV-9204"],
+          [4, "IV-9203"],
+          [5, "IV-9205"],
+        ]);
+        expect(stops.find((s) => s.invoiceNumber === "IV-9204")?.invoiceFile).toBe("IV-9204.pdf");
+        // B's run is untouched.
+        expect((await stopsOf(bTrip.id)).map((s) => s.invoiceNumber)).toEqual(["IV-9205"]);
+        expect(await editsOf(bTrip.id)).toEqual([]);
+
+        const edits = await editsOf(trip.id);
+        expect(edits).toHaveLength(1);
+        expect(edits[0].text).toContain("IV-9204");
+        const audit = await db().auditLog.findFirst({ where: { action: "TRIP_EDIT", entityId: trip.id } });
+        expect(audit?.tenantId).toBe(f.a.tenantId);
+
+        // Now on a run: it cannot be added again, here or anywhere.
+        const again = await withInvoiceFolderA(["IV-9204.pdf"], () => addDeliveries(trip.id, [{ invoiceNo: "IV-9204", customerName: "Acme Trading" }]));
+        expect(again.status).toBe(409);
+        expect((await again.json()).code).toBe("INVOICE_NOT_AVAILABLE");
+
+        // The driver's run carries the note.
+        useSession(driverSession(f.a));
+        const { GET } = await import("@/app/api/trip-sheet/stops/route");
+        const run = await (await GET(req(`/api/trip-sheet/stops?driverId=${f.a.driver.id}`))).json();
+        const mine = run.tripSheets.find((t: { id: string }) => t.id === trip.id);
+        expect(mine.officeEdits).toHaveLength(1);
+      } finally {
+        await db().tripSheet.deleteMany({ where: { id: { in: [trip.id, bTrip.id] } } });
+      }
+    });
+
+    it("reorders only what is still to do, refuses a stale order, and changes the vehicle", async () => {
+      const trip = await deploy(f.a, [
+        { invoice: "IV-9301", customer: "Acme Trading" },
+        { invoice: "IV-9302", customer: "Beta Stores", signed: true },
+        { invoice: "IV-9303", customer: "Gamma Ltd" },
+      ]);
+      const vehicle = await db().vehicle.create({
+        data: { registration: "CA 930-001", registrationKey: "CA930001", tenantId: f.a.tenantId },
+      });
+      const parked = await db().vehicle.create({
+        data: { registration: "CA 930-002", registrationKey: "CA930002", tenantId: f.a.tenantId, isActive: false },
+      });
+      try {
+        useSession(adminSession(f.a));
+        const [s1, s2, s3] = trip.stops;
+        // A signed stop is not the office's to move.
+        expect((await patchTrip(trip.id, { action: "reorder", order: [s3.id, s2.id, s1.id] })).status).toBe(409);
+
+        const ok = await patchTrip(trip.id, { action: "reorder", order: [s3.id, s1.id] });
+        expect(ok.status).toBe(200);
+        expect((await stopsOf(trip.id)).map((s) => [s.stopNumber, s.invoiceNumber])).toEqual([
+          [1, "IV-9303"],
+          [2, "IV-9302"],
+          [3, "IV-9301"],
+        ]);
+
+        // A screen that missed a stop being signed is refused whole.
+        await db().stop.update({ where: { id: s3.id }, data: { status: "SIGNED", signedAt: new Date() } });
+        const stale = await patchTrip(trip.id, { action: "reorder", order: [s1.id, s3.id] });
+        expect(stale.status).toBe(409);
+        expect((await stale.json()).code).toBe("TRIP_CHANGED");
+
+        expect((await patchTrip(trip.id, { action: "vehicle", vehicleId: parked.id })).status).toBe(400);
+        const moved = await patchTrip(trip.id, { action: "vehicle", vehicleId: vehicle.id });
+        expect(moved.status).toBe(200);
+        const row = await db().tripSheet.findUnique({ where: { id: trip.id }, select: { vehicleId: true, regNo: true } });
+        expect(row).toEqual({ vehicleId: vehicle.id, regNo: "CA 930-001" });
+
+        const edits = await editsOf(trip.id);
+        expect(edits.map((e) => e.text)).toEqual([expect.stringContaining("Stop order changed"), "Vehicle changed to CA 930-001"]);
+      } finally {
+        await db().tripSheet.delete({ where: { id: trip.id } });
+        await db().vehicle.deleteMany({ where: { id: { in: [vehicle.id, parked.id] } } });
+      }
+    });
+
+    it("taking a stop off or moving it to another driver leaves the note on that run only", async () => {
+      const trip = await deploy(f.a, [
+        { invoice: "IV-9401", customer: "Acme Trading" },
+        { invoice: "IV-9402", customer: "Beta Stores" },
+      ]);
+      const relief = await db().driver.create({ data: { name: "Relief 94", tenantId: f.a.tenantId }, select: { id: true } });
+      try {
+        useSession(adminSession(f.a));
+        const { DELETE } = await import("@/app/api/trip-sheet/stops/[id]/route");
+        const removed = await DELETE(
+          req(`/api/trip-sheet/stops/${trip.stops[0].id}`, { method: "DELETE", body: { reason: "Customer closed" } }),
+          params({ id: trip.stops[0].id })
+        );
+        expect(removed.status).toBe(200);
+
+        const { POST } = await import("@/app/api/trip-sheet/reallocate/route");
+        const moved = await POST(
+          req("/api/trip-sheet/reallocate", { method: "POST", body: { tripSheetId: trip.id, stopIds: [trip.stops[1].id], toDriverId: relief.id } })
+        );
+        expect(moved.status).toBe(200);
+        const { toTripSheetId } = await moved.json();
+
+        const edits = await editsOf(trip.id);
+        expect(edits.map((e) => e.text)).toEqual([
+          expect.stringContaining("IV-9401"),
+          expect.stringContaining("moved to Relief 94"),
+        ]);
+        // The receiving run is new, not edited; B's run has nothing.
+        expect(await editsOf(toTripSheetId)).toEqual([]);
+        expect(await editsOf(f.b.tripSheet.id)).toEqual([]);
+        await db().tripSheet.delete({ where: { id: toTripSheetId } });
+      } finally {
+        await db().tripSheet.deleteMany({ where: { id: trip.id } });
+        await db().removedStop.deleteMany({ where: { tripSheetId: trip.id } });
+        await db().reallocatedStop.deleteMany({ where: { fromTripSheetId: trip.id } });
+        await db().driver.delete({ where: { id: relief.id } });
+      }
+    });
+
+    it("a trip save looks again under the invoice's lock: one already out on this scope's run is refused, nothing written", async () => {
+      const { AlreadyOnRunRace } = await import("@/lib/trip-data");
+      const { deployRaceRefusal } = await import("@/lib/trip-deploy");
+      const trip = await deploy(f.a, [{ invoice: "IV-9601", customer: "Acme Trading" }]);
+      const made: string[] = [];
+      try {
+        // As if the deploy's gate ran before the other run went out: the save
+        // itself refuses (case aside, as the gate matches), and writes nothing.
+        const before = await db().tripSheet.count({ where: { tenantId: f.a.tenantId } });
+        const err = await deploy(f.a, [{ invoice: "iv-9601", customer: "Acme Trading" }]).catch((e: unknown) => e);
+        expect(err).toBeInstanceOf(AlreadyOnRunRace);
+        expect((err as InstanceType<typeof AlreadyOnRunRace>).invoices).toEqual([
+          // The sheet's own spelling, which skips are keyed on.
+          { invoiceNumber: "iv-9601", driverName: f.a.driver.name, sourceFilename: "live-edit.csv", status: "PENDING" },
+        ]);
+        expect(deployRaceRefusal(err)).toMatchObject({ status: 409, body: { code: "ALREADY_ON_RUN" } });
+        expect(deployRaceRefusal(new Error("other"))).toBeNull();
+        // The same invoice written another way is the same invoice (normalized number).
+        const other = await deploy(f.a, [{ invoice: "9601", customer: "Acme Trading" }]).catch((e: unknown) => e);
+        expect(other).toBeInstanceOf(AlreadyOnRunRace);
+        expect((other as InstanceType<typeof AlreadyOnRunRace>).invoices[0].invoiceNumber).toBe("9601");
+        expect(await db().tripSheet.count({ where: { tenantId: f.a.tenantId } })).toBe(before);
+
+        // A run the same deploy just saved is not a clash (one invoice under two drivers).
+        const { saveTripSheet } = await import("@/lib/trip-data");
+        const sibling = await saveTripSheet(f.a.tenantId, {
+          driverId: f.a.driver.id,
+          driverName: f.a.driver.name,
+          regNo: "REG-LIVE",
+          uploadedBy: f.a.admin.id,
+          sourceFilename: "live-edit.csv",
+          stops: [{ stopNumber: 1, invoiceNumber: "IV-9601", customerName: "Acme Trading", address: "", nop: 1, status: "PENDING" }],
+          deployedWith: [trip.id],
+        });
+        made.push(sibling.id);
+
+        // Refused after other drivers' runs went out: the answer names them.
+        const partial = new AlreadyOnRunRace([
+          { invoiceNumber: "IV-1", driverName: "Jane", sourceFilename: "x.xls", status: "PENDING" },
+        ]);
+        partial.deployed = [{ id: "t1", driverName: "Sam" }];
+        const refusal = deployRaceRefusal(partial)!;
+        expect(refusal.status).toBe(409);
+        expect(refusal.body.deployedTrips).toEqual([{ id: "t1", driverName: "Sam" }]);
+        expect(refusal.body.error).toContain("Sam went out before this was found");
+
+        // Another scope's run with the same number is no hold here, nor A's on B.
+        made.push((await deploy(f.b, [{ invoice: "IV-9601", customer: "Acme Trading" }])).id);
+        // Once signed it is the already-signed check's business, not this one.
+        await db().stop.updateMany({ where: { tripSheetId: { in: [trip.id, sibling.id] } }, data: { status: "SIGNED", signedAt: new Date() } });
+        made.push((await deploy(f.a, [{ invoice: "IV-9601", customer: "Acme Trading" }])).id);
+      } finally {
+        await db().tripSheet.deleteMany({ where: { id: { in: [trip.id, ...made] } } });
+      }
+    });
+  });
+
 });

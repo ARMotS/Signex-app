@@ -33,6 +33,7 @@ import { readInvoiceNoPattern } from "./config";
 import {
   buildInvoiceLookup,
   matchInvoiceFile,
+  normalizeInvoiceNo as normalizeNo,
   type InvoiceNoPattern,
 } from "./invoice-number";
 import type { TripCollection, TripStop } from "./trip-data";
@@ -703,7 +704,7 @@ export async function buildTripPreview(
     const deliveryInvoiceNumbers = driverResults
       .flatMap((r) => r.stops.map((s) => s.invoiceNumber))
       .filter(Boolean);
-    const alreadyOnRun = await detectAlreadyOnRun(tenantId, deliveryInvoiceNumbers);
+    const alreadyOnRun = await findAlreadyOnRun(scopedPrisma(tenantId), deliveryInvoiceNumbers, pattern);
 
     // 9. Deliveries a courier sheet already holds — a warning, not a skip.
     const [onCourierSheet, onDraft] = await Promise.all([
@@ -844,27 +845,45 @@ async function detectAlreadySignedInvoices(
  * no collection number never became a stop in the first place.
  */
 /**
- * Live, unsigned stops in this scope carrying any of these invoice numbers.
+ * Live, unsigned stops already holding any of these delivery invoices, by the
+ * number as written (case aside) or by its normalized number — "365" on a run
+ * and "IV-365" on a sheet are one invoice, as Add invoices and allocation
+ * already read them. Each result carries the CALLER's spelling, which is what
+ * a skip is keyed on. A SIGNED stop is the already-signed check's.
  *
- * Every Stop row belongs to a live run (completion deletes the trip sheet and
- * its stops), so no join on status is needed. Matched exactly, ignoring case:
- * a re-deploy of the same sheet carries the same raw values, and a looser
- * match would refuse a different invoice that shares its digits. A SIGNED
- * stop is left to the already-signed check, which already skips it.
+ * Until 2026-12-04 this matched the number exactly (case aside) only, so a
+ * different invoice sharing its digits was never refused. The normalized
+ * number is now the identity everywhere an invoice is held (the registry,
+ * allocation, drafts, Add invoices); two invoices that differ only by
+ * letters share it, as they share a registry row (a custom pattern decides).
+ *
+ * Shared by the preview (the ALREADY_ON_RUN gate) and `saveTripSheet`'s
+ * re-check under the invoice's lock, so the two can never disagree.
+ * `exceptTripIds`: runs this same deploy has just saved — a sheet may list
+ * one invoice under two drivers, as it always could.
  */
-async function detectAlreadyOnRun(
-  tenantId: string,
-  invoiceNumbers: string[]
+export async function findAlreadyOnRun(
+  client: Pick<ReturnType<typeof scopedPrisma>, "stop">,
+  invoiceNumbers: string[],
+  pattern: InvoiceNoPattern,
+  opts: { exceptTripIds?: string[] } = {}
 ): Promise<AlreadyOnRunInvoice[]> {
-  if (invoiceNumbers.length === 0) return [];
-  const wanted = [...new Set(invoiceNumbers)];
-  const stops = await scopedPrisma(tenantId).stop.findMany({
+  const wanted = [...new Set(invoiceNumbers.filter(Boolean))];
+  if (wanted.length === 0) return [];
+  const keyOf = new Map(wanted.map((n) => [n, normalizeNo(n, pattern) || null]));
+  const keys = [...new Set([...keyOf.values()].filter((k): k is string => !!k))];
+  const stops = await client.stop.findMany({
     where: {
-      OR: wanted.map((n) => ({ invoiceNumber: { equals: n, mode: "insensitive" as const } })),
       status: { not: "SIGNED" },
+      ...(opts.exceptTripIds?.length ? { tripSheetId: { notIn: opts.exceptTripIds } } : {}),
+      OR: [
+        ...wanted.map((n) => ({ invoiceNumber: { equals: n, mode: "insensitive" as const } })),
+        ...(keys.length > 0 ? [{ invoiceNoNormalized: { in: keys } }] : []),
+      ],
     },
     select: {
       invoiceNumber: true,
+      invoiceNoNormalized: true,
       status: true,
       tripSheet: { select: { sourceFilename: true, driver: { select: { name: true } } } },
     },
@@ -872,15 +891,20 @@ async function detectAlreadyOnRun(
 
   const seen = new Set<string>();
   const results: AlreadyOnRunInvoice[] = [];
-  for (const s of stops) {
-    const key = s.invoiceNumber.toUpperCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
+  for (const n of wanted) {
+    const upper = n.toUpperCase();
+    if (seen.has(upper)) continue;
+    const key = keyOf.get(n);
+    const hit = stops.find(
+      (s) => s.invoiceNumber.toUpperCase() === upper || (!!key && s.invoiceNoNormalized === key)
+    );
+    if (!hit) continue;
+    seen.add(upper);
     results.push({
-      invoiceNumber: wanted.find((n) => n.toUpperCase() === key) ?? s.invoiceNumber,
-      driverName: s.tripSheet?.driver?.name ?? "another driver",
-      sourceFilename: s.tripSheet?.sourceFilename ?? "",
-      status: s.status,
+      invoiceNumber: n,
+      driverName: hit.tripSheet?.driver?.name ?? "another driver",
+      sourceFilename: hit.tripSheet?.sourceFilename ?? "",
+      status: hit.status,
     });
   }
   return results;

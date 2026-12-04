@@ -47,8 +47,10 @@ import {
   type StoredDraftLine,
 } from "./draft-collections";
 import { overbookings, type Overbooking } from "./collection-booking";
+import { lockInvoiceKeys } from "./trip-office-edits";
 import {
   deployGates,
+  deployRaceRefusal,
   deploysSomething,
   NOTHING_TO_DEPLOY,
   saveDeployedTrips,
@@ -504,6 +506,27 @@ export async function saveDraft(
         if (refusal) throw new BookingRefused(refusal);
       }
 
+      // An invoice new to this draft, under the lock every path that puts an
+      // invoice on a run or a draft takes, then looked for on a run again: the
+      // allocation check above cannot see a stop being written at that moment
+      // (adding to a live run, a deploy). Other drafts are kept out by the
+      // unique hold on TripDraftDelivery.
+      if (added.length > 0) {
+        await lockInvoiceKeys(tenantId, tx, added.map((d) => d.key));
+        const onRun = await tx.stop.findMany({
+          where: { invoiceNoNormalized: { in: added.map((d) => d.key) } },
+          select: { invoiceNumber: true },
+        });
+        if (onRun.length > 0) {
+          throw new BookingRefused({
+            ok: false,
+            status: 409,
+            code: "INVOICE_NOT_AVAILABLE",
+            error: `${[...new Set(onRun.map((s) => s.invoiceNumber))].join(", ")} was just put on a run. Reload and pick again.`,
+          });
+        }
+      }
+
       // Rows are recreated on every save: nothing points at a draft row.
       await tx.tripDraftStop.deleteMany({ where: { draftId: id } });
       const stops = keyed.map((s, i) => ({ id: crypto.randomUUID(), position: i + 1, s }));
@@ -662,7 +685,7 @@ async function checkCollectionBookings(
  * a stale tab. Read only when invoices are added. An unreadable folder adds
  * nothing here: the preview's already-signed check still runs at deploy.
  */
-async function signedKeysOf(tenantId: string, pattern: Awaited<ReturnType<typeof readInvoiceNoPattern>>): Promise<Set<string>> {
+export async function signedKeysOf(tenantId: string, pattern: Awaited<ReturnType<typeof readInvoiceNoPattern>>): Promise<Set<string>> {
   try {
     const { files } = await readInvoiceFolderListing(tenantId);
     const keys = new Set<string>();
@@ -1033,7 +1056,12 @@ export async function deployDraft(
         where: { sourceFilename: prepared.draft.tripNumber, source: "MANUAL" },
         select: { _count: { select: { stops: true } } },
       });
-      if (live.length === 0) throw err;
+      if (live.length === 0) {
+        // Put on a run by someone else since the gate above: nothing saved.
+        const race = deployRaceRefusal(err);
+        if (race) return refuse(race);
+        throw err;
+      }
       console.error(`deployDraft: ${prepared.draft.tripNumber} is live, but a step after saving it failed:`, err);
       result = { tripSheets: live.length, totalStops: live.reduce((n, t) => n + t._count.stops, 0) };
     }

@@ -17,7 +17,7 @@ import {
   alreadyOnRunRefusal,
   type ParseResult,
 } from "./trip-parser";
-import { saveTripSheet } from "./trip-data";
+import { AlreadyOnRunRace, saveTripSheet } from "./trip-data";
 import { matchStopsToContacts, applyContactMatches } from "./contact-matcher";
 import type { TripStop } from "./trip-data";
 
@@ -111,6 +111,31 @@ export function deploysSomething(
   });
 }
 
+/**
+ * A save refused because a delivery went out on another run after the gate
+ * (`AlreadyOnRunRace`): the same 409 ALREADY_ON_RUN the gate gives. Null for
+ * any other error.
+ *
+ * On a sheet with several drivers, the runs saved before the refused one are
+ * live (contacts linked) and named in the answer (`deployedTrips`). The
+ * routes do NOT mark the file imported then: it stays importable, and
+ * deploying it again lists those runs' invoices as already on a run, to skip.
+ */
+export function deployRaceRefusal(err: unknown): DeployRefusal | null {
+  if (!(err instanceof AlreadyOnRunRace)) return null;
+  const body = alreadyOnRunRefusal(err.invoices);
+  if (err.deployed.length === 0) return { status: 409, body };
+  const names = err.deployed.map((t) => t.driverName).join(", ");
+  return {
+    status: 409,
+    body: {
+      ...body,
+      error: `${body.error} The run${err.deployed.length !== 1 ? "s" : ""} for ${names} went out before this was found. Deploy the sheet again for the rest — those invoices will show as already on a run, to skip.`,
+      deployedTrips: err.deployed,
+    },
+  };
+}
+
 export const NOTHING_TO_DEPLOY: DeployRefusal = {
   status: 400,
   body: { error: "Nothing to deploy — every stop is skipped or has no driver", code: "NOTHING_TO_DEPLOY" },
@@ -140,6 +165,7 @@ export async function saveDeployedTrips(
   }
 ) {
   const savedTrips: Awaited<ReturnType<typeof saveTripSheet>>[] = [];
+  let race: AlreadyOnRunRace | null = null;
 
   for (const result of parseResult.driverResults) {
     const stops = deployedStops(result.stops, opts.skipInvoices, {
@@ -153,20 +179,33 @@ export async function saveDeployedTrips(
         : { driverId: result.driverId, driverName: result.driverName };
     if (!driver) continue;
 
-    savedTrips.push(
-      await saveTripSheet(tenantId, {
-        driverId: driver.driverId,
-        driverName: driver.driverName,
-        regNo: result.regNo,
-        uploadedBy: opts.uploadedBy,
-        sourceFilename: opts.sourceFilename,
-        stops: stops.map((s, idx) => ({ ...s, stopNumber: idx + 1 })),
-        importTemplateId: opts.importTemplateId,
-        mappingSnapshot: opts.mappingSnapshot,
-        source: opts.source,
-        vehicleId: opts.vehicleId,
-      })
-    );
+    try {
+      savedTrips.push(
+        await saveTripSheet(tenantId, {
+          driverId: driver.driverId,
+          driverName: driver.driverName,
+          regNo: result.regNo,
+          uploadedBy: opts.uploadedBy,
+          sourceFilename: opts.sourceFilename,
+          stops: stops.map((s, idx) => ({ ...s, stopNumber: idx + 1 })),
+          importTemplateId: opts.importTemplateId,
+          mappingSnapshot: opts.mappingSnapshot,
+          source: opts.source,
+          vehicleId: opts.vehicleId,
+          deployedWith: savedTrips.map((t) => t.id),
+        })
+      );
+    } catch (err) {
+      // Refused under the invoice's lock (put on a run since the gate) after
+      // earlier drivers' runs went out: those are live, so they are finished
+      // below (contacts) before the refusal is answered. Nothing more is saved.
+      if (err instanceof AlreadyOnRunRace && savedTrips.length > 0) {
+        err.deployed = savedTrips.map((t) => ({ id: t.id, driverName: t.driverName }));
+        race = err;
+        break;
+      }
+      throw err;
+    }
   }
 
   // Link stops to contacts, so delivery confirmations and collection receipts
@@ -180,6 +219,7 @@ export async function saveDeployedTrips(
       .map((m) => ({ stopId: m.stopId, contactId: m.contactId! }));
     if (autoMatches.length) await applyContactMatches(tenantId, autoMatches);
   }
+  if (race) throw race;
 
   return {
     savedTrips,

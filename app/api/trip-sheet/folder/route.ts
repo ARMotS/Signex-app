@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { parseTripSheet } from "@/lib/trip-parser";
-import { deployGates, deploysSomething, NOTHING_TO_DEPLOY, saveDeployedTrips } from "@/lib/trip-deploy";
+import { deployGates, deployRaceRefusal, deploysSomething, NOTHING_TO_DEPLOY, saveDeployedTrips } from "@/lib/trip-deploy";
 import {
   listTripSheetFiles,
   readTripSheetFile,
@@ -134,13 +134,22 @@ export const POST = withAuth(async (request: NextRequest) => {
 
     // Stops are linked to contacts as on the upload path — this path used to
     // skip it, leaving every folder-imported stop with no address.
-    const { savedTrips, totalStops } = await saveDeployedTrips(ctx.tenantId, parseResult, {
-      skipInvoices,
-      assignTo: resolvedAssignTo,
-      uploadedBy: ctx.userId,
-      sourceFilename: filename,
-      ...readWith,
-    });
+    let deployed: Awaited<ReturnType<typeof saveDeployedTrips>>;
+    try {
+      deployed = await saveDeployedTrips(ctx.tenantId, parseResult, {
+        skipInvoices,
+        assignTo: resolvedAssignTo,
+        uploadedBy: ctx.userId,
+        sourceFilename: filename,
+        ...readWith,
+      });
+    } catch (err) {
+      // Put on a run by someone else since the gate above.
+      const race = deployRaceRefusal(err);
+      if (race) return NextResponse.json(race.body, { status: race.status });
+      throw err;
+    }
+    const { savedTrips, totalStops } = deployed;
 
     const tripSheetId = savedTrips.length > 0 ? savedTrips[0].id : null;
     // Note: the source file is NOT archived to processed/ here. That happens

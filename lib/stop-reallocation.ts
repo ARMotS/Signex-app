@@ -30,6 +30,7 @@
 import { scopedPrisma } from "./db-scoped";
 import { logAudit } from "./audit";
 import { vehicleIdForRegNo } from "./vehicles";
+import { lockTrip, noteOfficeEdit } from "./trip-office-edits";
 
 export const REALLOCATION_REASON_MAX = 300;
 
@@ -131,12 +132,22 @@ export async function reallocateStops(
   const pendingCollections = stops.reduce((n, s) => n + s.collections.length, 0);
 
   // A new REGNO is matched to a vehicle afresh (none if it names none); no new
-  // REGNO keeps the original run's vehicle along with its REGNO.
-  const vehicleId = input.regNo ? await vehicleIdForRegNo(tenantId, input.regNo) : trip.vehicleId;
+  // REGNO keeps the original run's vehicle along with its REGNO — read again
+  // under the trip's lock below, so a Change vehicle that lands meanwhile is
+  // carried over.
+  const newVehicleId = input.regNo ? await vehicleIdForRegNo(tenantId, input.regNo) : null;
 
   let toTripSheetId: string;
   try {
     toTripSheetId = await db.$transaction(async (tx) => {
+      // The original run first, as every edit takes it (lib/trip-office-edits.ts).
+      // Completed since the read above: the conditional moves below find
+      // nothing and roll back, as for a signed stop.
+      await lockTrip(tenantId, tx, trip.id);
+      const current = await tx.tripSheet.findFirst({
+        where: { id: trip.id },
+        select: { regNo: true, vehicleId: true },
+      });
       const created = await tx.tripSheet.create({
         data: {
           sourceFilename: trip.sourceFilename,
@@ -145,8 +156,8 @@ export async function reallocateStops(
           source: trip.source,
           uploadedBy: input.reallocatedBy,
           driverId: toDriver.id,
-          regNo: input.regNo ?? trip.regNo,
-          vehicleId,
+          regNo: input.regNo ?? (current ? current.regNo : trip.regNo),
+          vehicleId: input.regNo ? newVehicleId : current ? current.vehicleId : trip.vehicleId,
           adminId: trip.adminId,
           status: "ACTIVE",
         },
@@ -195,6 +206,15 @@ export async function reallocateStops(
           reallocatedBy: input.reallocatedBy,
         })),
       });
+
+      await noteOfficeEdit(
+        tenantId,
+        tx,
+        trip.id,
+        `${stops.length === 1 ? "1 stop" : `${stops.length} stops`} moved to ${toDriver.name}: ${stops
+          .map((s) => s.invoiceNumber || s.customerName)
+          .join(", ")} — not yours to deliver`
+      );
 
       return created.id;
     });

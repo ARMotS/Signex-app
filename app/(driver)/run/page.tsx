@@ -5,6 +5,24 @@ import { useRouter } from "next/navigation";
 import { useEffect, useState, useCallback } from "react";
 import { useLiveSync } from "@/hooks/useLiveSync";
 import { DocChip, collectionKind, collectionTone, invoiceTone } from "@/components/ui/Chips";
+import { unseenOfficeEdits, type OfficeEdit } from "@/lib/trip-edit-rules";
+
+/** Per run: the newest office edit the driver tapped OK on. */
+const SEEN_KEY = (tripId: string) => `signex-trip-seen:${tripId}`;
+
+function readSeen(tripId: string): string | null {
+  try {
+    return localStorage.getItem(SEEN_KEY(tripId));
+  } catch {
+    return null;
+  }
+}
+
+function clockTime(iso: string): string {
+  const t = new Date(iso);
+  if (Number.isNaN(t.getTime())) return "";
+  return `${String(t.getHours()).padStart(2, "0")}:${String(t.getMinutes()).padStart(2, "0")}`;
+}
 
 interface DriverInfo {
   id: string;
@@ -85,6 +103,8 @@ interface DriverTripSheet {
   removedStops?: RemovedStop[];
   /** Stops the office gave to another driver. */
   reallocatedOut?: { id: string; invoiceNumber: string; customerName: string; toDriverName: string }[];
+  /** What the office changed after the run went out, oldest first. */
+  officeEdits?: OfficeEdit[];
 }
 
 interface RemovedStop {
@@ -109,6 +129,8 @@ export default function RunPage() {
   const [tripSheets, setTripSheets] = useState<DriverTripSheet[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  // Bumped when the driver taps OK, so the banner reads localStorage again.
+  const [seenVersion, setSeenVersion] = useState(0);
 
   const fetchStops = useCallback(async (driverId: string) => {
     try {
@@ -193,6 +215,31 @@ export default function RunPage() {
   const runDone =
     (stops.length > 0 || removed.length > 0 || movedAway.length > 0) && signed === total;
 
+  // "Trip updated by the office": every change since the driver last tapped
+  // OK, newest first, across their live runs. Kept until OK is tapped, so a
+  // change made while the phone was in a pocket is still there to read.
+  void seenVersion;
+  const officeUpdates = tripSheets
+    .filter((t) => t.status === "ACTIVE")
+    .flatMap((t) =>
+      unseenOfficeEdits(t.officeEdits ?? [], readSeen(t.id)).map((e) => ({ ...e, tripId: t.id }))
+    )
+    .sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
+  const acknowledgeUpdates = () => {
+    // Only the runs the banner just showed: a queued run's notes stay unread
+    // until it is live and they can be seen.
+    for (const t of tripSheets.filter((x) => x.status === "ACTIVE")) {
+      const last = (t.officeEdits ?? []).at(-1);
+      if (!last) continue;
+      try {
+        localStorage.setItem(SEEN_KEY(t.id), last.at);
+      } catch {
+        // Private mode: the banner simply shows again next time.
+      }
+    }
+    setSeenVersion((v) => v + 1);
+  };
+
   return (
     <div className="flex-1 flex flex-col px-4 py-4">
       {/* Driver info + progress */}
@@ -225,6 +272,35 @@ export default function RunPage() {
           )}
         </p>
       </div>
+
+      {/* Trip updated by the office — until the driver taps OK. */}
+      {!loading && !error && officeUpdates.length > 0 && (
+        <div role="status" className="bg-ink-amber-dim border border-ink-amber/40 rounded p-3 mb-4">
+          <div className="flex items-start gap-3">
+            <div className="flex-1 min-w-0">
+              <p className="font-mono text-sm font-medium text-ink-black">Trip updated by the office</p>
+              <ul className="mt-1.5 space-y-1">
+                {officeUpdates.slice(0, 8).map((u, i) => (
+                  <li key={`${u.tripId}-${u.at}-${i}`} className="text-xs text-ink-black flex gap-2">
+                    <span className="font-mono text-ink-muted shrink-0">{clockTime(u.at)}</span>
+                    <span className="min-w-0">{u.text}</span>
+                  </li>
+                ))}
+              </ul>
+              {officeUpdates.length > 8 && (
+                <p className="text-[11px] text-ink-muted mt-1">and {officeUpdates.length - 8} earlier change{officeUpdates.length - 8 !== 1 ? "s" : ""}</p>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={acknowledgeUpdates}
+              className="shrink-0 min-h-11 px-4 rounded bg-ink-black text-white font-mono text-sm"
+            >
+              OK
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Loading */}
       {loading && (

@@ -571,6 +571,11 @@ model TripSheet {
   /// sheet was read.
   importTemplateId String?
   mappingSnapshot  Json?
+  /// What the office changed on this run after it went out, oldest first
+  /// (lib/trip-office-edits.ts `noteOfficeEdit`): [{ at, text }], the last 20. The
+  /// driver's run shows the entries newer than the one they tapped OK on.
+  /// The who/when record of each edit is the audit log; this is the notice.
+  officeEdits      Json?
   tenantId         String          @default("")
   tenant           Tenant          @relation(fields: [tenantId], references: [id])
   stops            Stop[]
@@ -1532,6 +1537,7 @@ enum AuditAction {
   COURIER_COMPANY_DELETE
   TRIP_DRAFT_CREATE
   TRIP_DRAFT_DELETE
+  TRIP_EDIT
 }
 
 // Append-only: a trigger in the migration (20261025090000_audit_log_actor)

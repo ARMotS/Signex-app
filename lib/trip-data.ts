@@ -25,6 +25,25 @@ import { normalizeInvoiceNo, normalizedInvoiceNoOrNull, type InvoiceNoPattern } 
 import { ensureInvoices, scheduleInvoiceHeaders } from "./invoice-registry";
 import { scheduleCollectionSheets } from "./collection-sheet-sync";
 import { vehicleIdForRegNo } from "./vehicles";
+import { readOfficeEdits, type OfficeEdit } from "./trip-edit-rules";
+import { lockInvoiceKeys, lockTrip } from "./trip-office-edits";
+import { findAlreadyOnRun, type AlreadyOnRunInvoice } from "./trip-parser";
+
+/** A completion that finds the run changed under its lock; rolls the archive back. */
+class CompletionRefused extends Error {}
+
+/**
+ * A delivery that went out on another run between the deploy's
+ * ALREADY_ON_RUN gate and its save (found under the invoice's lock). Nothing
+ * of this trip is written; the deploy paths answer 409 ALREADY_ON_RUN.
+ */
+export class AlreadyOnRunRace extends Error {
+  /** Runs the same deploy saved before this one was refused (several drivers): live. */
+  deployed: { id: string; driverName: string }[] = [];
+  constructor(readonly invoices: AlreadyOnRunInvoice[]) {
+    super("ALREADY_ON_RUN");
+  }
+}
 
 export type StopStatus = "PENDING" | "IN_PROGRESS" | "SIGNED";
 
@@ -194,6 +213,10 @@ export interface TripSheet {
   sourceFilename: string;
   /** EXCEL (a Trip program sheet) or MANUAL (built in Signex, named by its SX- number). */
   source: TripSource;
+  /** The fleet vehicle, when the run names one (a manual trip always does). */
+  vehicleId?: string | null;
+  /** What the office changed after the run went out, oldest first (lib/trip-office-edits.ts). */
+  officeEdits?: OfficeEdit[];
   stops: TripStop[];
   /** Invoices the office took off this run before they were signed. */
   removedStops?: TripRemovedStop[];
@@ -327,6 +350,12 @@ export async function saveTripSheet(
      * scope's by the composite FK. Absent, the sheet's REGNO decides.
      */
     vehicleId?: string;
+    /**
+     * Runs the same deploy saved just before this one (a sheet's other
+     * drivers): left out of the ALREADY_ON_RUN re-check, as the gate never
+     * saw them — a sheet may list one invoice under two drivers.
+     */
+    deployedWith?: string[];
   }
 ): Promise<TripSheet> {
   const db = scopedPrisma(tenantId);
@@ -396,6 +425,27 @@ export async function saveTripSheet(
   // and a collection marked READY must never stand without its lines.
   const now = new Date();
   const { created, stops, collections } = await db.$transaction(async (tx) => {
+    // The deploy's ALREADY_ON_RUN gate ran before this, outside any lock: under
+    // the lock every path that puts an invoice on a run or a draft takes, look
+    // again, so two deploys (or a deploy and an Add invoices) of one invoice
+    // at the same moment cannot both put it out.
+    const delivering = trip.stops.filter((s) => s.invoiceNumber);
+    if (delivering.length > 0) {
+      await lockInvoiceKeys(
+        tenantId,
+        tx,
+        delivering.flatMap((s) => normalizedInvoiceNoOrNull(s.invoiceNumber, pattern) ?? [])
+      );
+      // The gate's own rule (findAlreadyOnRun), so the two never disagree.
+      const onRun = await findAlreadyOnRun(
+        tx,
+        delivering.map((s) => s.invoiceNumber),
+        pattern,
+        { exceptTripIds: trip.deployedWith }
+      );
+      if (onRun.length > 0) throw new AlreadyOnRunRace(onRun);
+    }
+
     // The scoped client stamps tenantId on the sheet AND on the nested stops.
     const created = await tx.tripSheet.create({
       data: {
@@ -685,6 +735,8 @@ export async function getAllTripSheets(tenantId: string): Promise<TripSheet[]> {
       uploadedBy: t.uploadedBy,
       sourceFilename: t.sourceFilename,
       source: t.source,
+      vehicleId: t.vehicleId,
+      officeEdits: readOfficeEdits(t.officeEdits),
       stops: (stopsByTrip.get(t.id) || []).map(mapStop),
       removedStops: removedByTrip.get(t.id) ?? [],
       removedCollections: removedCollectionsByTrip.get(t.id) ?? [],
@@ -728,6 +780,8 @@ export async function getTripSheet(
     uploadedBy: trip.uploadedBy,
     sourceFilename: trip.sourceFilename,
     source: trip.source,
+    vehicleId: trip.vehicleId,
+    officeEdits: readOfficeEdits(trip.officeEdits),
     stops: stops.map(mapStop),
     removedStops: (await loadRemovedStops(tenantId, [trip.id])).get(trip.id) ?? [],
     ...(await loadReallocations(tenantId, [trip.id]).then((r) => ({
@@ -790,6 +844,8 @@ export async function getTripSheetsForDriver(
     uploadedBy: t.uploadedBy,
     sourceFilename: t.sourceFilename,
     source: t.source,
+    vehicleId: t.vehicleId,
+    officeEdits: readOfficeEdits(t.officeEdits),
     stops: (stopsByTrip.get(t.id) || []).map(mapStop),
     removedStops: removedByTrip.get(t.id) ?? [],
     reallocatedOut: realloc.out.get(t.id) ?? [],
@@ -999,24 +1055,11 @@ export async function completeTripSheet(
     // is made on the Collections tab against the collection row, which
     // outlives the trip.
 
-    const stopById = new Map(stops.map((s) => [s.id, s]));
-
     const driver = await db.driver.findFirst({ where: { id: trip.driverId } });
 
-    // Move source file to processed/ subfolder — in this scope's own folder or
-    // OneDrive connection, never another admin's. This is what backups read as
-    // the set of "completed" trip sheets, so a failure here must be visible.
     // A trip built in Signex has no file — its sourceFilename is its SX number.
+    // The sheet itself is moved to processed/ once the run is closed (below).
     const hasSourceFile = !!trip.sourceFilename && trip.source !== "MANUAL";
-    let archivedFile: string | null = null;
-    if (hasSourceFile) {
-      archivedFile = await moveToProcessed(tenantId, trip.sourceFilename);
-      if (!archivedFile) {
-        console.warn(
-          `completeTripSheet: source file "${trip.sourceFilename}" was not archived to processed/ (not found or move failed) — it will not appear in backups`
-        );
-      }
-    }
 
     // Snapshot, detach and delete in ONE transaction. Deleting the sheet is
     // what keeps finished stops out of every driver's run sheet and out of the
@@ -1030,27 +1073,58 @@ export async function completeTripSheet(
     // invoice and arrives after the trip has gone, so the rows must outlive
     // it. Clearing tripSheetId/stopId is what lets the delete below pass them
     // by instead of cascading through them.
-    const archive = await db.$transaction(async (tx) => {
+    const closed = await db.$transaction(async (tx) => {
+    // Under the trip's lock, as every live edit takes it (lib/trip-office-edits.ts),
+    // and read again: the checks above ran outside any lock, and an
+    // invoice added to the run meanwhile would otherwise be deleted with the
+    // trip and appear in no archive. An edit waiting on this lock finds the
+    // trip gone and is refused.
+    if (!(await lockTrip(tenantId, tx, tripId))) throw new CompletionRefused("Trip sheet not found");
+    const [current, liveStops, liveCollections] = await Promise.all([
+      tx.tripSheet.findFirst({ where: { id: tripId }, select: { regNo: true, vehicleId: true } }),
+      tx.stop.findMany({
+        where: { tripSheetId: tripId },
+        orderBy: { stopNumber: "asc" },
+        include: { rejectedLines: { orderBy: { createdAt: "asc" } } },
+      }),
+      tx.collection.findMany({
+        where: { tripSheetId: tripId },
+        orderBy: { collectionNo: "asc" },
+        include: { lines: { select: { qtyListed: true, qtyCollected: true, isExtra: true } } },
+      }),
+    ]);
+    const nowUnsigned = liveStops.filter((s) => !isDeliveryDone(s)).length;
+    const nowOutstanding = liveCollections.filter((c) => !isTerminalStatus(c.status)).length;
+    if (nowUnsigned > 0 || nowOutstanding > 0) {
+      throw new CompletionRefused(
+        `Cannot complete: the run changed while it was being completed (${
+          nowUnsigned > 0 ? `${nowUnsigned} stop(s) not yet signed` : `${nowOutstanding} collection(s) with no outcome yet`
+        })`
+      );
+    }
+    const stopById = new Map(liveStops.map((s) => [s.id, s]));
+
     const snapshot = await tx.completedTripSheet.create({
       data: {
         tripSheetId: trip.id,
         driverId: trip.driverId,
         driverName: driver?.name || "Unknown",
-        regNo: trip.regNo,
-        vehicleId: trip.vehicleId,
+        regNo: (current ?? trip).regNo,
+        vehicleId: (current ?? trip).vehicleId,
         source: trip.source,
         sourceFilename: trip.sourceFilename,
-        archivedFile,
+        // Filled in below once the sheet is in processed/.
+        archivedFile: null,
         uploadedAt: trip.date,
         uploadedBy: trip.uploadedBy,
         completedBy: completedBy ?? null,
-        totalStops: stops.length,
-        signedStops: stops.filter((s) => s.status === "SIGNED").length,
-        totalCollections: collections.length,
-        collectedCollections: collections.filter(
+        totalStops: liveStops.length,
+        signedStops: liveStops.filter((s) => s.status === "SIGNED").length,
+        totalCollections: liveCollections.length,
+        collectedCollections: liveCollections.filter(
           (c) => c.status === "COLLECTED" || c.status === "PARTIAL"
         ).length,
-        stops: stops.map((s) => ({
+        stops: liveStops.map((s) => ({
           stopNumber: s.stopNumber,
           invoiceNumber: s.invoiceNumber,
           customerName: s.customerName,
@@ -1075,7 +1149,7 @@ export async function completeTripSheet(
         // themselves now live on (detached below) for credit matching; the
         // collectionId ties each frozen entry to its row. Signed PDFs stay in
         // Collections/Signed permanently.
-        collections: collections.map((c) => {
+        collections: liveCollections.map((c) => {
           const stop = c.stopId ? stopById.get(c.stopId) : undefined;
           return {
             collectionId: c.id,
@@ -1107,10 +1181,10 @@ export async function completeTripSheet(
       },
     });
 
-    if (collections.length > 0) {
+    if (liveCollections.length > 0) {
       // The customer, for rows deployed before it was copied onto them —
       // after the detach there is no stop left to read it from.
-      for (const stop of stops) {
+      for (const stop of liveStops) {
         await tx.collection.updateMany({
           where: { stopId: stop.id, customerName: null },
           data: { customerName: stop.customerName },
@@ -1131,14 +1205,40 @@ export async function completeTripSheet(
 
     // Cascades to the stops; the collections were detached above.
     await tx.tripSheet.delete({ where: { id: tripId } });
-    return snapshot;
+    return { snapshot, stops: liveStops, collections: liveCollections };
     });
 
     // Originals the signed copies now fully contain. After the commit, and
     // best-effort: a leftover file is harmless, the archive is already safe.
+    const archive = closed.snapshot;
+
+    // Move source file to processed/ subfolder — in this scope's own folder or
+    // OneDrive connection, never another admin's. This is what backups read as
+    // the set of "completed" trip sheets, so a failure here must be visible.
+    // Only now the run is closed: moved before, a completion the re-check
+    // refused left a live run's sheet among the completed ones. The run is
+    // archived whatever happens here, so a failed move is a warning, not an
+    // error; it is recorded on its own snapshot.
+    let archivedFile: string | null = null;
+    if (hasSourceFile) {
+      try {
+        archivedFile = await moveToProcessed(tenantId, trip.sourceFilename);
+        if (archivedFile) {
+          await db.completedTripSheet.updateMany({ where: { id: archive.id }, data: { archivedFile } });
+        }
+      } catch (err) {
+        console.error(`completeTripSheet: moving "${trip.sourceFilename}" to processed/ failed:`, err);
+        archivedFile = null;
+      }
+      if (!archivedFile) {
+        console.warn(
+          `completeTripSheet: source file "${trip.sourceFilename}" was not archived to processed/ (not found or move failed) — it will not appear in backups`
+        );
+      }
+    }
     const settled = await removeSettledOriginals(
       tenantId,
-      collections.map((c) => c.id)
+      closed.collections.map((c) => c.id)
     );
 
     await logAudit({
@@ -1146,8 +1246,8 @@ export async function completeTripSheet(
       entity: "trip_sheet",
       entityId: tripId,
       userName: trip.uploadedBy,
-      details: `Trip sheet completed for driver ${driver?.name || "Unknown"} (${stops.length} stops, all signed${
-        collections.length ? `; ${collections.length} collections closed out` : ""
+      details: `Trip sheet completed for driver ${driver?.name || "Unknown"} (${closed.stops.length} stops, all signed${
+        closed.collections.length ? `; ${closed.collections.length} collections closed out` : ""
       }${removedCount ? `; ${removedCount} invoice(s) removed before signing` : ""}${
         reallocatedCount ? `; ${reallocatedCount} stop(s) reallocated to another driver` : ""
       }${
@@ -1164,6 +1264,7 @@ export async function completeTripSheet(
 
     return { success: true, archivedFile };
   } catch (err) {
+    if (err instanceof CompletionRefused) return { success: false, error: err.message };
     console.error("Failed to complete trip sheet:", err);
     return { success: false, error: "Failed to complete trip sheet" };
   }

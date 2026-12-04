@@ -24,6 +24,7 @@
 
 import { scopedPrisma } from "./db-scoped";
 import { logAudit } from "./audit";
+import { lockTrip, noteOfficeEdit } from "./trip-office-edits";
 
 export const REMOVAL_REASON_MAX = 500;
 export const REJECTED_DESCRIPTION_MAX = 200;
@@ -128,7 +129,16 @@ export async function removeStopFromTrip(
   const keepForCollections = stop._count.collections > 0;
 
   const result = await db.$transaction(async (tx) => {
-    const guard = { id: stopId, status: { not: "SIGNED" as const }, invoiceNumber: { not: "" } };
+    // The trip first, as every edit takes it (lib/trip-office-edits.ts).
+    if (!(await lockTrip(tenantId, tx, stop.tripSheet.id))) return null;
+    // Still on the run just locked: a stop Reallocate moved meanwhile is
+    // another run's now, and its note would go to the wrong driver.
+    const guard = {
+      id: stopId,
+      tripSheetId: stop.tripSheet.id,
+      status: { not: "SIGNED" as const },
+      invoiceNumber: { not: "" },
+    };
 
     const changed = keepForCollections
       ? await tx.stop.updateMany({
@@ -144,6 +154,15 @@ export async function removeStopFromTrip(
       // Refused lines belonged to the delivery that has just come off.
       await tx.rejectedLine.deleteMany({ where: { stopId } });
     }
+
+    await noteOfficeEdit(
+      tenantId,
+      tx,
+      stop.tripSheet.id,
+      `Invoice ${stop.invoiceNumber} (${stop.customerName}) taken off — do not deliver${
+        keepForCollections ? "; its collection stays on your run" : ""
+      }. ${opts.source === "INVOICE_DELETED" ? "Invoice deleted" : opts.reason}`
+    );
 
     return tx.removedStop.create({
       data: {
@@ -238,10 +257,12 @@ export async function removeCollectionFromTrip(
   const driver = await db.driver.findFirst({ where: { id: tripSheet.driverId }, select: { name: true } });
 
   const result = await db.$transaction(async (tx) => {
+    if (!(await lockTrip(tenantId, tx, tripSheet.id))) return null;
+    // Still PENDING on the run just locked (not moved by Reallocate since).
     const deleted = await tx.collection.deleteMany({
-      where: { id: collectionId, status: "PENDING", tripSheetId: { not: null } },
+      where: { id: collectionId, status: "PENDING", tripSheetId: tripSheet.id },
     });
-    // Recorded by the driver (or removed) between the read above and now.
+    // Recorded by the driver, removed, or moved between the read above and now.
     if (deleted.count === 0) return null;
 
     // An empty collection-only stop comes off the run with it.
@@ -253,6 +274,13 @@ export async function removeCollectionFromTrip(
         stopRemoved = gone.count > 0;
       }
     }
+
+    await noteOfficeEdit(
+      tenantId,
+      tx,
+      tripSheet.id,
+      `Collection ${collection.collectionNo} (${stop.customerName}) taken off — do not collect. ${opts.reason}`
+    );
 
     const record = await tx.removedCollection.create({
       data: {
@@ -277,7 +305,8 @@ export async function removeCollectionFromTrip(
 
   if (!result) {
     const now = await db.collection.findFirst({ where: { id: collectionId }, select: { status: true } });
-    return now ? { outcome: "done" } : { outcome: "not_found" };
+    // Still PENDING means it moved to another run: the screen is out of date.
+    return now && now.status !== "PENDING" ? { outcome: "done" } : { outcome: "not_found" };
   }
 
   await logAudit({
@@ -387,6 +416,15 @@ export async function removeStopsForDeletedInvoices(
   return { removed, keptSigned };
 }
 
+/**
+ * Why a refused-line write found nothing: signed since the read, or moved to
+ * another run by Reallocate (then the screen is out of date: not found).
+ */
+async function stopSignedNow(db: ReturnType<typeof scopedPrisma>, stopId: string): Promise<boolean> {
+  const now = await db.stop.findFirst({ where: { id: stopId }, select: { status: true } });
+  return now?.status === "SIGNED";
+}
+
 export type RejectedLineResult =
   | { outcome: "recorded"; id: string }
   | { outcome: "not_found" }
@@ -407,28 +445,35 @@ export async function addRejectedLine(
   const db = scopedPrisma(tenantId);
   const stop = await db.stop.findFirst({
     where: { id: stopId },
-    select: { id: true, status: true, invoiceNumber: true, stopNumber: true, customerName: true },
+    select: { id: true, status: true, invoiceNumber: true, stopNumber: true, customerName: true, tripSheetId: true },
   });
   if (!stop) return { outcome: "not_found" };
   if (stop.status === "SIGNED") return { outcome: "signed" };
   if (!stop.invoiceNumber) return { outcome: "no_invoice" };
 
   const created = await db.$transaction(async (tx) => {
+    if (!(await lockTrip(tenantId, tx, stop.tripSheetId))) return null;
     // Bump the stop inside the same transaction, conditional on it still being
     // unsigned. That both closes the race with a driver signing, and moves the
     // stop's updatedAt — which is what the driver's sync cursor watches, so the
     // run sheet refreshes and shows the line.
     const touched = await tx.stop.updateMany({
-      where: { id: stopId, status: { not: "SIGNED" }, invoiceNumber: { not: "" } },
+      where: { id: stopId, tripSheetId: stop.tripSheetId, status: { not: "SIGNED" }, invoiceNumber: { not: "" } },
       data: { updatedAt: new Date() },
     });
     if (touched.count === 0) return null;
+    await noteOfficeEdit(
+      tenantId,
+      tx,
+      stop.tripSheetId,
+      `Refused line on ${stop.invoiceNumber} (stop ${stop.stopNumber}): ${line.quantity ? `${line.quantity} × ` : ""}${line.description} — do not hand it over`
+    );
     return tx.rejectedLine.create({
       data: { stopId, ...line, recordedBy },
       select: { id: true },
     });
   });
-  if (!created) return { outcome: "signed" };
+  if (!created) return (await stopSignedNow(db, stopId)) ? { outcome: "signed" } : { outcome: "not_found" };
 
   await logAudit({
     action: "STATUS_CHANGE",
@@ -454,21 +499,28 @@ export async function deleteRejectedLine(
   const db = scopedPrisma(tenantId);
   const line = await db.rejectedLine.findFirst({
     where: { id: lineId, stopId },
-    select: { id: true, description: true, stop: { select: { status: true, invoiceNumber: true } } },
+    select: { id: true, description: true, stop: { select: { status: true, invoiceNumber: true, tripSheetId: true } } },
   });
   if (!line) return { outcome: "not_found" };
   if (line.stop.status === "SIGNED") return { outcome: "signed" };
 
   const done = await db.$transaction(async (tx) => {
+    if (!(await lockTrip(tenantId, tx, line.stop.tripSheetId))) return false;
     const touched = await tx.stop.updateMany({
-      where: { id: stopId, status: { not: "SIGNED" } },
+      where: { id: stopId, tripSheetId: line.stop.tripSheetId, status: { not: "SIGNED" } },
       data: { updatedAt: new Date() },
     });
     if (touched.count === 0) return false;
     await tx.rejectedLine.deleteMany({ where: { id: lineId, stopId } });
+    await noteOfficeEdit(
+      tenantId,
+      tx,
+      line.stop.tripSheetId,
+      `Refused line withdrawn on ${line.stop.invoiceNumber}: ${line.description} — deliver it`
+    );
     return true;
   });
-  if (!done) return { outcome: "signed" };
+  if (!done) return (await stopSignedNow(db, stopId)) ? { outcome: "signed" } : { outcome: "not_found" };
 
   await logAudit({
     action: "STATUS_CHANGE",

@@ -10,6 +10,8 @@ import { FilterSearch } from "@/components/admin/FilterSearch";
 import { matchesTokens, tokenizeQuery } from "@/lib/search-match";
 import CollectionSheetPanel, { type SheetCollection } from "@/components/admin/CollectionSheetPanel";
 import RemoveCollectionButton from "@/components/admin/RemoveCollectionButton";
+import LiveTripEdit from "@/components/admin/LiveTripEdit";
+import type { OfficeEdit } from "@/lib/trip-edit-rules";
 import { DocChip, StatusBadge, TripSourceBadge, collectionKind, collectionTone, invoiceTone } from "@/components/ui/Chips";
 import { awaitingCreditReview, creditReviewRequired, officeSheetDiscarded } from "@/lib/collection-confirm";
 import MappingWizard from "@/components/admin/import-mapping/MappingWizard";
@@ -169,6 +171,9 @@ interface TripSheet {
   sourceFilename: string;
   /** EXCEL (Trip program sheet) or MANUAL (built in Signex). */
   source?: TripSourceValue;
+  vehicleId?: string | null;
+  /** What the office changed after the run went out (shown to the driver too). */
+  officeEdits?: OfficeEdit[];
   stops: TripStop[];
   /** Invoices taken off this run before they were signed. */
   removedStops?: RemovedStop[];
@@ -3644,6 +3649,9 @@ export default function TripSheetPage() {
                   {/* Expanded stops */}
                   {isExpanded && (
                     <div className="border-t border-ink-border divide-y divide-ink-border animate-fade-in">
+                      {/* Add invoices, reorder, change vehicle — what is
+                          done stays as it is (lib/trip-edit-rules.ts). */}
+                      <LiveTripEdit trip={trip} onChanged={fetchTripSheets} />
                       <div className="grid grid-cols-[2rem_minmax(0,1fr)_3rem] sm:grid-cols-[2rem_1fr_1fr_3rem] gap-2 px-3 sm:px-4 py-2 text-[11px] font-mono text-ink-muted uppercase tracking-wide bg-ink-surface/50">
                         <div>#</div>
                         <div>Document<span className="sm:hidden"> · Customer</span></div>
