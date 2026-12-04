@@ -1,12 +1,14 @@
 "use client";
 
 /**
- * One collection job on a draft stop (the trip builder, session 8).
+ * One collection job on a draft stop (the trip builder, session 8), or one
+ * being added to a live run (LiveTripEdit, session 9b).
  *
  *   • Against an invoice — always a credit return. The invoice's lines are
  *     read on demand (the review panel, which reads them on first open); the
  *     office books how many of each line come back, capped at what is not yet
- *     collected or booked elsewhere (GET /api/trip-drafts/[id]/collectable).
+ *     collected or booked elsewhere (`collectableUrl`: the draft's or the
+ *     live trip's GET …/collectable).
  *     One reason for the whole return. An invoice Signex never saw delivered
  *     is flagged, never refused (user decision, 2026-12-01).
  *   • Custom — any collection type, typed items.
@@ -101,15 +103,17 @@ export function collectionToInput(c: LocalCollection): DraftCollectionInput {
 }
 
 export default function CollectionCard({
-  draftId,
+  collectableUrl,
   value,
   onChange,
   onRemove,
 }: {
-  draftId: string;
+  /** GET …/collectable for this draft or live trip; `?invoice=<record id>` is added. */
+  collectableUrl: string;
   value: LocalCollection;
   onChange: (next: LocalCollection) => void;
-  onRemove: () => void;
+  /** Absent: no remove button (the dialog that holds it has its own Cancel). */
+  onRemove?: () => void;
 }) {
   const against = !!value.invoiceNo;
   const chipKind = against ? "CR" : value.kind === "CREDIT_RETURN" ? "CO" : "UPL";
@@ -131,12 +135,14 @@ export default function CollectionCard({
         )}
         {against && value.proofOfDelivery === false && <StatusBadge tone="amber">No proof of delivery</StatusBadge>}
         <span className="flex-1" />
-        <button type="button" className="act act-icon" onClick={onRemove} aria-label="Remove this collection" title="Remove collection">
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round">
-            <line x1="18" y1="6" x2="6" y2="18" />
-            <line x1="6" y1="6" x2="18" y2="18" />
-          </svg>
-        </button>
+        {onRemove && (
+          <button type="button" className="act act-icon" onClick={onRemove} aria-label="Remove this collection" title="Remove collection">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round">
+              <line x1="18" y1="6" x2="6" y2="18" />
+              <line x1="6" y1="6" x2="18" y2="18" />
+            </svg>
+          </button>
+        )}
       </div>
 
       {against && value.proofOfDelivery === false && (
@@ -147,7 +153,7 @@ export default function CollectionCard({
       )}
 
       {against ? (
-        <InvoiceLinesBooking draftId={draftId} value={value} onChange={onChange} />
+        <InvoiceLinesBooking collectableUrl={collectableUrl} value={value} onChange={onChange} />
       ) : (
         <CustomItems value={value} onChange={onChange} />
       )}
@@ -190,11 +196,11 @@ export default function CollectionCard({
 // ─── Against an invoice ───────────────────────────────────────────────────
 
 function InvoiceLinesBooking({
-  draftId,
+  collectableUrl,
   value,
   onChange,
 }: {
-  draftId: string;
+  collectableUrl: string;
   value: LocalCollection;
   onChange: (next: LocalCollection) => void;
 }) {
@@ -207,7 +213,7 @@ function InvoiceLinesBooking({
   useEffect(() => {
     if (!value.recordId) return;
     const ctrl = new AbortController();
-    fetch(`/api/trip-drafts/${draftId}/collectable?invoice=${encodeURIComponent(value.recordId)}`, { signal: ctrl.signal })
+    fetch(`${collectableUrl}?invoice=${encodeURIComponent(value.recordId)}`, { signal: ctrl.signal })
       .then(async (res) => {
         const json = await res.json().catch(() => ({}));
         if (!res.ok) throw new Error(json.error || "Could not load the invoice's lines");
@@ -218,7 +224,7 @@ function InvoiceLinesBooking({
         if (err?.name !== "AbortError") setError(err instanceof Error ? err.message : "Could not load the invoice's lines");
       });
     return () => ctrl.abort();
-  }, [draftId, value.recordId, tick]);
+  }, [collectableUrl, value.recordId, tick]);
 
   // The panel reports every state it loads or saves; a new read or a
   // correction is what changes the lines we book from.

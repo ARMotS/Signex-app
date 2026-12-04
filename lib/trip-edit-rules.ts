@@ -9,6 +9,9 @@
  *     office reorders only what is still to do, into the numbers left over.
  *   • A delivery added to a live run goes after the last unlocked stop for
  *     the same customer, else at the end — as the trip builder places a pick.
+ *   • A collection added to a live run (session 9b) joins the last unlocked
+ *     stop for its customer, else becomes a collection-only stop at the end.
+ *     It is numbered {sheet}-C{n} past every number that sheet ever issued.
  *   • Every office edit leaves a short note on the trip (`officeEdits`) that
  *     the driver's run shows until they tap OK.
  */
@@ -151,4 +154,52 @@ export function readAddDeliveries(
     items.push({ invoiceNo, customerName, nop });
   }
   return { ok: true, items };
+}
+
+// ─── Collections added to a live run (session 9b) ────────────────────────
+
+/**
+ * What a collection added after deploy is numbered from: the trip's sheet
+ * number — the SX number of a manual trip, the file name (no extension) of a
+ * Trip program sheet. Runs that share it (several drivers on one sheet, a
+ * reallocation) share one series.
+ */
+export function collectionNumberBase(sourceFilename: string): string {
+  const base = sourceFilename.trim().replace(/\.(xlsx|xlsm|xls|csv)$/i, "");
+  return base || "TRIP";
+}
+
+/**
+ * The next number in a sheet's series: {base}-C{n}, n one past the highest
+ * among `existing` (every number the series has issued — live, archived,
+ * removed, still on a draft). Never reused. The letter after the digits is
+ * what keeps it from ever reading as an office collection number.
+ */
+export function nextCollectionNumber(base: string, existing: readonly string[]): string {
+  const prefix = `${base}-C`.toUpperCase();
+  let max = 0;
+  for (const no of existing) {
+    const upper = no.trim().toUpperCase();
+    if (!upper.startsWith(prefix)) continue;
+    const rest = upper.slice(prefix.length);
+    if (!/^\d{1,9}$/.test(rest)) continue;
+    max = Math.max(max, Number(rest));
+  }
+  return `${base}-C${max + 1}`;
+}
+
+/**
+ * The stop a collection added to a live run joins: the last unlocked stop
+ * (by number) whose customer has the same key — the driver is still to call
+ * there. Null means a new collection-only stop. A blank key never joins.
+ */
+export function stopForCollection<S extends EditStop & { customerName: string }>(
+  stops: readonly S[],
+  customerName: string,
+  keyOf: (name: string) => string
+): S | null {
+  const key = keyOf(customerName);
+  if (!key) return null;
+  const same = stops.filter((s) => !isStopLocked(s) && keyOf(s.customerName) === key);
+  return same.sort((a, b) => b.stopNumber - a.stopNumber)[0] ?? null;
 }
