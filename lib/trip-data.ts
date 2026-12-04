@@ -27,7 +27,7 @@ import { scheduleCollectionSheets } from "./collection-sheet-sync";
 import { vehicleIdForRegNo } from "./vehicles";
 import { readOfficeEdits, type OfficeEdit } from "./trip-edit-rules";
 import { lockInvoiceKeys, lockTrip } from "./trip-office-edits";
-import type { AlreadyOnRunInvoice } from "./trip-parser";
+import { findAlreadyOnRun, type AlreadyOnRunInvoice } from "./trip-parser";
 
 /** A completion that finds the run changed under its lock; rolls the archive back. */
 class CompletionRefused extends Error {}
@@ -38,6 +38,8 @@ class CompletionRefused extends Error {}
  * of this trip is written; the deploy paths answer 409 ALREADY_ON_RUN.
  */
 export class AlreadyOnRunRace extends Error {
+  /** Runs the same deploy saved before this one was refused (several drivers): live. */
+  deployed: { id: string; driverName: string }[] = [];
   constructor(readonly invoices: AlreadyOnRunInvoice[]) {
     super("ALREADY_ON_RUN");
   }
@@ -348,6 +350,12 @@ export async function saveTripSheet(
      * scope's by the composite FK. Absent, the sheet's REGNO decides.
      */
     vehicleId?: string;
+    /**
+     * Runs the same deploy saved just before this one (a sheet's other
+     * drivers): left out of the ALREADY_ON_RUN re-check, as the gate never
+     * saw them — a sheet may list one invoice under two drivers.
+     */
+    deployedWith?: string[];
   }
 ): Promise<TripSheet> {
   const db = scopedPrisma(tenantId);
@@ -428,27 +436,14 @@ export async function saveTripSheet(
         tx,
         delivering.flatMap((s) => normalizedInvoiceNoOrNull(s.invoiceNumber, pattern) ?? [])
       );
-      const onRun = await tx.stop.findMany({
-        where: {
-          invoiceNumber: { in: delivering.map((s) => s.invoiceNumber), mode: "insensitive" },
-          status: { not: "SIGNED" },
-        },
-        select: {
-          invoiceNumber: true,
-          status: true,
-          tripSheet: { select: { sourceFilename: true, driver: { select: { name: true } } } },
-        },
-      });
-      if (onRun.length > 0) {
-        throw new AlreadyOnRunRace(
-          onRun.map((s) => ({
-            invoiceNumber: s.invoiceNumber,
-            driverName: s.tripSheet.driver.name,
-            sourceFilename: s.tripSheet.sourceFilename,
-            status: s.status,
-          }))
-        );
-      }
+      // The gate's own rule (findAlreadyOnRun), so the two never disagree.
+      const onRun = await findAlreadyOnRun(
+        tx,
+        delivering.map((s) => s.invoiceNumber),
+        pattern,
+        { exceptTripIds: trip.deployedWith }
+      );
+      if (onRun.length > 0) throw new AlreadyOnRunRace(onRun);
     }
 
     // The scoped client stamps tenantId on the sheet AND on the nested stops.
@@ -1062,20 +1057,9 @@ export async function completeTripSheet(
 
     const driver = await db.driver.findFirst({ where: { id: trip.driverId } });
 
-    // Move source file to processed/ subfolder — in this scope's own folder or
-    // OneDrive connection, never another admin's. This is what backups read as
-    // the set of "completed" trip sheets, so a failure here must be visible.
     // A trip built in Signex has no file — its sourceFilename is its SX number.
+    // The sheet itself is moved to processed/ once the run is closed (below).
     const hasSourceFile = !!trip.sourceFilename && trip.source !== "MANUAL";
-    let archivedFile: string | null = null;
-    if (hasSourceFile) {
-      archivedFile = await moveToProcessed(tenantId, trip.sourceFilename);
-      if (!archivedFile) {
-        console.warn(
-          `completeTripSheet: source file "${trip.sourceFilename}" was not archived to processed/ (not found or move failed) — it will not appear in backups`
-        );
-      }
-    }
 
     // Snapshot, detach and delete in ONE transaction. Deleting the sheet is
     // what keeps finished stops out of every driver's run sheet and out of the
@@ -1091,7 +1075,7 @@ export async function completeTripSheet(
     // by instead of cascading through them.
     const closed = await db.$transaction(async (tx) => {
     // Under the trip's lock, as every live edit takes it (lib/trip-office-edits.ts),
-    // and read again: the checks above ran before the OneDrive move, and an
+    // and read again: the checks above ran outside any lock, and an
     // invoice added to the run meanwhile would otherwise be deleted with the
     // trip and appear in no archive. An edit waiting on this lock finds the
     // trip gone and is refused.
@@ -1129,7 +1113,8 @@ export async function completeTripSheet(
         vehicleId: (current ?? trip).vehicleId,
         source: trip.source,
         sourceFilename: trip.sourceFilename,
-        archivedFile,
+        // Filled in below once the sheet is in processed/.
+        archivedFile: null,
         uploadedAt: trip.date,
         uploadedBy: trip.uploadedBy,
         completedBy: completedBy ?? null,
@@ -1226,6 +1211,31 @@ export async function completeTripSheet(
     // Originals the signed copies now fully contain. After the commit, and
     // best-effort: a leftover file is harmless, the archive is already safe.
     const archive = closed.snapshot;
+
+    // Move source file to processed/ subfolder — in this scope's own folder or
+    // OneDrive connection, never another admin's. This is what backups read as
+    // the set of "completed" trip sheets, so a failure here must be visible.
+    // Only now the run is closed: moved before, a completion the re-check
+    // refused left a live run's sheet among the completed ones. The run is
+    // archived whatever happens here, so a failed move is a warning, not an
+    // error; it is recorded on its own snapshot.
+    let archivedFile: string | null = null;
+    if (hasSourceFile) {
+      try {
+        archivedFile = await moveToProcessed(tenantId, trip.sourceFilename);
+        if (archivedFile) {
+          await db.completedTripSheet.updateMany({ where: { id: archive.id }, data: { archivedFile } });
+        }
+      } catch (err) {
+        console.error(`completeTripSheet: moving "${trip.sourceFilename}" to processed/ failed:`, err);
+        archivedFile = null;
+      }
+      if (!archivedFile) {
+        console.warn(
+          `completeTripSheet: source file "${trip.sourceFilename}" was not archived to processed/ (not found or move failed) — it will not appear in backups`
+        );
+      }
+    }
     const settled = await removeSettledOriginals(
       tenantId,
       closed.collections.map((c) => c.id)

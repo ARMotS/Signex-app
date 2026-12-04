@@ -10057,16 +10057,44 @@ suite("cross-ADMIN isolation", () => {
         const err = await deploy(f.a, [{ invoice: "iv-9601", customer: "Acme Trading" }]).catch((e: unknown) => e);
         expect(err).toBeInstanceOf(AlreadyOnRunRace);
         expect((err as InstanceType<typeof AlreadyOnRunRace>).invoices).toEqual([
-          { invoiceNumber: "IV-9601", driverName: f.a.driver.name, sourceFilename: "live-edit.csv", status: "PENDING" },
+          // The sheet's own spelling, which skips are keyed on.
+          { invoiceNumber: "iv-9601", driverName: f.a.driver.name, sourceFilename: "live-edit.csv", status: "PENDING" },
         ]);
         expect(deployRaceRefusal(err)).toMatchObject({ status: 409, body: { code: "ALREADY_ON_RUN" } });
         expect(deployRaceRefusal(new Error("other"))).toBeNull();
+        // The same invoice written another way is the same invoice (normalized number).
+        const other = await deploy(f.a, [{ invoice: "9601", customer: "Acme Trading" }]).catch((e: unknown) => e);
+        expect(other).toBeInstanceOf(AlreadyOnRunRace);
+        expect((other as InstanceType<typeof AlreadyOnRunRace>).invoices[0].invoiceNumber).toBe("9601");
         expect(await db().tripSheet.count({ where: { tenantId: f.a.tenantId } })).toBe(before);
+
+        // A run the same deploy just saved is not a clash (one invoice under two drivers).
+        const { saveTripSheet } = await import("@/lib/trip-data");
+        const sibling = await saveTripSheet(f.a.tenantId, {
+          driverId: f.a.driver.id,
+          driverName: f.a.driver.name,
+          regNo: "REG-LIVE",
+          uploadedBy: f.a.admin.id,
+          sourceFilename: "live-edit.csv",
+          stops: [{ stopNumber: 1, invoiceNumber: "IV-9601", customerName: "Acme Trading", address: "", nop: 1, status: "PENDING" }],
+          deployedWith: [trip.id],
+        });
+        made.push(sibling.id);
+
+        // Refused after other drivers' runs went out: the answer names them.
+        const partial = new AlreadyOnRunRace([
+          { invoiceNumber: "IV-1", driverName: "Jane", sourceFilename: "x.xls", status: "PENDING" },
+        ]);
+        partial.deployed = [{ id: "t1", driverName: "Sam" }];
+        const refusal = deployRaceRefusal(partial)!;
+        expect(refusal.status).toBe(409);
+        expect(refusal.body.deployedTrips).toEqual([{ id: "t1", driverName: "Sam" }]);
+        expect(refusal.body.error).toContain("Sam went out before this was found");
 
         // Another scope's run with the same number is no hold here, nor A's on B.
         made.push((await deploy(f.b, [{ invoice: "IV-9601", customer: "Acme Trading" }])).id);
         // Once signed it is the already-signed check's business, not this one.
-        await db().stop.updateMany({ where: { tripSheetId: trip.id }, data: { status: "SIGNED", signedAt: new Date() } });
+        await db().stop.updateMany({ where: { tripSheetId: { in: [trip.id, sibling.id] } }, data: { status: "SIGNED", signedAt: new Date() } });
         made.push((await deploy(f.a, [{ invoice: "IV-9601", customer: "Acme Trading" }])).id);
       } finally {
         await db().tripSheet.deleteMany({ where: { id: { in: [trip.id, ...made] } } });

@@ -131,7 +131,14 @@ export async function removeStopFromTrip(
   const result = await db.$transaction(async (tx) => {
     // The trip first, as every edit takes it (lib/trip-office-edits.ts).
     if (!(await lockTrip(tenantId, tx, stop.tripSheet.id))) return null;
-    const guard = { id: stopId, status: { not: "SIGNED" as const }, invoiceNumber: { not: "" } };
+    // Still on the run just locked: a stop Reallocate moved meanwhile is
+    // another run's now, and its note would go to the wrong driver.
+    const guard = {
+      id: stopId,
+      tripSheetId: stop.tripSheet.id,
+      status: { not: "SIGNED" as const },
+      invoiceNumber: { not: "" },
+    };
 
     const changed = keepForCollections
       ? await tx.stop.updateMany({
@@ -251,10 +258,11 @@ export async function removeCollectionFromTrip(
 
   const result = await db.$transaction(async (tx) => {
     if (!(await lockTrip(tenantId, tx, tripSheet.id))) return null;
+    // Still PENDING on the run just locked (not moved by Reallocate since).
     const deleted = await tx.collection.deleteMany({
-      where: { id: collectionId, status: "PENDING", tripSheetId: { not: null } },
+      where: { id: collectionId, status: "PENDING", tripSheetId: tripSheet.id },
     });
-    // Recorded by the driver (or removed) between the read above and now.
+    // Recorded by the driver, removed, or moved between the read above and now.
     if (deleted.count === 0) return null;
 
     // An empty collection-only stop comes off the run with it.
@@ -297,7 +305,8 @@ export async function removeCollectionFromTrip(
 
   if (!result) {
     const now = await db.collection.findFirst({ where: { id: collectionId }, select: { status: true } });
-    return now ? { outcome: "done" } : { outcome: "not_found" };
+    // Still PENDING means it moved to another run: the screen is out of date.
+    return now && now.status !== "PENDING" ? { outcome: "done" } : { outcome: "not_found" };
   }
 
   await logAudit({
@@ -407,6 +416,15 @@ export async function removeStopsForDeletedInvoices(
   return { removed, keptSigned };
 }
 
+/**
+ * Why a refused-line write found nothing: signed since the read, or moved to
+ * another run by Reallocate (then the screen is out of date: not found).
+ */
+async function stopSignedNow(db: ReturnType<typeof scopedPrisma>, stopId: string): Promise<boolean> {
+  const now = await db.stop.findFirst({ where: { id: stopId }, select: { status: true } });
+  return now?.status === "SIGNED";
+}
+
 export type RejectedLineResult =
   | { outcome: "recorded"; id: string }
   | { outcome: "not_found" }
@@ -440,7 +458,7 @@ export async function addRejectedLine(
     // stop's updatedAt — which is what the driver's sync cursor watches, so the
     // run sheet refreshes and shows the line.
     const touched = await tx.stop.updateMany({
-      where: { id: stopId, status: { not: "SIGNED" }, invoiceNumber: { not: "" } },
+      where: { id: stopId, tripSheetId: stop.tripSheetId, status: { not: "SIGNED" }, invoiceNumber: { not: "" } },
       data: { updatedAt: new Date() },
     });
     if (touched.count === 0) return null;
@@ -455,7 +473,7 @@ export async function addRejectedLine(
       select: { id: true },
     });
   });
-  if (!created) return { outcome: "signed" };
+  if (!created) return (await stopSignedNow(db, stopId)) ? { outcome: "signed" } : { outcome: "not_found" };
 
   await logAudit({
     action: "STATUS_CHANGE",
@@ -489,7 +507,7 @@ export async function deleteRejectedLine(
   const done = await db.$transaction(async (tx) => {
     if (!(await lockTrip(tenantId, tx, line.stop.tripSheetId))) return false;
     const touched = await tx.stop.updateMany({
-      where: { id: stopId, status: { not: "SIGNED" } },
+      where: { id: stopId, tripSheetId: line.stop.tripSheetId, status: { not: "SIGNED" } },
       data: { updatedAt: new Date() },
     });
     if (touched.count === 0) return false;
@@ -502,7 +520,7 @@ export async function deleteRejectedLine(
     );
     return true;
   });
-  if (!done) return { outcome: "signed" };
+  if (!done) return (await stopSignedNow(db, stopId)) ? { outcome: "signed" } : { outcome: "not_found" };
 
   await logAudit({
     action: "STATUS_CHANGE",

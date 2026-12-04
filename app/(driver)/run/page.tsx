@@ -226,7 +226,9 @@ export default function RunPage() {
     )
     .sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
   const acknowledgeUpdates = () => {
-    for (const t of tripSheets) {
+    // Only the runs the banner just showed: a queued run's notes stay unread
+    // until it is live and they can be seen.
+    for (const t of tripSheets.filter((x) => x.status === "ACTIVE")) {
       const last = (t.officeEdits ?? []).at(-1);
       if (!last) continue;
       try {
