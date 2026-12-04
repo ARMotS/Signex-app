@@ -15,6 +15,7 @@
 import crypto from "crypto";
 import { Prisma } from "@prisma/client";
 import { UNSAFE_unscopedPrisma, scopedPrisma } from "./db-scoped";
+import { isForeignKeyBlock } from "./db-errors";
 import { logAudit } from "./audit";
 import { revokeSessionsWrite } from "./session";
 import {
@@ -852,7 +853,7 @@ export async function deleteDriver(
         await tx.driver.delete({ where: { id } });
       });
     } catch (err) {
-      if (!(err instanceof Prisma.PrismaClientKnownRequestError) || err.code !== "P2003") throw err;
+      if (!isForeignKeyBlock(err)) throw err;
       // A foreign key kept the row: a run deployed since the count, or
       // collections this driver brought back.
       const nowLive = await db.tripSheet.count({ where: { driverId: id } });

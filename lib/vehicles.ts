@@ -9,6 +9,7 @@
  */
 import { Prisma } from "@prisma/client";
 import { scopedPrisma } from "./db-scoped";
+import { isForeignKeyBlock } from "./db-errors";
 import { logAudit } from "./audit";
 import { vehicleRegistrationKey, type VehicleInput } from "./vehicle-registration";
 
@@ -41,8 +42,6 @@ const toDay = (date: Date | null) => (date ? date.toISOString().slice(0, 10) : n
 
 const isUniqueViolation = (err: unknown) =>
   err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002";
-const isForeignKeyViolation = (err: unknown) =>
-  err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2003";
 
 const duplicate = (registration: string) => ({
   success: false as const,
@@ -219,7 +218,7 @@ export async function deleteVehicle(tenantId: string, id: string): Promise<Vehic
     if (count === 0) return notFound;
   } catch (err) {
     // A trip linked to it between the count and the delete (RESTRICT FK).
-    if (isForeignKeyViolation(err)) return inUse;
+    if (isForeignKeyBlock(err)) return inUse;
     throw err;
   }
 
