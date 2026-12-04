@@ -24,6 +24,7 @@
 
 import { scopedPrisma } from "./db-scoped";
 import { logAudit } from "./audit";
+import { lockTrip, noteOfficeEdit } from "./trip-office-edits";
 
 export const REMOVAL_REASON_MAX = 500;
 export const REJECTED_DESCRIPTION_MAX = 200;
@@ -128,6 +129,8 @@ export async function removeStopFromTrip(
   const keepForCollections = stop._count.collections > 0;
 
   const result = await db.$transaction(async (tx) => {
+    // The trip first, as every edit takes it (lib/trip-office-edits.ts).
+    if (!(await lockTrip(tenantId, tx, stop.tripSheet.id))) return null;
     const guard = { id: stopId, status: { not: "SIGNED" as const }, invoiceNumber: { not: "" } };
 
     const changed = keepForCollections
@@ -144,6 +147,15 @@ export async function removeStopFromTrip(
       // Refused lines belonged to the delivery that has just come off.
       await tx.rejectedLine.deleteMany({ where: { stopId } });
     }
+
+    await noteOfficeEdit(
+      tenantId,
+      tx,
+      stop.tripSheet.id,
+      `Invoice ${stop.invoiceNumber} (${stop.customerName}) taken off — do not deliver${
+        keepForCollections ? "; its collection stays on your run" : ""
+      }. ${opts.source === "INVOICE_DELETED" ? "Invoice deleted" : opts.reason}`
+    );
 
     return tx.removedStop.create({
       data: {
@@ -238,6 +250,7 @@ export async function removeCollectionFromTrip(
   const driver = await db.driver.findFirst({ where: { id: tripSheet.driverId }, select: { name: true } });
 
   const result = await db.$transaction(async (tx) => {
+    if (!(await lockTrip(tenantId, tx, tripSheet.id))) return null;
     const deleted = await tx.collection.deleteMany({
       where: { id: collectionId, status: "PENDING", tripSheetId: { not: null } },
     });
@@ -253,6 +266,13 @@ export async function removeCollectionFromTrip(
         stopRemoved = gone.count > 0;
       }
     }
+
+    await noteOfficeEdit(
+      tenantId,
+      tx,
+      tripSheet.id,
+      `Collection ${collection.collectionNo} (${stop.customerName}) taken off — do not collect. ${opts.reason}`
+    );
 
     const record = await tx.removedCollection.create({
       data: {
@@ -407,13 +427,14 @@ export async function addRejectedLine(
   const db = scopedPrisma(tenantId);
   const stop = await db.stop.findFirst({
     where: { id: stopId },
-    select: { id: true, status: true, invoiceNumber: true, stopNumber: true, customerName: true },
+    select: { id: true, status: true, invoiceNumber: true, stopNumber: true, customerName: true, tripSheetId: true },
   });
   if (!stop) return { outcome: "not_found" };
   if (stop.status === "SIGNED") return { outcome: "signed" };
   if (!stop.invoiceNumber) return { outcome: "no_invoice" };
 
   const created = await db.$transaction(async (tx) => {
+    if (!(await lockTrip(tenantId, tx, stop.tripSheetId))) return null;
     // Bump the stop inside the same transaction, conditional on it still being
     // unsigned. That both closes the race with a driver signing, and moves the
     // stop's updatedAt — which is what the driver's sync cursor watches, so the
@@ -423,6 +444,12 @@ export async function addRejectedLine(
       data: { updatedAt: new Date() },
     });
     if (touched.count === 0) return null;
+    await noteOfficeEdit(
+      tenantId,
+      tx,
+      stop.tripSheetId,
+      `Refused line on ${stop.invoiceNumber} (stop ${stop.stopNumber}): ${line.quantity ? `${line.quantity} × ` : ""}${line.description} — do not hand it over`
+    );
     return tx.rejectedLine.create({
       data: { stopId, ...line, recordedBy },
       select: { id: true },
@@ -454,18 +481,25 @@ export async function deleteRejectedLine(
   const db = scopedPrisma(tenantId);
   const line = await db.rejectedLine.findFirst({
     where: { id: lineId, stopId },
-    select: { id: true, description: true, stop: { select: { status: true, invoiceNumber: true } } },
+    select: { id: true, description: true, stop: { select: { status: true, invoiceNumber: true, tripSheetId: true } } },
   });
   if (!line) return { outcome: "not_found" };
   if (line.stop.status === "SIGNED") return { outcome: "signed" };
 
   const done = await db.$transaction(async (tx) => {
+    if (!(await lockTrip(tenantId, tx, line.stop.tripSheetId))) return false;
     const touched = await tx.stop.updateMany({
       where: { id: stopId, status: { not: "SIGNED" } },
       data: { updatedAt: new Date() },
     });
     if (touched.count === 0) return false;
     await tx.rejectedLine.deleteMany({ where: { id: lineId, stopId } });
+    await noteOfficeEdit(
+      tenantId,
+      tx,
+      line.stop.tripSheetId,
+      `Refused line withdrawn on ${line.stop.invoiceNumber}: ${line.description} — deliver it`
+    );
     return true;
   });
   if (!done) return { outcome: "signed" };

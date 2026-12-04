@@ -17,7 +17,7 @@ import {
   alreadyOnRunRefusal,
   type ParseResult,
 } from "./trip-parser";
-import { saveTripSheet } from "./trip-data";
+import { AlreadyOnRunRace, saveTripSheet } from "./trip-data";
 import { matchStopsToContacts, applyContactMatches } from "./contact-matcher";
 import type { TripStop } from "./trip-data";
 
@@ -109,6 +109,18 @@ export function deploysSomething(
     if (result.driverId === "__unassigned__" && !assignTo) return false;
     return deployedStops(result.stops, skipInvoices, opts).length > 0;
   });
+}
+
+/**
+ * A save refused because a delivery went out on another run after the gate
+ * (`AlreadyOnRunRace`): the same 409 ALREADY_ON_RUN the gate gives. Null for
+ * any other error. On a sheet with several drivers, the trips saved before
+ * the refused one stay live; deploying the sheet again lists them as already
+ * on a run, to skip.
+ */
+export function deployRaceRefusal(err: unknown): DeployRefusal | null {
+  if (!(err instanceof AlreadyOnRunRace)) return null;
+  return { status: 409, body: alreadyOnRunRefusal(err.invoices) };
 }
 
 export const NOTHING_TO_DEPLOY: DeployRefusal = {

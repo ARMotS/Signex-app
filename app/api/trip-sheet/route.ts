@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { parseTripSheet } from "@/lib/trip-parser";
-import { deployGates, saveDeployedTrips } from "@/lib/trip-deploy";
+import { deployGates, deployRaceRefusal, saveDeployedTrips } from "@/lib/trip-deploy";
 import {
   getAllTripSheets,
   hasManualTrips,
@@ -134,13 +134,22 @@ export const POST = withAuth(async (request: NextRequest) => {
     // missing invoices should not leave a copy in the trip sheet folder.
     await saveUploadedFile(ctx.tenantId, file.name, buffer);
 
-    const { savedTrips, matchResults, totalStops } = await saveDeployedTrips(ctx.tenantId, parseResult, {
-      skipInvoices,
-      assignTo,
-      uploadedBy: ctx.userId,
-      sourceFilename: file.name,
-      ...readWith,
-    });
+    let deployed: Awaited<ReturnType<typeof saveDeployedTrips>>;
+    try {
+      deployed = await saveDeployedTrips(ctx.tenantId, parseResult, {
+        skipInvoices,
+        assignTo,
+        uploadedBy: ctx.userId,
+        sourceFilename: file.name,
+        ...readWith,
+      });
+    } catch (err) {
+      // Put on a run by someone else since the gate above.
+      const race = deployRaceRefusal(err);
+      if (race) return NextResponse.json(race.body, { status: race.status });
+      throw err;
+    }
+    const { savedTrips, matchResults, totalStops } = deployed;
 
     // The upload was just saved into the trip sheet folder under this name, so
     // record it as imported there too. Without this the folder listed the file
