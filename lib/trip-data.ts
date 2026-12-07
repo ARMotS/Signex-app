@@ -23,7 +23,7 @@ import { mapWithConcurrency } from "./concurrency";
 import { readInvoiceNoPattern } from "./config";
 import { normalizeInvoiceNo, normalizedInvoiceNoOrNull, type InvoiceNoPattern } from "./invoice-number";
 import { ensureInvoices, scheduleInvoiceHeaders } from "./invoice-registry";
-import { scheduleCollectionSheets } from "./collection-sheet-sync";
+import { scheduleWaitingSheetLookup } from "./collection-sheet-lookup";
 import { vehicleIdForRegNo } from "./vehicles";
 import { readOfficeEdits, type OfficeEdit } from "./trip-edit-rules";
 import { lockInvoiceKeys, lockTrip } from "./trip-office-edits";
@@ -88,21 +88,11 @@ export interface TripCollection {
   signedByName?: string | null;
   collectedAt?: Date | null;
   driverId?: string | null;
-  /** Whether the office's sheet has been read into lines (lib/collection-sheet.ts). */
-  sheetStatus?: "MISSING" | "READY" | "NEEDS_REVIEW";
-  sheetIssues?: { code: string; level: "review" | "warning"; message: string }[] | null;
-  /** What the office's sheet lists — the driver brings these back. Never priced. */
+  /** A builder (DATA) collection's booked lines — the driver brings these back. Never priced. */
   lines?: TripCollectionLine[];
   /** The driver recorded "Not as listed". */
   hasVariance?: boolean;
   failReason?: string | null;
-  /** Why the last attempt to read the office's sheet failed, if it did. */
-  sheetError?: string | null;
-  /** The office's decision on a CR that came back (collection-confirm.ts). */
-  creditReview?: "APPROVED" | "REJECTED" | null;
-  creditReviewReason?: string | null;
-  creditReviewedBy?: string | null;
-  creditReviewedAt?: Date | null;
 }
 
 export interface TripCollectionLine {
@@ -290,10 +280,6 @@ export interface ArchivedCollection {
   /** Items on the sheet / items that came back; null when the sheet was never read. */
   itemsListed?: number | null;
   itemsCollected?: number | null;
-  /** The office's decision on a CR that came back. Absent before approvals. */
-  creditReview?: "APPROVED" | "REJECTED" | null;
-  creditReviewReason?: string | null;
-  creditReviewedBy?: string | null;
 }
 
 export interface CompletedTripSheet {
@@ -545,9 +531,10 @@ export async function saveTripSheet(
 
   // Date and customer off each new invoice's PDF, after the response.
   scheduleInvoiceHeaders(tenantId, { ids: [...invoiceIds.values()], limit: 50 });
-  // Each office sheet (PDF collections only), read into lines after the response.
-  if (collections.some((c) => c.collectionSource === "PDF")) {
-    scheduleCollectionSheets(tenantId, { tripSheetIds: [created.id], minIntervalMs: 0 });
+  // An office sheet saved between preview and deploy: which file is whose,
+  // now rather than on the next poll (lib/collection-sheet-lookup.ts).
+  if (collections.some((c) => c.collectionSource === "PDF" && !c.sourceFilePath)) {
+    scheduleWaitingSheetLookup(tenantId, { immediate: true });
   }
 
   const collectionsByStop = new Map<string, typeof collections>();
@@ -614,15 +601,8 @@ const TRIP_COLLECTION_SELECT = {
   signedByName: true,
   collectedAt: true,
   driverId: true,
-  sheetStatus: true,
-  sheetIssues: true,
   hasVariance: true,
   failReason: true,
-  sheetError: true,
-  creditReview: true,
-  creditReviewReason: true,
-  creditReviewedBy: true,
-  creditReviewedAt: true,
   // The office sheet's lines: small, never priced, read by the trip view.
   lines: {
     orderBy: { lineNo: "asc" },
@@ -1050,10 +1030,8 @@ export async function completeTripSheet(
       };
     }
 
-    // A credit return still awaiting the office's approval does NOT hold the
-    // trip open (client decision): the driver's work is done, and the decision
-    // is made on the Collections tab against the collection row, which
-    // outlives the trip.
+    // A collection with an outcome is done: nothing after it holds the trip
+    // open. The collection row outlives the trip.
 
     const driver = await db.driver.findFirst({ where: { id: trip.driverId } });
 
@@ -1172,9 +1150,6 @@ export async function completeTripSheet(
             emailStatus: c.emailStatus,
             hasVariance: c.hasVariance,
             failReason: c.failReason,
-            creditReview: c.creditReview,
-            creditReviewReason: c.creditReviewReason,
-            creditReviewedBy: c.creditReviewedBy,
             ...lineTotals(c.lines),
           };
         }),
@@ -1333,9 +1308,9 @@ export async function deleteTripSheets(
 }
 
 /**
- * What an archived collection's frozen entry cannot hold: the office's credit
- * decision (made on the Collections tab, possibly after the trip closed) and
- * its invoice. Read from the detached Collection rows, by id.
+ * What an archived collection's frozen entry cannot hold: its invoice, and
+ * whether its receipt holds the office's sheet. Read from the detached
+ * Collection rows, by id.
  */
 async function liveCollectionFacts(
   tenantId: string,
@@ -1344,10 +1319,6 @@ async function liveCollectionFacts(
   Map<
     string,
     {
-      creditReview: "APPROVED" | "REJECTED" | null;
-      creditReviewReason: string | null;
-      creditReviewedBy: string | null;
-      creditCharge: "CHARGED" | "NO_CHARGE" | "CUSTOMER_20" | null;
       invoiceId: string | null;
       signedIncludesSource: boolean;
     }
@@ -1357,7 +1328,7 @@ async function liveCollectionFacts(
   if (wanted.length === 0) return new Map();
   const rows = await scopedPrisma(tenantId).collection.findMany({
     where: { id: { in: wanted } },
-    select: { id: true, creditReview: true, creditReviewReason: true, creditReviewedBy: true, creditCharge: true, invoiceId: true, signedIncludesSource: true },
+    select: { id: true, invoiceId: true, signedIncludesSource: true },
   });
   return new Map(rows.map((r) => [r.id, r]));
 }
@@ -1397,7 +1368,7 @@ export async function getCompletedTripSheets(
     : [];
   // RemovedStop rows outlive the sheet and keep its old id, so the archive
   // finds them by tripSheetId the same way the live view does.
-  const [removedByTrip, realloc, removedCollectionsByTrip, decisions] = await Promise.all([
+  const [removedByTrip, realloc, removedCollectionsByTrip, rowFacts] = await Promise.all([
     loadRemovedStops(tenantId, rows.map((r) => r.tripSheetId)),
     loadReallocations(tenantId, rows.map((r) => r.tripSheetId)),
     loadRemovedCollections(tenantId, rows.map((r) => r.tripSheetId)),
@@ -1446,12 +1417,11 @@ export async function getCompletedTripSheets(
       }
     ),
     // Null on every trip archived before collections existed, which reads
-    // correctly as "this trip had none". The office's decision comes from the
-    // live row: it may be made after the trip closed.
+    // correctly as "this trip had none".
     collections: (Array.isArray(r.collections) ? (r.collections as unknown as ArchivedCollection[]) : []).map((c) => {
-      const row = c.collectionId ? decisions.get(c.collectionId) : undefined;
+      const row = c.collectionId ? rowFacts.get(c.collectionId) : undefined;
       return row
-        ? { ...c, creditReview: row.creditReview, creditReviewReason: row.creditReviewReason, creditReviewedBy: row.creditReviewedBy, signedIncludesSource: row.signedIncludesSource }
+        ? { ...c, signedIncludesSource: row.signedIncludesSource }
         : c;
     }),
     removedStops: removedByTrip.get(r.tripSheetId) ?? [],
@@ -1667,16 +1637,9 @@ interface RawCollection {
   signedByName: string | null;
   collectedAt: Date | null;
   driverId: string | null;
-  sheetStatus?: "MISSING" | "READY" | "NEEDS_REVIEW";
-  sheetIssues?: unknown;
   lines?: TripCollectionLine[];
   hasVariance?: boolean;
   failReason?: string | null;
-  sheetError?: string | null;
-  creditReview?: "APPROVED" | "REJECTED" | null;
-  creditReviewReason?: string | null;
-  creditReviewedBy?: string | null;
-  creditReviewedAt?: Date | null;
 }
 
 /**
@@ -1705,10 +1668,6 @@ function mapCollection(collection: RawCollection): TripCollection {
     signedByName: collection.signedByName,
     collectedAt: collection.collectedAt,
     driverId: collection.driverId,
-    sheetStatus: collection.sheetStatus,
-    sheetIssues: Array.isArray(collection.sheetIssues)
-      ? (collection.sheetIssues as TripCollection["sheetIssues"])
-      : null,
     lines: collection.lines?.map((l) => ({
       lineNo: l.lineNo,
       itemCode: l.itemCode,
@@ -1724,11 +1683,6 @@ function mapCollection(collection: RawCollection): TripCollection {
     })),
     hasVariance: collection.hasVariance,
     failReason: collection.failReason,
-    sheetError: collection.sheetError,
-    creditReview: collection.creditReview ?? null,
-    creditReviewReason: collection.creditReviewReason ?? null,
-    creditReviewedBy: collection.creditReviewedBy ?? null,
-    creditReviewedAt: collection.creditReviewedAt ?? null,
   };
 }
 
@@ -1813,22 +1767,15 @@ export interface CollectionRecord {
    */
   itemsListed: number | null;
   itemsCollected: number | null;
-  /** The office's decision on a CR that came back; null when none (yet). */
-  creditReview: "APPROVED" | "REJECTED" | null;
-  creditReviewReason: string | null;
-  /** The handling charge ticked with the decision (the sheet's boxes); optional. */
-  creditCharge: "CHARGED" | "NO_CHARGE" | "CUSTOMER_20" | null;
   /** The sheet lines with something to explain: the office's reason, what differed. */
   reasonLines: ReasonLine[];
   /** The invoice registry row it is credited against — its chain page. */
   invoiceId: string | null;
   /**
    * The Collection row behind this record — the live row, or the detached row
-   * an archived entry was frozen from. What an approval acts on: the decision
-   * is made on the Collections tab, before or after the trip closes.
+   * an archived entry was frozen from.
    */
   rowId: string | null;
-  creditReviewedBy: string | null;
   /** The day its trip ran (YYYY-MM-DD) and the trip sheet's file, for the filter bar. */
   tripDate: string | null;
   tripName: string | null;
@@ -1938,10 +1885,6 @@ export async function listCollections(
       hasVariance: true,
       emailStatus: true,
       emailError: true,
-      creditReview: true,
-      creditReviewReason: true,
-      creditReviewedBy: true,
-      creditCharge: true,
       invoiceId: true,
       tripSheetId: true,
       stop: { select: { customerName: true, stopNumber: true } },
@@ -1977,10 +1920,6 @@ export async function listCollections(
     ...lineTotals(c.lines),
     emailStatus: c.emailStatus,
     emailError: c.emailError,
-    creditReview: c.creditReview,
-    creditReviewReason: c.creditReviewReason,
-    creditReviewedBy: c.creditReviewedBy,
-    creditCharge: c.creditCharge,
     reasonLines: collectionReasonLines(c.lines),
     invoiceId: c.invoiceId,
     rowId: c.id,
@@ -2025,8 +1964,7 @@ export async function listCollections(
   if (query.report && archives.length >= ARCHIVE_READ_CAP) query.report.capped = true;
 
   // The rows outlive their trips (detached at completion), so an archived
-  // entry's invoice — and the office's decision, which may be made after the
-  // trip closed — are one lookup away through its collectionId.
+  // entry's invoice is one lookup away through its collectionId.
   const frozenFacts = await liveCollectionFacts(
     tenantId,
     archives.flatMap((a) =>
@@ -2094,10 +2032,6 @@ export async function listCollections(
         ...(() => {
           const row = c.collectionId ? frozenFacts.get(c.collectionId) : undefined;
           return {
-            creditReview: row ? row.creditReview : c.creditReview ?? null,
-            creditReviewReason: row ? row.creditReviewReason : c.creditReviewReason ?? null,
-            creditReviewedBy: row ? row.creditReviewedBy : c.creditReviewedBy ?? null,
-            creditCharge: row?.creditCharge ?? null,
             reasonLines: collectionReasonLines(row ? linesByCollection.get(c.collectionId!) ?? [] : []),
             invoiceId: row?.invoiceId ?? null,
             signedIncludesSource: row?.signedIncludesSource,

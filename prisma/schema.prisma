@@ -872,7 +872,9 @@ model Collection {
   /// The sheet's own header as read (collection no, invoice no, customer,
   /// date, account) — what the office compares against the trip sheet row.
   sheetHeader       Json?
-  /// TEXT (the PDF's text layer, by position) or AI (a scan read by Claude).
+  /// TEXT (the PDF's text layer, by position) or AI (a scan read by Claude);
+  /// DATA for a builder collection; RECEIPT for an Excel collection signed with
+  /// a Collection Receipt (its sheet is not its record — lib/collection-receipt.ts).
   sheetSource       String?
   sheetReadAt       DateTime?
   /// The document's last-modified time when it was read: a sheet re-saved by

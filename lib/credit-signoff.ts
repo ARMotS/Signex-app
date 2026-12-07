@@ -2,16 +2,17 @@
  * Signing a credit note off, filing it, and rejecting one.
  *
  *   1. Sign: the dispatcher's own office login, their typed name and drawn
- *      signature, and — if the check found anything — a reason it is fine to
- *      sign anyway. One sign-off, no second approver (the client's decision).
- *      The record is written first, in one transaction with what the note pays
- *      for (CreditNoteAllocation), conditional on the note still being live:
- *      two dispatchers signing at once, one wins.
+ *      signature, and — if the note's own check found anything — a reason it
+ *      is fine to sign anyway. Any invoice can be signed against: the warnings
+ *      about its delivery and collections (lib/credit-warnings.ts) never block
+ *      and need no reason, and whatever applied is frozen on the note
+ *      (acknowledgedIssues). One sign-off, no second approver (the client's
+ *      decision). Conditional on the note still being live: two dispatchers
+ *      signing at once, one wins.
  *   2. File: the note with a SIGN-OFF page appended goes to Signed/ as
  *      CN{creditNo}_INV{invoiceNo}_COL{collectionNo}.pdf; then the unsigned
  *      original is removed from Originals/ (only when the signed copy really
- *      contains its pages); then each collection's signed receipt gets a
- *      CREDIT NOTE REFERENCE page. Each part is recorded as it completes, so a
+ *      contains its pages). Each part is recorded as it completes, so a
  *      retry does only what is left. Nothing here can undo a signature — a
  *      failure is a filingError for the office, retried on the next look.
  *   3. Email: once the signed copy is filed, the customer is sent it
@@ -25,16 +26,16 @@
 import { Prisma, type CreditNoteStatus } from "@prisma/client";
 import { scopedPrisma } from "./db-scoped";
 import { fileAway, reassessCreditNote, syncCreditsFolder } from "./credit-intake";
-import { signBlocker, type CreditIssue } from "./credit-note";
+import { collectionsAsAtSigning, type CreditIssue } from "./credit-note";
+export { collectionsAsAtSigning } from "./credit-note";
+import { issuesNeedingReason, sameChainWarnings } from "./credit-warnings";
 import {
-  appendCreditReference,
   buildSignedCreditNotePdf,
   signedCreditFilename,
   validateSignOff,
   type SignOffInput,
 } from "./credit-signoff-pdf";
 import { deleteFileById, downloadFileById, uploadSignedCreditNote } from "./microsoft-graph";
-import { readSignedCollectionDocument, saveSignedCollection } from "./collections";
 import { logAudit } from "./audit";
 import { sendCreditNoteEmail, type CreditEmailResult } from "./credit-note-email";
 import { after } from "next/server";
@@ -50,12 +51,20 @@ export type SignResult =
       email: CreditEmailResult | null;
     }
   | { outcome: "not_found" | "closed" }
-  | { outcome: "invalid"; error: string; issues?: CreditIssue[] };
+  | { outcome: "invalid"; error: string; issues?: CreditIssue[] }
+  /** The invoice warnings changed since the sign screen loaded: show them first. */
+  | { outcome: "warnings_changed"; issues: CreditIssue[] };
 
 export async function signCreditNote(
   tenantId: string,
   creditNoteId: string,
-  input: SignOffInput,
+  input: SignOffInput & {
+    /**
+     * The invoice warnings the sign screen showed (their messages). Absent
+     * from a screen on the previous bundle, which is then not checked.
+     */
+    shownWarnings?: unknown;
+  },
   by: { name: string; userId: string }
 ): Promise<SignResult> {
   const db = scopedPrisma(tenantId);
@@ -73,63 +82,35 @@ export async function signCreditNote(
   // moment — and the issues printed on the sign-off page are these.
   const evaluation = await reassessCreditNote(tenantId, creditNoteId);
   if (!evaluation) return { outcome: "closed" };
-  // Not an issue a reason can sign past: the note follows from the office's
-  // approval of the collection, and a rejected collection is never credited.
-  const blocker = signBlocker(evaluation.issues);
-  if (blocker) {
-    return {
-      outcome: "invalid",
-      error:
-        blocker.code === "COLLECTION_REJECTED"
-          ? `${blocker.message} A credit note for it is not signed — reject the note.`
-          : `${blocker.message} The note can be signed once it is approved.`,
-      issues: evaluation.issues,
-    };
-  }
-  const check = validateSignOff(input, evaluation.issues.length);
+  // Only the note's own issues need a reason; the invoice warnings are
+  // recorded with them, never in the way.
+  const check = validateSignOff(input, issuesNeedingReason(evaluation.issues).length);
   if (!check.ok) return { outcome: "invalid", error: check.error, issues: evaluation.issues };
-
-  const allocated = evaluation.matches.flatMap((m) => m.allocations.map((a) => ({ lineNo: m.lineNo, ...a })));
-  const collectionLines = allocated.length
-    ? await db.collectionLine.findMany({
-        where: { id: { in: allocated.map((a) => a.collectionLineId) } },
-        select: { id: true, collectionId: true, itemCode: true },
-      })
-    : [];
-  const lineOf = new Map(collectionLines.map((l) => [l.id, l]));
+  if (
+    Array.isArray(input.shownWarnings) &&
+    !sameChainWarnings(input.shownWarnings.map((m) => String(m)), evaluation.issues)
+  ) {
+    return { outcome: "warnings_changed", issues: evaluation.issues };
+  }
 
   const signedAt = new Date();
-  const signed = await db.$transaction(async (tx) => {
-    const res = await tx.creditNote.updateMany({
-      where: { id: creditNoteId, status: { in: LIVE } },
-      data: {
-        status: "SIGNED",
-        signedByName: check.signedByName,
-        signedByLogin: by.name,
-        signedByUserId: by.userId,
-        signedAt,
-        signature: String(input.signatureImage),
-        acknowledgedIssues: evaluation.issues as unknown as Prisma.InputJsonValue,
-        acknowledgement: check.acknowledgement,
-        issues: evaluation.issues as unknown as Prisma.InputJsonValue,
-      },
-    });
-    if (res.count === 0) return false; // signed or rejected by someone else just now
-    const rows = allocated
-      .filter((a) => lineOf.has(a.collectionLineId))
-      .map((a) => ({
-        creditNoteId,
-        lineNo: a.lineNo,
-        collectionId: lineOf.get(a.collectionLineId)!.collectionId,
-        collectionLineId: a.collectionLineId,
-        collectionNo: a.collectionNo,
-        itemCode: lineOf.get(a.collectionLineId)!.itemCode,
-        qty: a.qty,
-      }));
-    if (rows.length > 0) await tx.creditNoteAllocation.createMany({ data: rows });
-    return true;
+  const res = await db.creditNote.updateMany({
+    where: { id: creditNoteId, status: { in: LIVE } },
+    data: {
+      status: "SIGNED",
+      signedByName: check.signedByName,
+      signedByLogin: by.name,
+      signedByUserId: by.userId,
+      signedAt,
+      signature: String(input.signatureImage),
+      // Every issue the dispatcher was shown, the invoice warnings included:
+      // what was true about the invoice at the moment of signing.
+      acknowledgedIssues: evaluation.issues as unknown as Prisma.InputJsonValue,
+      acknowledgement: check.acknowledgement,
+      issues: evaluation.issues as unknown as Prisma.InputJsonValue,
+    },
   });
-  if (!signed) return { outcome: "closed" };
+  if (res.count === 0) return { outcome: "closed" }; // signed or rejected by someone else just now
 
   await logAudit({
     action: "SIGN",
@@ -174,21 +155,14 @@ export interface FilingResult {
 }
 
 /**
- * Do whatever filing is left for a signed note: the signed copy, removing the
- * original, the reference page on each collection receipt. Safe to run again.
+ * Do whatever filing is left for a signed note: the signed copy, then removing
+ * the original. Safe to run again.
  */
 export async function fileSignedCreditNote(tenantId: string, creditNoteId: string): Promise<FilingResult> {
   const db = scopedPrisma(tenantId);
   const note = await db.creditNote.findFirst({
     where: { id: creditNoteId },
-    include: {
-      lines: { orderBy: { lineNo: "asc" } },
-      allocations: true,
-      collections: {
-        where: { source: { in: ["AUTO", "MANUAL"] } },
-        include: { collection: { select: { id: true, collectionNo: true, status: true, collectedAt: true, signedFilePath: true } } },
-      },
-    },
+    include: { lines: { orderBy: { lineNo: "asc" } } },
   });
   if (!note || note.status !== "SIGNED" || !note.signedAt || !note.creditNo) {
     return { done: false, error: "Not a signed credit note", signedCopyFiledNow: false };
@@ -202,6 +176,27 @@ export async function fileSignedCreditNote(tenantId: string, creditNoteId: strin
   let includesSource = note.signedIncludesSource;
   let signedCopyFiledNow = false;
   if (!signedFileId) {
+    // The credit returns against the invoice, for the page and the file name —
+    // information only: a note is never linked to a collection. As at signing.
+    const atInvoice =
+      note.invoiceNoNormalized || note.invoiceId
+        ? await db.collection.findMany({
+            where: {
+              type: "CREDIT_RETURN",
+              OR: [
+                ...(note.invoiceNoNormalized ? [{ invoiceNoNormalized: note.invoiceNoNormalized }] : []),
+                ...(note.invoiceId ? [{ invoiceId: note.invoiceId }] : []),
+              ],
+            },
+            select: { collectionNo: true, status: true, collectedAt: true, createdAt: true, updatedAt: true },
+            orderBy: { createdAt: "asc" },
+          })
+        : [];
+    const collections = collectionsAsAtSigning(atInvoice, note.signedAt).map((c) => ({
+      collectionNo: c.collectionNo,
+      status: c.status,
+      collectedAt: c.collectedAt,
+    }));
     if (!note.signature) {
       errors.push("The signature is no longer held, so the signed copy cannot be built");
     } else {
@@ -223,15 +218,8 @@ export async function fileSignedCreditNote(tenantId: string, creditNoteId: strin
               productCode: l.productCode,
               description: l.description,
               qty: Number(l.qty),
-              allocations: note.allocations
-                .filter((a) => a.lineNo === l.lineNo)
-                .map((a) => ({ collectionNo: a.collectionNo, qty: Number(a.qty) })),
             })),
-            collections: note.collections.map((l) => ({
-              collectionNo: l.collection.collectionNo,
-              status: l.collection.status,
-              collectedAt: l.collection.collectedAt,
-            })),
+            collections,
             acknowledged: ((note.acknowledgedIssues as unknown as CreditIssue[] | null) ?? []).map((i) => ({ message: i.message })),
             acknowledgement: note.acknowledgement,
             signedByName: note.signedByName ?? "",
@@ -243,7 +231,7 @@ export async function fileSignedCreditNote(tenantId: string, creditNoteId: strin
         const filename = signedCreditFilename(
           note.creditNo,
           note.invoiceNo,
-          note.collections.map((l) => l.collection.collectionNo)
+          collections.filter((col) => col.status === "COLLECTED" || col.status === "PARTIAL").map((col) => col.collectionNo)
         );
         const item = await uploadSignedCreditNote(tenantId, filename, pdf);
         signedFileId = item.id;
@@ -271,32 +259,6 @@ export async function fileSignedCreditNote(tenantId: string, creditNoteId: strin
       } catch (err) {
         say("Removing the original from Originals/", err);
       }
-    }
-  }
-
-  // 3. The reference page on each collection's signed receipt.
-  for (const link of note.collections) {
-    if (link.receiptStampedAt || !link.collection.signedFilePath) continue;
-    try {
-      const receipt = await readSignedCollectionDocument(tenantId, link.collection.signedFilePath);
-      if (!receipt) throw new Error(`${link.collection.signedFilePath} was not found in Collections/Signed`);
-      const credited = note.allocations.filter((a) => a.collectionId === link.collection.id);
-      const stamped = await appendCreditReference(receipt, {
-        creditNo: note.creditNo,
-        creditDate: note.creditDate,
-        invoiceNo: note.invoiceNo,
-        total: num(note.total),
-        lines: credited.map((a) => {
-          const line = note.lines.find((l) => l.lineNo === a.lineNo);
-          return { productCode: a.itemCode ?? line?.productCode ?? null, description: line?.description ?? "", qty: Number(a.qty) };
-        }),
-        signedByName: note.signedByName ?? "",
-        signedAt: note.signedAt,
-      });
-      await saveSignedCollection(tenantId, link.collection.signedFilePath, stamped);
-      await db.creditNoteCollection.update({ where: { id: link.id }, data: { receiptStampedAt: new Date() } });
-    } catch (err) {
-      say(`Adding the credit reference to collection ${link.collection.collectionNo}'s receipt`, err);
     }
   }
 

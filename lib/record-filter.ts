@@ -62,6 +62,20 @@ const PRESETS: DatePreset[] = ["today", "week", "month", "30d"];
 const SORTS: SortKey[] = ["date_desc", "date_asc", "customer", "number", "status"];
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
 
+/**
+ * Status pills that no longer exist (credit approval and partial credit were
+ * retired, 2026-12-07). Saved filters and shared links still carry them; kept,
+ * they would show an empty list with nothing to explain it.
+ */
+export const RETIRED_STATUSES: ReadonlySet<string> = new Set([
+  "AWAITING_APPROVAL",
+  "CREDIT_APPROVED",
+  "CREDIT_REJECTED",
+  "PARTIALLY_CREDITED",
+  "COLLECTION_NOT_APPROVED",
+  "COLLECTION_REJECTED",
+]);
+
 /** The state from a URL query string; anything malformed is left at its default. */
 export function parseFilterState(params: URLSearchParams): FilterState {
   const day = (k: string) => {
@@ -78,7 +92,11 @@ export function parseFilterState(params: URLSearchParams): FilterState {
     preset: PRESETS.includes(preset) ? preset : "",
     tripFrom: day("tripFrom"),
     tripTo: day("tripTo"),
-    status: (params.get("status") ?? "").split(",").map((s) => s.trim()).filter(Boolean).slice(0, 10),
+    status: (params.get("status") ?? "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter((s) => s && !RETIRED_STATUSES.has(s))
+      .slice(0, 10),
     type: text("type", 40),
     customer: text("customer"),
     driver: text("driver"),
@@ -187,7 +205,7 @@ export interface FilterAccessors<T> {
   status: (row: T) => string;
   /**
    * States a row is in beside its status, offered as status pills too — e.g.
-   * a collection AWAITING_APPROVAL. A row matches a pill by status OR tag.
+   * a row that is both open and overdue. A row matches a pill by status OR tag.
    */
   tags?: (row: T) => string[];
   type?: (row: T) => string;

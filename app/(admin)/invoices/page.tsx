@@ -44,7 +44,6 @@ const CHAIN_TONE: Record<string, "idle" | "green" | "amber" | "violet" | "red" |
   DELIVERED: "green",
   COLLECTION_PENDING: "amber",
   AWAITING_CREDIT: "violet",
-  PARTIALLY_CREDITED: "amber",
   FULLY_CREDITED: "blue",
   EXCEPTION: "red",
 };
@@ -54,8 +53,7 @@ const CHAIN_OPTIONS = [
   { value: "DELIVERED", label: "Delivered" },
   { value: "COLLECTION_PENDING", label: "Collection pending" },
   { value: "AWAITING_CREDIT", label: "Awaiting credit" },
-  { value: "PARTIALLY_CREDITED", label: "Partially credited" },
-  { value: "FULLY_CREDITED", label: "Fully credited" },
+  { value: "FULLY_CREDITED", label: "Credited" },
   { value: "EXCEPTION", label: "Exception" },
 ];
 

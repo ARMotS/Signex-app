@@ -7,6 +7,7 @@ import { looksLikePdf, MAX_INVOICE_UPLOAD_BYTES, sanitizeInvoiceFilename } from 
 import { uploadCreditNote } from "@/lib/credit-intake";
 import { scheduleCreditsWork } from "@/lib/credit-signoff";
 import type { CreditIssue } from "@/lib/credit-note";
+import { isChainWarning } from "@/lib/credit-warnings";
 import { readInvoiceNoPattern } from "@/lib/config";
 import { normalizeInvoiceNo } from "@/lib/invoice-number";
 import { parseTzOffset } from "@/lib/day-window";
@@ -58,15 +59,11 @@ const LIST_SELECT = {
   emailStatus: true,
   emailError: true,
   createdAt: true,
-  collections: {
-    where: { source: { in: ["AUTO", "MANUAL"] } },
-    select: { collection: { select: { collectionNo: true } } },
-  },
 } satisfies Prisma.CreditNoteSelect;
 
-type NoteWithLinks = Prisma.CreditNoteGetPayload<{ select: typeof LIST_SELECT }>;
+type ListedNote = Prisma.CreditNoteGetPayload<{ select: typeof LIST_SELECT }>;
 
-function toRow(n: NoteWithLinks) {
+function toRow(n: ListedNote) {
   const issues = (n.issues as unknown as CreditIssue[] | null) ?? [];
   return {
     id: n.id,
@@ -80,9 +77,10 @@ function toRow(n: NoteWithLinks) {
     status: n.status,
     reviewCount: issues.filter((i) => i.level === "review").length,
     warningCount: issues.filter((i) => i.level === "warning").length,
-    awaitingApproval: issues.some((i) => i.code === "COLLECTION_NOT_APPROVED"),
-    collectionRejected: issues.some((i) => i.code === "COLLECTION_REJECTED"),
-    collectionNos: n.collections.map((c) => c.collection.collectionNo),
+    // What Signex knows about the invoice — shown on the row, never blocking.
+    chainWarnings: issues.filter(isChainWarning).map((i) => ({ code: i.code, message: i.message })),
+    // A page on the previous bundle reads these; a note links to no collection.
+    collectionNos: [] as string[],
     sourceFilename: n.sourceFilename,
     sourceFolder: n.sourceFolder,
     fileError: n.fileError,
@@ -102,7 +100,7 @@ type Row = ReturnType<typeof toRow>;
 /** Notes read per list request; a date range reaches past it. */
 const NOTE_READ_CAP = 2000;
 
-const CSV_HEADERS = ["Credit No", "Credit date", "Invoice No", "Customer", "Account", "Total", "Status", "Review issues", "Warnings", "Collections", "Signed by", "Signed at", "File"];
+const CSV_HEADERS = ["Credit No", "Credit date", "Invoice No", "Customer", "Account", "Total", "Status", "Review issues", "Warnings", "Invoice warnings", "Signed by", "Signed at", "File"];
 
 export const GET = withAuth(async (request: NextRequest) => {
   const ctx = await getScope();
@@ -143,7 +141,6 @@ export const GET = withAuth(async (request: NextRequest) => {
         r.customerName,
         r.accountNo,
         r.sourceFilename,
-        ...r.collectionNos,
       ],
       date: (r) => r.creditDate ?? r.receivedAt,
       status: (r) => r.status,
@@ -166,7 +163,7 @@ export const GET = withAuth(async (request: NextRequest) => {
         rows.map((r) => [
           r.creditNo, r.creditDate, r.invoiceNo, r.customerName, r.accountNo,
           r.total === null ? "" : r.total.toFixed(2), r.status, r.reviewCount, r.warningCount,
-          r.collectionNos.join(" "), r.signedByName, r.signedAt, r.sourceFilename,
+          r.chainWarnings.map((w) => w.message).join(" | "), r.signedByName, r.signedAt, r.sourceFilename,
         ])
       );
       return new NextResponse(csv, {

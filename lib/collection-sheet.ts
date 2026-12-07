@@ -33,9 +33,6 @@ import {
   textBeside,
   type TextItem,
 } from "./invoice-header";
-import { normalizeInvoiceNo, type InvoiceNoPattern } from "./invoice-number";
-import { sameCollectionNumber } from "./collections";
-import { customerMismatch } from "./invoice-registry";
 
 export interface SheetLine {
   lineNo: number;
@@ -462,107 +459,4 @@ export async function readCollectionSheet(
     throw new Error("No lines could be read, and ANTHROPIC_API_KEY is not set for the scanned-sheet fallback");
   }
   return { sheet: await readSheetWithClaude(pdf), source: "AI" };
-}
-
-// ─── Checking it against the trip sheet row ───────────────────────────────
-
-export interface SheetIssue {
-  code: string;
-  /** "review" puts the sheet in NEEDS_REVIEW; "warning" is shown but READY. */
-  level: "review" | "warning";
-  message: string;
-}
-
-export interface SheetExpectation {
-  collectionNo: string;
-  /** The trip sheet row's invoice, normalized; null for an ad hoc collection. */
-  invoiceNoNormalized: string | null;
-  customerName: string | null;
-  /** The trip sheet marked this collection a non-credit uplift. */
-  isUplift: boolean;
-}
-
-export interface SheetAssessment {
-  status: "READY" | "NEEDS_REVIEW";
-  issues: SheetIssue[];
-  /** Every line's type: an uplift unless an invoice stands behind it. */
-  lineType: "CREDIT_RETURN" | "NON_CREDIT_UPLIFT";
-}
-
-/**
- * Compare what the sheet says with what the trip sheet row says.
- *
- * No line total is compared with NOP: NOP counts BOXES, the lines count items
- * (four items in one box is not a mismatch).
- *
- * A sheet that names no invoice — and a row the trip sheet marks as an uplift
- * — is crates, parcels or documents: its lines are non-credit uplifts and are
- * never checked against an invoice.
- */
-export function assessSheet(
-  sheet: ParsedSheet,
-  expected: SheetExpectation,
-  source: "TEXT" | "AI",
-  pattern: InvoiceNoPattern = null
-): SheetAssessment {
-  const issues: SheetIssue[] = [];
-  const sheetInvoice = sheet.invoiceNo ? normalizeInvoiceNo(sheet.invoiceNo, pattern) || null : null;
-  const lineType =
-    !expected.isUplift && (sheetInvoice || expected.invoiceNoNormalized) ? "CREDIT_RETURN" : "NON_CREDIT_UPLIFT";
-
-  if (sheet.lines.length === 0) {
-    issues.push({ code: "NO_LINES", level: "review", message: "No lines could be read from the sheet." });
-  }
-
-  if (!sheet.collectionNo) {
-    issues.push({
-      code: "COLLECTION_NO_UNREAD",
-      level: "review",
-      message: `The sheet's collection number could not be read; the trip sheet row says ${expected.collectionNo}.`,
-    });
-  } else if (!sameCollectionNumber(sheet.collectionNo, expected.collectionNo)) {
-    issues.push({
-      code: "COLLECTION_NO_MISMATCH",
-      level: "review",
-      message: `The sheet is collection ${sheet.collectionNo}; the trip sheet row is ${expected.collectionNo}.`,
-    });
-  }
-
-  if (lineType === "CREDIT_RETURN") {
-    if (sheetInvoice && expected.invoiceNoNormalized && sheetInvoice !== expected.invoiceNoNormalized) {
-      issues.push({
-        code: "INVOICE_MISMATCH",
-        level: "review",
-        message: `The sheet is against invoice ${sheet.invoiceNo}; the trip sheet row names a different invoice.`,
-      });
-    } else if (sheetInvoice && !expected.invoiceNoNormalized) {
-      issues.push({
-        code: "INVOICE_ONLY_ON_SHEET",
-        level: "warning",
-        message: `The sheet is against invoice ${sheet.invoiceNo}, but the trip sheet row names no invoice.`,
-      });
-    }
-  }
-
-  if (customerMismatch(expected.customerName, sheet.customerName, null)) {
-    issues.push({
-      code: "CUSTOMER_MISMATCH",
-      level: "warning",
-      message: `The sheet is for ${sheet.customerName}; the trip sheet says ${expected.customerName}.`,
-    });
-  }
-
-  if (source === "AI") {
-    issues.push({
-      code: "READ_FROM_SCAN",
-      level: "warning",
-      message: "Read from a scan — check the lines against the sheet.",
-    });
-  }
-
-  return {
-    status: issues.some((i) => i.level === "review") ? "NEEDS_REVIEW" : "READY",
-    issues,
-    lineType,
-  };
 }

@@ -202,7 +202,7 @@ export async function buildInvoicesTopic(tenantId: string): Promise<InvoicesTopi
   const shown = ready
     ? [account!.invoiceFolderItemId, account!.invoiceSignedFolderId].filter((id): id is string => !!id)
     : [];
-  const [files, invoices, readRows, collections, collectionLines, collectionStates, credits, creditStates, creditLinks, courierLines, courierStates] = await Promise.all([
+  const [files, invoices, readRows, collections, collectionLines, collectionStates, credits, creditStates, courierLines, courierStates] = await Promise.all([
     // Index rows change only when OneDrive (or Signex's own write) changed a file.
     shown.length
       ? db.invoiceFolderFile.aggregate({ where: { parentId: { in: shown } }, _max: { updatedAt: true }, _count: true })
@@ -223,17 +223,15 @@ export async function buildInvoicesTopic(tenantId: string): Promise<InvoicesTopi
     db.collection.aggregate({
       _count: { _all: true, invoiceId: true },
       _sum: { collectedQty: true },
-      _max: { collectedAt: true, creditReviewedAt: true },
+      _max: { collectedAt: true },
     }),
     db.collectionLine.aggregate({ _count: true, _sum: { qtyCollected: true } }),
-    db.collection.groupBy({ by: ["status", "creditReview"], _count: true }),
+    db.collection.groupBy({ by: ["status"], _count: true }),
     db.creditNote.aggregate({
       _count: { _all: true, invoiceId: true },
       _max: { signedAt: true, rejectedAt: true, createdAt: true },
     }),
     db.creditNote.groupBy({ by: ["status"], _count: true }),
-    // Which collections a note credits (AUTO / MANUAL / EXCLUDED) sets the chain too.
-    db.creditNoteCollection.groupBy({ by: ["source"], _count: true }),
     db.courierTripSheetInvoice.aggregate({ _count: true, _max: { createdAt: true } }),
     db.courierTripSheet.groupBy({ by: ["status"], _count: true }),
   ]);
@@ -245,12 +243,11 @@ export async function buildInvoicesTopic(tenantId: string): Promise<InvoicesTopi
     `${t(files._max.updatedAt)}.${files._count}`,
     counts(invoices._count),
     `${t(readRows._max.updatedAt)}.${readRows._count}`,
-    `${counts(collections._count)}.${collections._sum.collectedQty ?? 0}.${t(collections._max.collectedAt)}.${t(collections._max.creditReviewedAt)}`,
+    `${counts(collections._count)}.${collections._sum.collectedQty ?? 0}.${t(collections._max.collectedAt)}`,
     `${collectionLines._count}.${collectionLines._sum.qtyCollected ?? 0}`,
-    groups(collectionStates, (r: { status: string; creditReview: string | null }) => `${r.status}/${r.creditReview ?? ""}`),
+    groups(collectionStates, (r: { status: string }) => r.status),
     `${counts(credits._count)}.${t(credits._max.signedAt)}.${t(credits._max.rejectedAt)}.${t(credits._max.createdAt)}`,
     groups(creditStates, (r: { status: string }) => r.status),
-    groups(creditLinks, (r: { source: string }) => r.source),
     `${courierLines._count}.${t(courierLines._max.createdAt)}`,
     groups(courierStates, (r: { status: string }) => r.status),
     // The first pass completing switches the tab from the folder listing to the index.

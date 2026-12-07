@@ -2,7 +2,6 @@ import { describe, it, expect } from "vitest";
 import { PDFDocument } from "pdf-lib";
 import { extractPageItems } from "@/lib/invoice-header";
 import {
-  appendCreditReference,
   buildSignedCreditNotePdf,
   signedCreditFilename,
   validateSignOff,
@@ -27,7 +26,7 @@ describe("validateSignOff", () => {
     });
   });
 
-  it("needs a reason whenever the check found anything", () => {
+  it("needs a reason whenever the check found anything the caller counts", () => {
     expect(validateSignOff({ signedByName: "Thabo", signatureImage: SIGNATURE }, 2)).toMatchObject({ ok: false });
     expect(validateSignOff({ signedByName: "Thabo", signatureImage: SIGNATURE, acknowledgement: "ok" }, 2)).toMatchObject({ ok: false });
     expect(
@@ -57,7 +56,7 @@ const pageData = (over: Partial<SignOffPageData> = {}): SignOffPageData => ({
   vatAmount: 108,
   total: 828,
   lines: [
-    { lineNo: 1, productCode: "618ABG", description: "BATT BM-618B41LB1 41AH 360CCA", qty: 1, allocations: [{ collectionNo: "1797", qty: 1 }] },
+    { lineNo: 1, productCode: "618ABG", description: "BATT BM-618B41LB1 41AH 360CCA", qty: 1 },
   ],
   collections: [{ collectionNo: "1797", status: "COLLECTED", collectedAt: new Date("2026-10-15T09:00:00Z") }],
   acknowledged: [],
@@ -85,7 +84,9 @@ describe("the signed copy", () => {
     expect(last).toContain("407712");
     expect(last).toContain("Thabo Mokoena");
     expect(last).toContain("Dispatch JHB");
-    expect(last).toContain("1 on 1797");
+    // The invoice's collections, for reference only.
+    expect(last).toContain("COLLECTIONS ON THE INVOICE");
+    expect(last).toContain("1797");
   });
 
   it("prints what was accepted and why", async () => {
@@ -117,29 +118,44 @@ describe("the signed copy", () => {
       productCode: `P${i}`,
       description: `PART ${i} WITH A LONGER DESCRIPTION THAN USUAL`,
       qty: 1,
-      allocations: [],
     }));
     const { pdf } = await buildSignedCreditNotePdf(await creditNotePdf(), pageData({ lines }), signatureBytes());
     expect((await PDFDocument.load(pdf)).getPageCount()).toBeGreaterThan(2);
   });
 });
 
-describe("the collection receipt's credit reference", () => {
-  it("is appended as a page of its own", async () => {
-    const receipt = await creditNotePdf(); // any PDF stands in for a receipt
-    const stamped = await appendCreditReference(receipt, {
-      creditNo: "407712",
-      creditDate: new Date("2026-10-16T00:00:00Z"),
-      invoiceNo: "384281",
-      total: 828,
-      lines: [{ productCode: "618ABG", description: "BATT BM-618B41LB1", qty: 1 }],
-      signedByName: "Thabo Mokoena",
-      signedAt: new Date("2026-10-18T10:30:00Z"),
-    });
-    const pages = (await PDFDocument.load(stamped)).getPageCount();
-    expect(pages).toBe((await PDFDocument.load(receipt)).getPageCount() + 1);
-    const last = await textOf(stamped, pages - 1);
-    expect(last).toContain("CREDIT NOTE REFERENCE");
-    expect(last).toContain("618ABG");
+describe("signing against any invoice", () => {
+  it("lists 'None recorded' when the invoice never had a collection, and still signs", async () => {
+    const { pdf } = await buildSignedCreditNotePdf(
+      await creditNotePdf(),
+      pageData({
+        collections: [],
+        acknowledged: [{ message: "No collection has been recorded against invoice 384281." }],
+      }),
+      signatureBytes()
+    );
+    const last = await textOf(pdf, (await PDFDocument.load(pdf)).getPageCount() - 1);
+    expect(last).toContain("None recorded");
+    expect(last).toContain("No collection has been recorded against invoice 384281.");
+  });
+});
+
+describe("the signed copy's collections, as at signing", () => {
+  it("leaves out a collection booked after signing and reads one collected since as pending", async () => {
+    const { collectionsAsAtSigning } = await import("@/lib/credit-signoff");
+    const signedAt = new Date("2026-12-07T10:00:00Z");
+    const before = new Date("2026-12-06T10:00:00Z");
+    const after = new Date("2026-12-08T10:00:00Z");
+    const rows = [
+      { collectionNo: "C1", status: "COLLECTED", collectedAt: before, createdAt: before, updatedAt: after },
+      { collectionNo: "C2", status: "COLLECTED", collectedAt: after, createdAt: before, updatedAt: after },
+      { collectionNo: "C3", status: "PENDING", collectedAt: null, createdAt: after, updatedAt: after },
+      { collectionNo: "C4", status: "PENDING", collectedAt: null, createdAt: before, updatedAt: after },
+    ];
+    expect(collectionsAsAtSigning(rows, signedAt).map((c) => [c.collectionNo, c.status, c.collectedAt])).toEqual([
+      ["C1", "COLLECTED", before],
+      ["C2", "PENDING", null],
+      ["C4", "PENDING", null],
+    ]);
   });
 });

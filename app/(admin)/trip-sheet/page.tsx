@@ -13,7 +13,7 @@ import RemoveCollectionButton from "@/components/admin/RemoveCollectionButton";
 import LiveTripEdit from "@/components/admin/LiveTripEdit";
 import type { OfficeEdit } from "@/lib/trip-edit-rules";
 import { DocChip, StatusBadge, TripSourceBadge, collectionKind, collectionTone, invoiceTone } from "@/components/ui/Chips";
-import { awaitingCreditReview, creditReviewRequired, officeSheetDiscarded } from "@/lib/collection-confirm";
+import { officeSheetDiscarded } from "@/lib/collection-confirm";
 import MappingWizard from "@/components/admin/import-mapping/MappingWizard";
 import ReadWithBar from "@/components/admin/import-mapping/ReadWithBar";
 import type { TemplateRef, TemplateSummary } from "@/components/admin/import-mapping/types";
@@ -106,13 +106,6 @@ interface TripCollection {
   collectionSource?: "PDF" | "DATA";
   signedFilePath?: string | null;
   signedIncludesSource?: boolean;
-  /** The office's decision on a CR that came back (lib/collection-confirm.ts). */
-  creditReview?: "APPROVED" | "REJECTED" | null;
-  creditReviewReason?: string | null;
-  creditReviewedBy?: string | null;
-  sheetStatus?: SheetCollection["sheetStatus"];
-  sheetIssues?: SheetCollection["sheetIssues"];
-  sheetError?: SheetCollection["sheetError"];
   lines?: SheetCollection["lines"];
   hasVariance?: boolean;
 }
@@ -136,9 +129,6 @@ interface ArchivedCollection {
   signedFileId: string | null;
   signedFilePath: string | null;
   signedIncludesSource?: boolean;
-  /** The office's decision, frozen at completion. Absent before approvals. */
-  creditReview?: "APPROVED" | "REJECTED" | null;
-  creditReviewReason?: string | null;
 }
 
 const COLLECTION_STATUS_LABEL: Record<string, string> = {
@@ -342,16 +332,13 @@ const canMoveStop = (s: TripStop) =>
 
 /** Every delivery signed (collections are checked by the server on Complete). */
 // The same rule the server enforces in completeTripSheet: every delivery
-// signed, every collection given an outcome, AND every credit return that came
-// back approved or rejected by the office. Checking deliveries alone let a
+// signed and every collection given an outcome. Checking deliveries alone let a
 // collection-only trip show a full bar and a Complete button the server refused.
 const tripCompletable = (t: TripSheet) =>
   (t.stops.length > 0 ||
     (t.removedStops?.length ?? 0) > 0 ||
     (t.reallocatedOut?.length ?? 0) > 0) &&
   t.stops.every(deliveryDone) &&
-  // A credit return awaiting the office's approval does not hold the trip
-  // open — that decision is made on the Collections tab.
   t.stops.every((s) => (s.collections ?? []).every((c) => c.status !== "PENDING"));
 
 function unsentEmails(stops: TripStop[]) {
@@ -3381,7 +3368,6 @@ export default function TripSheetPage() {
               const collectionExceptions = tripCollections.filter((c) =>
                 COLLECTION_EXCEPTIONS.has(c.status)
               ).length;
-              const awaitingApproval = tripCollections.filter(awaitingCreditReview).length;
               const isExpanded = expandedTrip === trip.id;
               // How much of this sheet the query actually hit. A sheet can be
               // in the list on the strength of one stop out of forty, and the
@@ -3444,19 +3430,6 @@ export default function TripSheetPage() {
                           >
                             {collectionsDone}/{tripCollections.length} collected
                           </StatusBadge>
-                        )}
-                        {/* Decided on the Collections tab; it does not hold
-                            the trip open. One link there, filtered to this run. */}
-                        {awaitingApproval > 0 && (
-                          <Link
-                            href={`/collections?status=AWAITING_APPROVAL&trip=${encodeURIComponent(trip.id)}`}
-                            onClick={(e) => e.stopPropagation()}
-                            className="act act-amber"
-                            title="Credit returns that came back — approve or reject them on the Collections tab"
-                          >
-                            {awaitingApproval} awaiting approval
-                            <span aria-hidden="true">→</span>
-                          </Link>
                         )}
                         {collectionExceptions > 0 && (
                           <StatusBadge
@@ -3794,20 +3767,6 @@ export default function TripSheetPage() {
                                         {COLLECTION_STATUS_LABEL[c.status] ?? c.status}
                                       </StatusBadge>
                                       {c.hasVariance && <StatusBadge tone="amber">Not as listed</StatusBadge>}
-                                      {/* The office's decision — made on the Collections tab. */}
-                                      {creditReviewRequired(c) &&
-                                        (c.creditReview ? (
-                                          <StatusBadge
-                                            tone={c.creditReview === "APPROVED" ? "green" : "red"}
-                                            title={c.creditReviewReason ?? undefined}
-                                          >
-                                            {c.creditReview === "APPROVED" ? "Approved for credit" : "Rejected for credit"}
-                                          </StatusBadge>
-                                        ) : (
-                                          <StatusBadge tone="amber" title="Approve or reject it on the Collections tab">
-                                            Awaiting approval
-                                          </StatusBadge>
-                                        ))}
                                       {quantity && <span className="font-mono text-ink-muted">{quantity}</span>}
                                       {c.originalInvoiceNo && (
                                         <span className="inline-flex items-center gap-1.5 text-ink-muted">
@@ -3821,13 +3780,10 @@ export default function TripSheetPage() {
 
                                     {/* The paperwork, and the office's actions. */}
                                     <div className="mt-2 flex items-center gap-2 flex-wrap">
-                                      {/* The office's sheet: read into lines, or
-                                          missing, or needing a look. Once the
-                                          collection is settled, "No sheet" is
-                                          no longer something to act on. */}
-                                      {(c.status === "PENDING" || (c.sheetStatus && c.sheetStatus !== "MISSING")) && (
-                                        <CollectionSheetPanel collection={c} onChanged={fetchTripSheets} />
-                                      )}
+                                      {/* A builder collection's lines; or, for one
+                                          booked on the Excel sheet, attaching the
+                                          office's sheet while it is still to do. */}
+                                      <CollectionSheetPanel collection={c} onChanged={fetchTripSheets} />
                                       {/* Only when there is one to open. By id, not
                                           filename: finds a document the office
                                           added after this sheet was imported. */}
@@ -4482,14 +4438,6 @@ export default function TripSheetPage() {
                                         <StatusBadge tone={collectionTone(c.status)} dot>
                                           {COLLECTION_STATUS_LABEL[c.status] ?? c.status}
                                         </StatusBadge>
-                                        {c.creditReview && (
-                                          <StatusBadge
-                                            tone={c.creditReview === "APPROVED" ? "green" : "red"}
-                                            title={c.creditReviewReason ?? undefined}
-                                          >
-                                            {c.creditReview === "APPROVED" ? "Approved for credit" : "Rejected for credit"}
-                                          </StatusBadge>
-                                        )}
                                         {c.signedFilePath ? (
                                           <a
                                             href={`/api/collections/document/${encodeURIComponent(c.signedFilePath)}?signed=true`}

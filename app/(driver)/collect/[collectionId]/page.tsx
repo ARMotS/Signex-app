@@ -4,6 +4,7 @@ import { useParams, useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import SignaturePad, { type SignaturePadHandle } from "@/components/SignaturePad";
 import PdfViewer from "@/components/PdfViewer";
+import SheetCollection from "@/components/SheetCollection";
 import {
   DIFF_REASONS,
   DIFF_REASON_LABEL,
@@ -33,8 +34,11 @@ interface CollectionData {
   status: string;
   expectedQty: number | null;
   sourceFilePath: string | null;
+  /** PDF: booked on an Excel trip sheet — view the sheet and sign (SheetCollection).
+   *  DATA: entered in the trip builder — confirmed against its own lines here. */
+  collectionSource?: "PDF" | "DATA";
   stop: { customerName: string; stopNumber: number };
-  /** The office's sheet, read into lines. Empty until the sheet is on file. */
+  /** The collection's lines (a builder collection's, as entered). */
   lines?: {
     lineNo: number;
     itemCode: string | null;
@@ -277,7 +281,11 @@ export default function CollectPage() {
         </h2>
         <p className="text-sm text-ink-muted text-center mb-4">
           {collection?.collectionNo} ·{" "}
-          {hasLines && mode ? MODE_LABEL[mode] : OUTCOMES.find((o) => o.value === outcome)?.label}
+          {collection?.collectionSource === "PDF"
+            ? "Signed"
+            : hasLines && mode
+            ? MODE_LABEL[mode]
+            : OUTCOMES.find((o) => o.value === outcome)?.label}
         </p>
 
         {/* The receipt email went as part of Confirm. A failure is the office's
@@ -317,7 +325,22 @@ export default function CollectPage() {
     );
   }
 
-  // ─── Main ─────────────────────────────────────────────────────
+  // ─── Booked on an Excel trip sheet: view the sheet, sign ─────
+  if (collection && collection.collectionSource === "PDF") {
+    return (
+      <SheetCollection
+        collection={collection}
+        onCancel={() => router.push("/run")}
+        onDone={(result) => {
+          setDocumentWarning(result.documentError);
+          setEmailResult(result.email);
+          setStatus("done");
+        }}
+      />
+    );
+  }
+
+  // ─── Main (a collection entered in the trip builder) ─────────
   const isCredit = collection?.type === "CREDIT_RETURN";
 
   return (

@@ -1,23 +1,21 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getScope, requireOffice } from "@/lib/tenant";
 import { withAuth } from "@/lib/api-handler";
-import { reassessCreditNote, rereadCreditNote, setCreditNoteLink } from "@/lib/credit-intake";
+import { reassessCreditNote, rereadCreditNote } from "@/lib/credit-intake";
 import { finishSignedCreditNote, rejectCreditNote } from "@/lib/credit-signoff";
-import type { CreditIssue, LineMatch } from "@/lib/credit-note";
+import type { CreditIssue } from "@/lib/credit-note";
 
 /**
  * One credit note.
  *
- *   GET — the note, its lines (each with what it was matched to), the invoice
- *         it credits, the collections it pays for, and collections the office
- *         could link by hand. A note waiting to be signed is checked again
- *         first, so the page never shows a stale verdict.
+ *   GET — the note, its lines, the invoice it credits, and the credit returns
+ *         recorded against that invoice (information only: a note is linked
+ *         to its invoice, never to a collection). A note waiting to be signed
+ *         is checked again first, so the page never shows a stale verdict.
  *   PUT { action: "reread" } — read the file again.
- *   PUT { action: "link" | "unlink", collectionId } — the office corrects
- *         which collections the note pays for.
+ *   PUT { action: "reject", reason } / { action: "file" } — see below.
  *
- * ADMIN only. An id from another scope is 404 through the scoped client, for
- * the note and for the collection alike.
+ * ADMIN only. An id from another scope is 404 through the scoped client.
  */
 
 type Ctx = Awaited<ReturnType<typeof getScope>>;
@@ -25,57 +23,41 @@ type Ctx = Awaited<ReturnType<typeof getScope>>;
 const num = (d: unknown) => (d === null || d === undefined ? null : Number(d));
 
 async function detail(ctx: Ctx, id: string) {
-  const evaluation = await reassessCreditNote(ctx.tenantId, id);
+  await reassessCreditNote(ctx.tenantId, id);
   const note = await ctx.db.creditNote.findFirst({
     where: { id },
     include: {
       lines: { orderBy: { lineNo: "asc" } },
-      allocations: { orderBy: { lineNo: "asc" } },
       invoice: { select: { id: true, invoiceNo: true, customerName: true, invoiceDate: true, pdfFilename: true, isStub: true } },
-      collections: {
-        include: {
-          collection: {
-            select: {
-              id: true,
-              collectionNo: true,
-              originalInvoiceNo: true,
-              status: true,
-              customerName: true,
-              collectedAt: true,
-              hasVariance: true,
-              expectedQty: true,
-              lines: { orderBy: { lineNo: "asc" } },
-            },
-          },
-        },
-      },
     },
   });
   if (!note) return null;
 
-  const matches = new Map<number, LineMatch>((evaluation?.matches ?? []).map((m) => [m.lineNo, m]));
-  const linkedIds = note.collections.filter((l) => l.source !== "EXCLUDED").map((l) => l.collectionId);
-  const names = [note.deliverToName, note.billToName].filter((n): n is string => !!n);
-
-  // Collections the office might link by hand: come back, a credit return,
-  // and either against this invoice or for this customer.
-  const orFilters = [
-    ...(note.invoiceNoNormalized ? [{ invoiceNoNormalized: note.invoiceNoNormalized }] : []),
-    ...names.map((n) => ({ customerName: { equals: n, mode: "insensitive" as const } })),
-  ];
-  const candidates = orFilters.length
-    ? await ctx.db.collection.findMany({
-        where: {
-          id: { notIn: linkedIds },
-          type: "CREDIT_RETURN",
-          status: { in: ["COLLECTED", "PARTIAL"] },
-          OR: orFilters,
-        },
-        select: { id: true, collectionNo: true, originalInvoiceNo: true, customerName: true, collectedAt: true, status: true },
-        orderBy: { collectedAt: "desc" },
-        take: 20,
-      })
-    : [];
+  // The credit returns against the invoice, live or archived (the rows
+  // outlive their trip). Shown for information: nothing waits on them.
+  const invoiceCollections =
+    note.invoiceNoNormalized || note.invoiceId
+      ? await ctx.db.collection.findMany({
+          where: {
+            type: "CREDIT_RETURN",
+            OR: [
+              ...(note.invoiceNoNormalized ? [{ invoiceNoNormalized: note.invoiceNoNormalized }] : []),
+              ...(note.invoiceId ? [{ invoiceId: note.invoiceId }] : []),
+            ],
+          },
+          select: {
+            id: true,
+            collectionNo: true,
+            originalInvoiceNo: true,
+            status: true,
+            customerName: true,
+            collectedAt: true,
+            signedFilePath: true,
+          },
+          orderBy: { createdAt: "asc" },
+          take: 50,
+        })
+      : [];
 
   return {
     id: note.id,
@@ -115,45 +97,26 @@ async function detail(ctx: Ctx, id: string) {
     emailError: note.emailError,
     rejectedBy: note.rejectedBy,
     rejectedAt: note.rejectedAt?.toISOString() ?? null,
-    // What a signed note paid for, as frozen at signing.
-    allocations: note.allocations.map((a) => ({ lineNo: a.lineNo, collectionNo: a.collectionNo, qty: Number(a.qty) })),
     invoice: note.invoice
       ? { ...note.invoice, invoiceDate: note.invoice.invoiceDate?.toISOString().slice(0, 10) ?? null }
       : null,
-    lines: note.lines.map((l) => {
-      const m = matches.get(l.lineNo);
-      return {
-        lineNo: l.lineNo,
-        productCode: l.productCode,
-        shortName: l.shortName,
-        bin: l.bin,
-        description: l.description,
-        qty: Number(l.qty),
-        unitPrice: num(l.unitPrice),
-        discountPct: num(l.discountPct),
-        nett: num(l.nett),
-        match: m ? { status: m.status, uncoveredQty: m.uncoveredQty, allocations: m.allocations } : null,
-      };
-    }),
-    collections: note.collections.map((l) => ({
-      linkId: l.id,
-      source: l.source,
-      linkedBy: l.linkedBy,
-      ...l.collection,
-      collectedAt: l.collection.collectedAt?.toISOString() ?? null,
-      lines: l.collection.lines.map((cl) => ({
-        id: cl.id,
-        lineNo: cl.lineNo,
-        itemCode: cl.itemCode,
-        description: cl.description,
-        qtyListed: cl.qtyListed,
-        qtyCollected: cl.qtyCollected,
-        diffReason: cl.diffReason,
-        isExtra: cl.isExtra,
-        type: cl.type,
-      })),
+    lines: note.lines.map((l) => ({
+      lineNo: l.lineNo,
+      productCode: l.productCode,
+      shortName: l.shortName,
+      bin: l.bin,
+      description: l.description,
+      qty: Number(l.qty),
+      unitPrice: num(l.unitPrice),
+      discountPct: num(l.discountPct),
+      nett: num(l.nett),
+      match: null, // a page on the previous bundle reads it
     })),
-    candidates: candidates.map((c) => ({ ...c, collectedAt: c.collectedAt?.toISOString() ?? null })),
+    invoiceCollections: invoiceCollections.map((c) => ({ ...c, collectedAt: c.collectedAt?.toISOString() ?? null })),
+    // Pages on the previous bundle read these; nothing is linked any more.
+    allocations: [],
+    collections: [],
+    candidates: [],
   };
 }
 
@@ -187,27 +150,6 @@ export const PUT = withAuth(async (
     }
     if (result.outcome === "error") {
       return NextResponse.json({ error: `The file could not be fetched: ${result.error}` }, { status: 502 });
-    }
-  } else if (body.action === "link" || body.action === "unlink") {
-    if (typeof body.collectionId !== "string" || !body.collectionId) {
-      return NextResponse.json({ error: "collectionId is required" }, { status: 400 });
-    }
-    const result = await setCreditNoteLink(ctx.tenantId, id, body.collectionId, body.action === "link", ctx.name);
-    if (result.outcome === "not_found") return NextResponse.json({ error: "Not found" }, { status: 404 });
-    if (result.outcome === "closed") {
-      return NextResponse.json({ error: "This credit note has been dealt with; its collections are settled." }, { status: 409 });
-    }
-    if (result.outcome === "rejected_collection") {
-      return NextResponse.json(
-        { error: "That collection was rejected for credit by the office — nothing is credited against it." },
-        { status: 409 }
-      );
-    }
-    if (result.outcome === "not_collected") {
-      return NextResponse.json(
-        { error: "Only a credit-return collection that has come back (collected or partly collected) can be linked." },
-        { status: 409 }
-      );
     }
   } else if (body.action === "reject") {
     const result = await rejectCreditNote(ctx.tenantId, id, body.reason, ctx.name);

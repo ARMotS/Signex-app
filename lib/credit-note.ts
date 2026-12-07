@@ -1,6 +1,7 @@
 /**
- * Read a credit note off its PDF, check its figures, and match its lines to
- * what the driver collected.
+ * Read a credit note off its PDF, check its figures, and say what Signex knows
+ * about the invoice it credits (lib/credit-warnings.ts). A note is linked to
+ * its invoice only — never to a collection.
  *
  * The client's credit notes come out of the same accounting system as its
  * invoices (CR-407712-C007H014), so they carry a text layer and are read by
@@ -23,15 +24,13 @@
  *
  * Some notes carry no labelled invoice at all and name what they credit in a
  * free-text line instead — "RFC INV 639568 CRC-23328" beside the totals. That
- * gives the invoice and, there, the collection sheet (readReferences). A note
- * that names no collection reaches its collections through the invoice.
- * Matching is on QUANTITIES only — a return carries a handling charge, so a credit never
- * equals the invoice's price. The amounts are checked against the note's own
- * totals, which is what proves every line was read.
+ * gives the invoice and, there, the collection sheet (readReferences). The
+ * collection is kept as printed (collectionRef), for reference only. The
+ * amounts are checked against the note's own totals, which is what proves
+ * every line was read.
  *
  * Pure apart from the PDF extraction and the Claude call — the tests drive
- * readCreditNoteFromPages, checkCreditFigures, matchCreditLines and
- * assessCreditNote directly.
+ * readCreditNoteFromPages, checkCreditFigures and assessCreditNote directly.
  */
 
 import Anthropic from "@anthropic-ai/sdk";
@@ -465,122 +464,39 @@ export function checkCreditFigures(note: ParsedCreditNote, vatRate: number): Cre
   return issues;
 }
 
-// ─── Matching to what was collected ───────────────────────────────────────
-
-export interface CollectedLine {
-  id: string;
-  collectionId: string;
-  collectionNo: string;
-  itemCode: string | null;
-  shortName: string | null;
-  description: string;
-  /** What the driver brought back. */
-  qtyCollected: number;
-  type: "CREDIT_RETURN" | "NON_CREDIT_UPLIFT";
-}
-
-export interface LineMatch {
-  lineNo: number;
-  qty: number;
-  allocations: { collectionLineId: string; collectionNo: string; qty: number }[];
-  /** Credited but not covered by anything collected (and not already credited). */
-  uncoveredQty: number;
-  status: "MATCHED" | "OVER" | "NOT_COLLECTED";
-}
-
-const codeKey = (s: string | null | undefined) => (s ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "");
-const textKey = (s: string | null | undefined) => (s ?? "").toUpperCase().replace(/[^A-Z0-9]+/g, " ").trim();
-
-/**
- * Which collected lines each credit line pays for.
- *
- * By product code first — the note and the collection sheet come out of the
- * same system — then by description. Quantities only. A collected line is
- * used up by earlier credit lines and by what other credit notes already
- * credited (`alreadyCredited`, by collection line id), so one return is never
- * credited twice. Uplifts (crates, parcels) are never credited.
- */
-export function matchCreditLines(
-  creditLines: Pick<CreditLineRead, "lineNo" | "productCode" | "shortName" | "description" | "qty">[],
-  collected: CollectedLine[],
-  alreadyCredited: Map<string, number> = new Map()
-): LineMatch[] {
-  const pool = collected.filter((c) => c.type === "CREDIT_RETURN");
-  const left = new Map(pool.map((c) => [c.id, Math.max(0, c.qtyCollected - (alreadyCredited.get(c.id) ?? 0))]));
-
-  return creditLines.map((line) => {
-    const code = codeKey(line.productCode);
-    const text = textKey(line.description);
-    const byCode = code ? pool.filter((c) => codeKey(c.itemCode) === code || codeKey(c.shortName) === code) : [];
-    const byText =
-      byCode.length > 0 || text.length < 6
-        ? []
-        : pool.filter((c) => {
-            const t = textKey(c.description);
-            return t.length >= 6 && (t === text || t.includes(text) || text.includes(t));
-          });
-    const candidates = byCode.length > 0 ? byCode : byText;
-
-    let need = line.qty;
-    const allocations: LineMatch["allocations"] = [];
-    for (const c of candidates) {
-      const available = left.get(c.id) ?? 0;
-      if (need <= 0 || available <= 0) continue;
-      const take = Math.min(need, available);
-      left.set(c.id, available - take);
-      need = Math.round((need - take) * 1000) / 1000;
-      allocations.push({ collectionLineId: c.id, collectionNo: c.collectionNo, qty: take });
-    }
-
-    return {
-      lineNo: line.lineNo,
-      qty: line.qty,
-      allocations,
-      uncoveredQty: need,
-      status: need <= 0 ? "MATCHED" : candidates.length > 0 ? "OVER" : "NOT_COLLECTED",
-    };
-  });
-}
-
-// ─── Checking the note against the invoice and the collections ────────────
+// ─── Checking the note ─────────────────────────────────────────────────
 
 export interface CreditContext {
   vatRate: number;
   /** The registry row for the credited invoice; null when there is none. */
   invoice: { invoiceNo: string; customerName: string | null } | null;
-  /** The collections this note pays for (AUTO or MANUAL links). */
-  collections: { id: string; collectionNo: string; hasLines: boolean }[];
-  /** Collections against the invoice the driver has not been to yet. */
-  pendingCollectionNos: string[];
-  collectedLines: CollectedLine[];
-  alreadyCredited: Map<string, number>;
-  /** Collections against the invoice the office rejected for credit. */
-  rejectedCollections?: { collectionNo: string; reason: string | null }[];
-  /** Linked collections the office has not approved yet. */
-  unapprovedCollectionNos?: string[];
-  /** What the collection the note names turned out to be. Absent when it names none. */
-  collectionRefState?: "FOUND" | "UNKNOWN" | "OTHER_INVOICE";
-}
-
-/**
- * Issues no acknowledgement can sign past. A credit note exists BECAUSE the
- * office approved the collection it pays for (client rule): until that
- * approval it is not ready to sign, and a rejected collection is never
- * credited — that note is rejected, not signed.
- */
-export const SIGN_BLOCKING_CODES = new Set(["COLLECTION_NOT_APPROVED", "COLLECTION_REJECTED"]);
-
-/** The first issue that stops a note being signed at all, if any. */
-export function signBlocker(issues: CreditIssue[]): CreditIssue | null {
-  return issues.find((i) => SIGN_BLOCKING_CODES.has(i.code)) ?? null;
+  /**
+   * The invoice's delivery: signed (a signed stop, a filed signed copy, a
+   * completed courier sheet), or still on a live run. Null when unknown.
+   */
+  delivery: { signed: boolean; onRun: { driverName: string | null } | null } | null;
+  /** Every collection recorded against the invoice, live or archived. */
+  collections: { collectionNo: string; status: string }[];
 }
 
 export interface CreditAssessment {
   status: "RECEIVED" | "NEEDS_REVIEW";
   issues: CreditIssue[];
-  matches: LineMatch[];
 }
 
+const COLLECTION_STATUS_TEXT: Record<string, string> = {
+  PENDING: "not collected yet",
+  NOT_AVAILABLE: "not available at the door",
+  REFUSED: "refused at the door",
+};
+
+/**
+ * Check a note: its own reading and figures, and what Signex knows about the
+ * invoice it credits. A credit note is linked to an invoice only — never to a
+ * collection — and can be signed against any invoice. What Signex knows about
+ * the invoice's delivery and collections is said as a warning (see
+ * lib/credit-warnings.ts), never as something to wait for.
+ */
 export function assessCreditNote(
   note: ParsedCreditNote,
   ctx: CreditContext,
@@ -596,90 +512,36 @@ export function assessCreditNote(
 
   if (!note.invoiceNo) {
     review("INVOICE_NO_UNREAD", "The invoice this note credits could not be read.");
-  } else if (!ctx.invoice) {
-    review("INVOICE_UNKNOWN", `Signex has no record of invoice ${note.invoiceNo}.`);
-  }
-
-  if (ctx.invoice && customerMismatch(ctx.invoice.customerName, note.deliverToName, note.billToName)) {
-    warn(
-      "CUSTOMER_MISMATCH",
-      `The note is for ${note.deliverToName ?? note.billToName}; invoice ${ctx.invoice.invoiceNo} is for ${ctx.invoice.customerName}.`
-    );
-  }
-
-  if (ctx.collectionRefState === "UNKNOWN") {
-    review("COLLECTION_REF_UNKNOWN", `The note names collection ${note.collectionRef}, but Signex has no credit return with that number.`);
-  } else if (ctx.collectionRefState === "OTHER_INVOICE") {
-    review("COLLECTION_REF_OTHER_INVOICE", `The note names collection ${note.collectionRef}, which was collected against a different invoice from ${note.invoiceNo}.`);
-  }
-
-  let matches: LineMatch[] = [];
-  // The office looked at the goods and said no: nothing is credited against
-  // them, and a note that would pay for them is not signed without a look.
-  const rejectedCols = ctx.rejectedCollections ?? [];
-  for (const r of rejectedCols) {
-    review(
-      "COLLECTION_REJECTED",
-      `Collection ${r.collectionNo} was rejected for credit by the office${r.reason ? `: ${r.reason}` : ""}.`
-    );
-  }
-  // Not ready to sign until the office approves what it pays for — the
-  // approval on the trip card is what the credit note follows from.
-  const unapproved = ctx.unapprovedCollectionNos ?? [];
-  if (unapproved.length > 0) {
-    review(
-      "COLLECTION_NOT_APPROVED",
-      `Waiting for collection ${unapproved.join(", ")} to be approved for credit on its trip card.`
-    );
-  }
-
-  if (ctx.invoice && ctx.collections.length === 0 && rejectedCols.length > 0) {
-    // Said above, in so many words.
-  } else if (ctx.invoice && ctx.collections.length === 0) {
-    if (ctx.pendingCollectionNos.length > 0) {
-      review(
-        "COLLECTION_PENDING",
-        `Collection ${ctx.pendingCollectionNos.join(", ")} against invoice ${ctx.invoice.invoiceNo} has not been collected yet.`
-      );
+  } else {
+    if (!ctx.invoice) {
+      warn("INVOICE_UNKNOWN", `Signex has no record of invoice ${note.invoiceNo}.`);
     } else {
-      review("NO_COLLECTION", `Nothing has been collected against invoice ${ctx.invoice.invoiceNo}.`);
-    }
-  } else if (ctx.collections.length > 0) {
-    const withoutLines = ctx.collections.filter((c) => !c.hasLines);
-    for (const c of withoutLines) {
-      warn(
-        "NO_SHEET_LINES",
-        `Collection ${c.collectionNo} was recorded without sheet lines, so its quantities cannot be checked.`
-      );
-    }
-    if (withoutLines.length < ctx.collections.length) {
-      matches = matchCreditLines(note.lines, ctx.collectedLines, ctx.alreadyCredited);
-      for (const m of matches) {
-        const line = note.lines.find((l) => l.lineNo === m.lineNo)!;
-        const what = [line.productCode, line.description].filter(Boolean).join(" ");
-        if (m.status === "NOT_COLLECTED" && withoutLines.length === 0) {
-          review("NOT_COLLECTED", `Line ${m.lineNo} (${what}) was not on any collection against this invoice.`);
-        } else if (m.status === "OVER") {
-          review(
-            "MORE_THAN_COLLECTED",
-            `Line ${m.lineNo} (${what}) credits ${m.qty}, but only ${m.qty - m.uncoveredQty} came back and has not already been credited.`
-          );
-        }
+      if (customerMismatch(ctx.invoice.customerName, note.deliverToName, note.billToName)) {
+        warn(
+          "CUSTOMER_MISMATCH",
+          `The note is for ${note.deliverToName ?? note.billToName}; invoice ${ctx.invoice.invoiceNo} is for ${ctx.invoice.customerName}.`
+        );
       }
+      if (ctx.delivery?.onRun) {
+        warn(
+          "INVOICE_NOT_SIGNED",
+          `Invoice ${ctx.invoice.invoiceNo} is still on a live run${ctx.delivery.onRun.driverName ? ` (${ctx.delivery.onRun.driverName})` : ""} — its delivery has not been signed.`
+        );
+      } else if (ctx.delivery && !ctx.delivery.signed) {
+        warn("INVOICE_NOT_SIGNED", `Invoice ${ctx.invoice.invoiceNo} has no signed delivery in Signex.`);
+      }
+    }
 
-      // Collected but not credited by this note — a partial credit, or a line
-      // the accounts office still has to raise.
-      const credited = new Map<string, number>();
-      for (const m of matches) for (const a of m.allocations) credited.set(a.collectionLineId, (credited.get(a.collectionLineId) ?? 0) + a.qty);
-      for (const c of ctx.collectedLines) {
-        if (c.type !== "CREDIT_RETURN" || c.qtyCollected <= 0) continue;
-        const total = (ctx.alreadyCredited.get(c.id) ?? 0) + (credited.get(c.id) ?? 0);
-        if (total < c.qtyCollected) {
-          warn(
-            "NOT_ALL_CREDITED",
-            `${c.itemCode ?? c.description} on collection ${c.collectionNo}: ${c.qtyCollected} came back, ${total} credited.`
-          );
-        }
+    const invoiceNo = ctx.invoice?.invoiceNo ?? note.invoiceNo;
+    if (ctx.collections.length === 0) {
+      warn("NO_COLLECTION", `No collection has been recorded against invoice ${invoiceNo}.`);
+    } else {
+      const unsigned = ctx.collections.filter((c) => c.status !== "COLLECTED" && c.status !== "PARTIAL");
+      for (const c of unsigned) {
+        warn(
+          "COLLECTION_NOT_SIGNED",
+          `Collection ${c.collectionNo} against invoice ${invoiceNo} has not been signed (${COLLECTION_STATUS_TEXT[c.status] ?? c.status.toLowerCase()}).`
+        );
       }
     }
   }
@@ -689,6 +551,25 @@ export function assessCreditNote(
   return {
     status: issues.some((i) => i.level === "review") ? "NEEDS_REVIEW" : "RECEIVED",
     issues,
-    matches,
   };
+}
+
+/**
+ * The invoice's credit returns as they stood when the note was signed, so a
+ * filing retried later — and the backup's register — show what the dispatcher
+ * signed against, the same moment as the warnings frozen in
+ * acknowledgedIssues. A collection booked after signing is left out; one that
+ * came back after signing reads PENDING. Rebuilt from the rows' own times (no
+ * column holds the list).
+ */
+export function collectionsAsAtSigning<
+  C extends { status: string; collectedAt: Date | null; createdAt: Date; updatedAt: Date },
+>(collections: C[], signedAt: Date): (C & { status: string; collectedAt: Date | null })[] {
+  return collections
+    .filter((c) => c.createdAt <= signedAt)
+    .map((c) => {
+      if (c.status === "PENDING") return c;
+      const outcomeAt = c.collectedAt ?? c.updatedAt;
+      return outcomeAt > signedAt ? { ...c, status: "PENDING", collectedAt: null } : c;
+    });
 }

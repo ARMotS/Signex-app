@@ -25,7 +25,8 @@ vi.mock("@/lib/microsoft-graph", () => ({
 
 const updateMany = vi.fn(async (_args: unknown) => ({ count: 1 }));
 vi.mock("@/lib/db-scoped", () => ({
-  scopedPrisma: () => ({ collection: { updateMany } }),
+  // findMany: no COLLECTED collection has used a sheet yet (withoutSettledSheets).
+  scopedPrisma: () => ({ collection: { updateMany, findMany: async () => [] } }),
 }));
 
 import {

@@ -23,7 +23,7 @@
 import crypto from "crypto";
 import { listInvoiceFiles } from "./invoices";
 import {
-  buildCollectionLookup,
+  buildCollectionLookup, withoutSettledSheets,
   listCollectionFolder,
   matchCollectionDocument,
 } from "./collections";
@@ -433,7 +433,9 @@ export async function buildTripPreview(
       readInvoiceNoPattern(tenantId),
     ]);
 
-    const collectionLookup = buildCollectionLookup(collectionFolder.documents);
+    // A sheet a COLLECTED collection already used is never matched again: a
+    // later trip reusing the number must not get last time's sheet.
+    const collectionLookup = buildCollectionLookup(await withoutSettledSheets(tenantId, collectionFolder.documents));
 
     // Invoice lookup: every match key → filename (see invoiceMatchKeys). The
     // tenant's pattern runs on both sides — the filenames here and each

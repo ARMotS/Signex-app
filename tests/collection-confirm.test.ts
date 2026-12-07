@@ -242,28 +242,6 @@ describe("the signed receipt", () => {
   });
 });
 
-describe("the office's decision on a credit return", () => {
-  const cr = { type: "CREDIT_RETURN", originalInvoiceNo: "130522", status: "COLLECTED" };
-
-  it("is needed for a CR that came back, collected or partly", async () => {
-    const { creditReviewRequired, awaitingCreditReview } = await import("@/lib/collection-confirm");
-    expect(creditReviewRequired(cr)).toBe(true);
-    expect(creditReviewRequired({ ...cr, status: "PARTIAL" })).toBe(true);
-    expect(awaitingCreditReview(cr)).toBe(true);
-    expect(awaitingCreditReview({ ...cr, creditReview: "APPROVED" })).toBe(false);
-    expect(awaitingCreditReview({ ...cr, creditReview: "REJECTED" })).toBe(false);
-  });
-
-  it("is not needed for CO, an uplift, a failed collection or one still pending", async () => {
-    const { creditReviewRequired } = await import("@/lib/collection-confirm");
-    expect(creditReviewRequired({ ...cr, originalInvoiceNo: null })).toBe(false);
-    expect(creditReviewRequired({ ...cr, type: "NON_CREDIT_UPLIFT" })).toBe(false);
-    expect(creditReviewRequired({ ...cr, status: "NOT_AVAILABLE" })).toBe(false);
-    expect(creditReviewRequired({ ...cr, status: "REFUSED" })).toBe(false);
-    expect(creditReviewRequired({ ...cr, status: "PENDING" })).toBe(false);
-  });
-});
-
 describe("the office's sheet once it has come back", () => {
   it("is gone once collected in full with its pages in the signed receipt", async () => {
     const { officeSheetDiscarded } = await import("@/lib/collection-confirm");
@@ -338,10 +316,8 @@ describe("the Reason, readable without the signed receipt", () => {
       collectionReasonText({
         exceptionReason: "Customer kept one",
         reasonLines: collectionReasonLines([line({ reasonCode: "FAULTY", qtyCollected: 1, diffReason: "SHORT" })]),
-        creditReview: "REJECTED",
-        creditReviewReason: "Not our stock",
       })
-    ).toBe("Customer kept one; REG: FAULTY — Listed 2 · Collected 1 · Short; Rejected: Not our stock");
+    ).toBe("Customer kept one; REG: FAULTY — Listed 2 · Collected 1 · Short");
     expect(collectionReasonText({})).toBe("");
   });
 });
@@ -379,24 +355,10 @@ describe("lines the old reader misfiled", () => {
 });
 
 describe("which tab a collection belongs on", () => {
-  const cr = { type: "CREDIT_RETURN", originalInvoiceNo: "555001" };
-
-  it("is Active while the driver or the office still has to act", () => {
-    expect(collectionLifecycle({ ...cr, status: "PENDING" })).toBe("active");
-    expect(collectionLifecycle({ ...cr, status: "COLLECTED" })).toBe("active");
-    expect(collectionLifecycle({ ...cr, status: "PARTIAL" })).toBe("active");
-  });
-
-  it("is Completed once decided, and goes back if the row is re-recorded as pending", () => {
-    expect(collectionLifecycle({ ...cr, status: "COLLECTED", creditReview: "APPROVED" })).toBe("completed");
-    expect(collectionLifecycle({ ...cr, status: "PARTIAL", creditReview: "REJECTED" })).toBe("completed");
-    expect(collectionLifecycle({ ...cr, status: "PENDING", creditReview: "APPROVED" })).toBe("active");
-  });
-
-  it("is Completed for what needs no decision", () => {
-    expect(collectionLifecycle({ ...cr, status: "REFUSED" })).toBe("completed");
-    expect(collectionLifecycle({ ...cr, status: "NOT_AVAILABLE" })).toBe("completed");
-    expect(collectionLifecycle({ type: "NON_CREDIT_UPLIFT", status: "COLLECTED" })).toBe("completed");
-    expect(collectionLifecycle({ type: "CREDIT_RETURN", originalInvoiceNo: null, status: "COLLECTED" })).toBe("completed");
+  it("is Active only while the driver still has to collect it — no office decision follows", () => {
+    expect(collectionLifecycle({ status: "PENDING" })).toBe("active");
+    for (const status of ["COLLECTED", "PARTIAL", "NOT_AVAILABLE", "REFUSED"]) {
+      expect(collectionLifecycle({ status })).toBe("completed");
+    }
   });
 });

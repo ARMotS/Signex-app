@@ -40,8 +40,6 @@ interface Chain {
     collectedQty: number | null;
     hasVariance: boolean;
     exceptionReason: string | null;
-    creditReview: "APPROVED" | "REJECTED" | null;
-    creditReviewReason: string | null;
     live: boolean;
     signedFilePath: string | null;
     sourceFilePath: string | null;
@@ -59,10 +57,7 @@ interface Chain {
     signedAt: string | null;
     signedByName: string | null;
     signedFilename: string | null;
-    collectionIds: string[];
-    allocations: { collectionId: string; collectionNo: string; itemCode: string | null; qty: number }[];
   }[];
-  balance: { item: string; description: string; collected: number; credited: number; outstanding: number }[];
 }
 
 const STATUS_TONE: Record<string, Tone> = {
@@ -70,7 +65,6 @@ const STATUS_TONE: Record<string, Tone> = {
   DELIVERED: "green",
   COLLECTION_PENDING: "amber",
   AWAITING_CREDIT: "violet",
-  PARTIALLY_CREDITED: "amber",
   FULLY_CREDITED: "blue",
   EXCEPTION: "red",
 };
@@ -172,12 +166,6 @@ export default function InvoiceChainPage({ params }: { params: Promise<{ id: str
   }
 
   const { invoice } = chain;
-  const notesFor = (collectionId: string) => chain.creditNotes.filter((n) => n.collectionIds.includes(collectionId));
-  const unlinkedNotes = chain.creditNotes.filter((n) => n.collectionIds.length === 0);
-  const totals = chain.balance.reduce(
-    (t, r) => ({ collected: t.collected + r.collected, credited: t.credited + r.credited, outstanding: t.outstanding + r.outstanding }),
-    { collected: 0, credited: 0, outstanding: 0 }
-  );
   const nodes: { label: string; body: React.ReactNode }[] = [];
 
   // ── Delivery ──
@@ -213,9 +201,8 @@ export default function InvoiceChainPage({ params }: { params: Promise<{ id: str
       ),
   });
 
-  // ── Collections, each with the credit notes that paid for it ──
+  // ── Collections against the invoice ──
   for (const c of chain.collections) {
-    const notes = notesFor(c.id);
     nodes.push({
       label: "Collection",
       body: (
@@ -225,16 +212,15 @@ export default function InvoiceChainPage({ params }: { params: Promise<{ id: str
             <StatusBadge tone={collectionTone(c.status)} dot>
               {COLLECTION_LABEL[c.status] ?? c.status}
             </StatusBadge>
-            {c.creditReview && (
-              <StatusBadge tone={c.creditReview === "APPROVED" ? "green" : "red"} title={c.creditReviewReason ?? undefined}>
-                {c.creditReview === "APPROVED" ? "Approved for credit" : "Rejected for credit"}
-              </StatusBadge>
-            )}
             {c.hasVariance && <StatusBadge tone="amber">Not as listed</StatusBadge>}
             <span className="text-ink-muted font-mono text-[12px]">
               {c.hasLines
                 ? `${c.itemsCollected} of ${c.itemsListed} items`
-                : `${c.collectedQty ?? 0} of ${c.expectedQty ?? "—"} boxes`}
+                : c.collectedQty !== null
+                ? `${c.collectedQty} of ${c.expectedQty ?? "—"} boxes`
+                : c.expectedQty !== null
+                ? `${c.expectedQty} boxes`
+                : ""}
               {c.collectedAt ? ` · ${formatWhen(c.collectedAt)}` : ""}
             </span>
             <span className="ml-auto flex items-center gap-2 flex-wrap">
@@ -258,75 +244,22 @@ export default function InvoiceChainPage({ params }: { params: Promise<{ id: str
             </span>
           </div>
           {c.exceptionReason && <p className="text-[12px] text-[color:var(--tone-amber-fg)]">{c.exceptionReason}</p>}
-          {c.creditReview === "REJECTED" && c.creditReviewReason && (
-            <p className="text-[12px] text-ink-muted">Rejected for credit: {c.creditReviewReason}</p>
-          )}
-          {/* The credit notes that paid for it, one level in. */}
-          {notes.length > 0 && (
-            <div className="border-l border-ink-border ml-1 pl-4 space-y-1.5">
-              {notes.map((n) => (
-                <CreditRow key={n.id} note={n} forCollection={c.id} />
-              ))}
-            </div>
-          )}
         </div>
       ),
     });
   }
 
-  // ── Credit notes no collection leads to ──
-  if (unlinkedNotes.length > 0) {
-    nodes.push({
-      label: "Credit notes not tied to a collection",
-      body: (
+  // ── Credit notes: against the invoice, never a collection ──
+  nodes.push({
+    label: "Credit",
+    body:
+      chain.creditNotes.length === 0 ? (
+        <p className="text-sm text-ink-muted">No credit note names this invoice.</p>
+      ) : (
         <div className="space-y-1.5">
-          {unlinkedNotes.map((n) => (
+          {chain.creditNotes.map((n) => (
             <CreditRow key={n.id} note={n} />
           ))}
-        </div>
-      ),
-    });
-  }
-
-  // ── Balance ──
-  nodes.push({
-    label: "Balance",
-    body:
-      chain.balance.length === 0 ? (
-        <p className="text-sm text-ink-muted">Nothing has come back against this invoice.</p>
-      ) : (
-        <div className="border border-ink-border rounded overflow-x-auto bg-white">
-          <table className="w-full text-sm">
-            <thead>
-              <tr className="text-left text-[11px] font-mono text-ink-muted uppercase tracking-wide border-b border-ink-border">
-                <th className="px-3 py-2">Item</th>
-                <th className="px-3 py-2 hidden sm:table-cell">Description</th>
-                <th className="px-3 py-2 text-right">Collected</th>
-                <th className="px-3 py-2 text-right">Credited</th>
-                <th className="px-3 py-2 text-right">Outstanding</th>
-              </tr>
-            </thead>
-            <tbody>
-              {chain.balance.map((r) => (
-                <tr key={r.item + r.description} className="border-b border-ink-border last:border-0">
-                  <td className="px-3 py-2 font-mono">{r.item}</td>
-                  <td className="px-3 py-2 text-ink-muted hidden sm:table-cell">{r.description}</td>
-                  <td className="px-3 py-2 font-mono text-right">{r.collected}</td>
-                  <td className="px-3 py-2 font-mono text-right">{r.credited}</td>
-                  <td className={`px-3 py-2 font-mono text-right ${r.outstanding > 0 ? "text-[color:var(--tone-amber-fg)] font-medium" : ""}`}>
-                    {r.outstanding}
-                  </td>
-                </tr>
-              ))}
-              <tr className="bg-ink-surface/60 font-mono text-[12px]">
-                <td className="px-3 py-2 text-ink-muted" colSpan={1}>Total</td>
-                <td className="px-3 py-2 hidden sm:table-cell" />
-                <td className="px-3 py-2 text-right">{totals.collected}</td>
-                <td className="px-3 py-2 text-right">{totals.credited}</td>
-                <td className="px-3 py-2 text-right">{totals.outstanding}</td>
-              </tr>
-            </tbody>
-          </table>
         </div>
       ),
   });
@@ -375,8 +308,7 @@ export default function InvoiceChainPage({ params }: { params: Promise<{ id: str
   );
 }
 
-function CreditRow({ note, forCollection }: { note: Chain["creditNotes"][number]; forCollection?: string }) {
-  const items = note.allocations.filter((a) => !forCollection || a.collectionId === forCollection);
+function CreditRow({ note }: { note: Chain["creditNotes"][number] }) {
   return (
     <div className="flex items-center gap-2 flex-wrap text-[13px]">
       <span className="text-[10px] font-mono text-ink-muted uppercase tracking-wide">Credit</span>
@@ -390,7 +322,6 @@ function CreditRow({ note, forCollection }: { note: Chain["creditNotes"][number]
       </StatusBadge>
       <span className="text-ink-muted font-mono text-[12px]">
         {formatDay(note.creditDate)} · {money(note.total)}
-        {items.length > 0 ? ` · ${items.map((a) => `${a.qty} × ${a.itemCode ?? "item"}`).join(", ")}` : ""}
         {note.signedByName ? ` · signed by ${note.signedByName}` : ""}
       </span>
       <span className="ml-auto flex items-center gap-2">

@@ -22,7 +22,6 @@ interface BranchSummary {
   emailsToFix: number;
   courierAttention: number;
   collectionsPending: number;
-  awaitingApproval: number;
   creditNotesToReview: number;
   creditNotesToSign: number;
 }
@@ -187,7 +186,7 @@ function Overview() {
 
       <div className="grid md:grid-cols-2 xl:grid-cols-3 gap-4">
         {branches.map((b) => {
-          const todo = b.emailsToFix + b.courierAttention + b.awaitingApproval + b.creditNotesToReview;
+          const todo = b.emailsToFix + b.courierAttention + b.creditNotesToReview;
           const row = (label: string, value: number, alert = false) => (
             <div className="flex items-center justify-between py-1">
               <span className="text-xs font-mono text-ink-muted">{label}</span>
@@ -212,7 +211,6 @@ function Overview() {
                 {row("Emails to fix", b.emailsToFix, true)}
                 {row("Courier sheets needing the office", b.courierAttention, true)}
                 {row("Collections pending", b.collectionsPending)}
-                {row("Credit returns awaiting approval", b.awaitingApproval, true)}
                 {row("Credit notes to review", b.creditNotesToReview, true)}
                 {row("Credit notes ready to sign", b.creditNotesToSign)}
               </div>

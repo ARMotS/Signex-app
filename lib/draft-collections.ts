@@ -14,9 +14,9 @@
  */
 
 import { scopedPrisma } from "./db-scoped";
-import { readInvoiceAllocations } from "./invoice-allocation";
+import { readInvoiceAllocations, type InvoiceAllocation } from "./invoice-allocation";
 import { nameKeyOf } from "./invoice-index";
-import { checkIfSigned } from "./invoices";
+import { signedCopyExists } from "./invoices";
 import { bookedPerLine, type Booking, type InvoiceLineQty } from "./collection-booking";
 import { mapWithConcurrency } from "./concurrency";
 
@@ -191,10 +191,36 @@ const SIGNED_LOOKUPS_MAX = 20;
  * Anything unreadable reads as unproven: it is a warning, never a block.
  */
 export async function provenDeliveries(tenantId: string, keys: string[]): Promise<Set<string>> {
+  return (await readDeliveryProof(tenantId, keys)).proven;
+}
+
+/** What could be told about these invoices' delivery. */
+export interface DeliveryProof {
+  /** Proof of delivery found. */
+  proven: Set<string>;
+  /**
+   * Could not be told: a lookup failed, or was not made (past `lookups`).
+   * A key in neither set has none — a definite answer.
+   */
+  unknown: Set<string>;
+}
+
+/**
+ * provenDeliveries, telling "no proof" apart from "could not look": a failed
+ * or skipped signed/ lookup lands in `unknown`, never in "not delivered".
+ * `lookups` caps the addressed Graph lookups (when the index is not ready);
+ * `allocations` reuses a read the caller already made.
+ */
+export async function readDeliveryProof(
+  tenantId: string,
+  keys: string[],
+  opts: { lookups?: number; allocations?: Map<string, InvoiceAllocation> } = {}
+): Promise<DeliveryProof> {
   const wanted = [...new Set(keys.filter(Boolean))];
-  if (wanted.length === 0) return new Set();
+  const unknown = new Set<string>();
+  if (wanted.length === 0) return { proven: new Set(), unknown };
   const db = scopedPrisma(tenantId);
-  const allocations = await readInvoiceAllocations(tenantId, wanted);
+  const allocations = opts.allocations ?? (await readInvoiceAllocations(tenantId, wanted));
   const proven = new Set(
     wanted.filter((k) => {
       const a = allocations.get(k);
@@ -202,13 +228,13 @@ export async function provenDeliveries(tenantId: string, keys: string[]): Promis
     })
   );
   const rest = wanted.filter((k) => !proven.has(k));
-  if (rest.length === 0) return proven;
+  if (rest.length === 0) return { proven, unknown };
 
   const records = await db.invoice.findMany({
     where: { invoiceNoNormalized: { in: rest }, pdfFilename: { not: null } },
     select: { invoiceNoNormalized: true, pdfFilename: true },
   });
-  if (records.length === 0) return proven;
+  if (records.length === 0) return { proven, unknown };
 
   try {
     const account = await db.cloudAccount.findFirst({
@@ -220,26 +246,34 @@ export async function provenDeliveries(tenantId: string, keys: string[]): Promis
       !!account.invoiceFolderItemId &&
       account.invoiceIndexFolderId === account.invoiceFolderItemId;
     if (indexReady) {
-      if (!account.invoiceSignedFolderId) return proven; // no signed/ folder yet: nothing filed
+      if (!account.invoiceSignedFolderId) return { proven, unknown }; // no signed/ folder yet: nothing filed
       const filed = await db.invoiceFolderFile.findMany({
         where: { parentId: account.invoiceSignedFolderId, nameKey: { in: records.map((r) => nameKeyOf(r.pdfFilename!)) } },
         select: { nameKey: true },
       });
       const filedKeys = new Set(filed.map((f) => f.nameKey));
       for (const r of records) if (filedKeys.has(nameKeyOf(r.pdfFilename!))) proven.add(r.invoiceNoNormalized);
-      return proven;
+      return { proven, unknown };
     }
+    const cap = Math.max(0, opts.lookups ?? SIGNED_LOOKUPS_MAX);
+    for (const r of records.slice(cap)) unknown.add(r.invoiceNoNormalized);
     await mapWithConcurrency(
-      records.slice(0, SIGNED_LOOKUPS_MAX),
+      records.slice(0, cap),
       async (r) => {
-        if (await checkIfSigned(tenantId, r.pdfFilename!)) proven.add(r.invoiceNoNormalized);
+        try {
+          if (await signedCopyExists(tenantId, r.pdfFilename!)) proven.add(r.invoiceNoNormalized);
+        } catch {
+          unknown.add(r.invoiceNoNormalized);
+        }
       },
       4
     );
   } catch {
-    // The database's answer stands.
+    // The database's answer stands; what was still to be looked up is unknown.
+    for (const r of records) if (!proven.has(r.invoiceNoNormalized)) unknown.add(r.invoiceNoNormalized);
   }
-  return proven;
+  for (const k of proven) unknown.delete(k);
+  return { proven, unknown };
 }
 
 /** One invoice line as the builder books from it. */

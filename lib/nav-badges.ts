@@ -7,9 +7,9 @@
  *   - Trip Sheet:  live trip sheets (completing one archives it).
  *   - Courier:     sheets not yet signed for by the courier — needs attention
  *                  or awaiting collection. Signing completes a sheet.
- *   - Collections: pending collections on a live run, plus credit returns
- *                  that came back and still await approve / reject
- *                  (collectionLifecycle, lib/collection-confirm.ts).
+ *   - Collections: pending collections on a live run — once signed (or given
+ *                  any outcome) a collection is done; nothing waits on the
+ *                  office (collectionLifecycle, lib/collection-confirm.ts).
  *   - Credits:     credit notes not yet signed or rejected (ready to sign or
  *                  needing review).
  *
@@ -33,20 +33,8 @@ export async function navBadges(tenantId: string): Promise<NavBadges> {
   const [tripSheets, courier, collections, credits] = await Promise.all([
     db.tripSheet.count(),
     db.courierTripSheet.count({ where: { status: { in: [...COURIER_ACTIVE_STATUSES] } } }),
-    db.collection.count({
-      where: {
-        OR: [
-          { status: "PENDING", tripSheetId: { not: null } },
-          // awaitingCreditReview, as a query.
-          {
-            type: "CREDIT_RETURN",
-            status: { in: ["COLLECTED", "PARTIAL"] },
-            creditReview: null,
-            AND: [{ originalInvoiceNo: { not: null } }, { originalInvoiceNo: { not: "" } }],
-          },
-        ],
-      },
-    }),
+    // Still to collect on a live run — the Collections page's Active tab.
+    db.collection.count({ where: { status: "PENDING", tripSheetId: { not: null } } }),
     db.creditNote.count({ where: { status: { in: ["RECEIVED", "NEEDS_REVIEW"] } } }),
   ]);
   return { tripSheets, courier, collections, credits };

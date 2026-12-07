@@ -30,7 +30,7 @@ describe("creditRegisterCsv", () => {
     const lines = csv.slice(1).trimEnd().split("\r\n");
     expect(lines).toHaveLength(3);
     expect(lines[0]).toBe(
-      "Credit note,Credit date,Invoice,Invoice date,Customer,Account,Collections,Collected on,Items credited,Sub total,VAT,Total,Signed by,Office login,Signed at,Accepted despite,Reason,Signed file"
+      "Credit note,Credit date,Invoice,Invoice date,Customer,Account,Collections on invoice,Collected on,Items credited,Sub total,VAT,Total,Signed by,Office login,Signed at,Accepted despite,Reason,Signed file"
     );
     expect(lines[1]).toContain("407712,2026-10-16,384281");
   });

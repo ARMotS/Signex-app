@@ -243,68 +243,16 @@ export function officeSheetDiscarded(c: { status: string; signedIncludesSource?:
   return c.status === "COLLECTED" && c.signedIncludesSource === true;
 }
 
-// ─── The office's decision on a credit return ────────────────────────────
-
-interface ReviewableCollection {
-  type: string;
-  originalInvoiceNo?: string | null;
-  status: string;
-  creditReview?: string | null;
-}
+// ─── Which tab a collection belongs on ───────────────────────────────────
 
 /**
- * A credit return against an invoice (CR) that came back — COLLECTED or
- * PARTIAL — needs the office to approve it for credit or reject it. CO (no
- * invoice behind it), uplifts, and collections that failed at the door have
- * nothing to credit and need no decision (the client's rule).
- *
- * One rulebook for the trip card (Complete button, badges) and the server
- * (completeTripSheet, the review route).
+ * Which tab of the Collections page it belongs on. Active: the driver still
+ * has to collect it. Completed: it has an outcome. There is no office decision
+ * after that any more — the client checks its sheets and credits by hand.
  */
-export function creditReviewRequired(c: ReviewableCollection): boolean {
-  return (
-    c.type === "CREDIT_RETURN" &&
-    !!c.originalInvoiceNo &&
-    (c.status === "COLLECTED" || c.status === "PARTIAL")
-  );
+export function collectionLifecycle(c: { status: string }): "active" | "completed" {
+  return c.status === "PENDING" ? "active" : "completed";
 }
-
-/** Needs a decision and has none yet — holds its trip open. */
-export function awaitingCreditReview(c: ReviewableCollection): boolean {
-  return creditReviewRequired(c) && !c.creditReview;
-}
-
-/**
- * Which tab of the Collections page it belongs on. Active: someone still has to
- * act — the driver (pending), or the office (a credit return awaiting its
- * decision). Completed: everything else. So a row moves by itself when its
- * status does, and a decision changed back cannot strand one.
- */
-export function collectionLifecycle(c: ReviewableCollection): "active" | "completed" {
-  return c.status === "PENDING" || awaitingCreditReview(c) ? "active" : "completed";
-}
-
-/**
- * The boxes beside "Credit Authorized by" on the office's sheet, ticked with
- * the approval or rejection. Optional, and one at a time (client decision).
- */
-export const CREDIT_CHARGES = ["CHARGED", "NO_CHARGE", "CUSTOMER_20"] as const;
-export type CreditCharge = (typeof CREDIT_CHARGES)[number];
-
-/** As the sheet prints them. */
-export const CREDIT_CHARGE_LABEL: Record<CreditCharge, string> = {
-  CHARGED: "Charged",
-  NO_CHARGE: "NO Charge",
-  CUSTOMER_20: "20% to Customer",
-};
-
-/** Quick reasons offered when rejecting; any other reason can be typed. */
-export const CREDIT_REJECT_REASONS = [
-  "Goods damaged by the customer",
-  "Wrong item returned",
-  "Not our stock",
-  "Outside the return period",
-];
 
 // ─── Why, for the office's list ──────────────────────────────────────────
 
@@ -376,14 +324,11 @@ export function collectionReasonLines(lines: ReasonLineInput[]): ReasonLine[] {
 export function collectionReasonText(c: {
   exceptionReason?: string | null;
   reasonLines?: ReasonLine[];
-  creditReview?: string | null;
-  creditReviewReason?: string | null;
 }): string {
   const parts: string[] = [];
   if (c.exceptionReason) parts.push(c.exceptionReason);
   for (const l of c.reasonLines ?? []) {
     parts.push(`${l.item}: ${[l.sheetReason, l.difference].filter(Boolean).join(" — ")}`);
   }
-  if (c.creditReview === "REJECTED" && c.creditReviewReason) parts.push(`Rejected: ${c.creditReviewReason}`);
   return parts.join("; ");
 }

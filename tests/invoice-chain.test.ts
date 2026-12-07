@@ -1,13 +1,9 @@
 import { describe, it, expect } from "vitest";
-import { chainBalance, chainStatus, type ChainCollectionFacts, type ChainFacts } from "@/lib/invoice-chain";
+import { chainStatus, latestSignedAt, returnCredited, type ChainCollectionFacts, type ChainFacts } from "@/lib/invoice-chain";
 
 const cr = (over: Partial<ChainCollectionFacts> = {}): ChainCollectionFacts => ({
-  id: "c1",
   type: "CREDIT_RETURN",
   status: "COLLECTED",
-  creditReview: "APPROVED",
-  collectedQty: 2,
-  lines: [{ id: "l1", qtyCollected: 2, type: "CREDIT_RETURN" }],
   ...over,
 });
 
@@ -15,8 +11,6 @@ const facts = (over: Partial<ChainFacts> = {}): ChainFacts => ({
   delivered: true,
   collections: [],
   creditNoteStatuses: [],
-  creditedByLine: new Map(),
-  creditedCollectionIds: new Set(),
   ...over,
 });
 
@@ -27,48 +21,53 @@ describe("chainStatus", () => {
   });
 
   it("is Collection pending while the driver has not been", () => {
-    expect(chainStatus(facts({ collections: [cr({ status: "PENDING", creditReview: null })] }))).toBe("COLLECTION_PENDING");
+    expect(chainStatus(facts({ collections: [cr({ status: "PENDING" })] }))).toBe("COLLECTION_PENDING");
   });
 
-  it("follows what came back through credit", () => {
-    const back = [cr()];
-    expect(chainStatus(facts({ collections: back }))).toBe("AWAITING_CREDIT");
-    expect(chainStatus(facts({ collections: back, creditedByLine: new Map([["l1", 1]]) }))).toBe("PARTIALLY_CREDITED");
-    expect(chainStatus(facts({ collections: back, creditedByLine: new Map([["l1", 2]]) }))).toBe("FULLY_CREDITED");
+  it("is Awaiting credit once goods are back, Credited once a signed note names the invoice", () => {
+    expect(chainStatus(facts({ collections: [cr()] }))).toBe("AWAITING_CREDIT");
+    expect(chainStatus(facts({ collections: [cr({ status: "PARTIAL" })] }))).toBe("AWAITING_CREDIT");
+    expect(chainStatus(facts({ collections: [cr()], creditNoteStatuses: ["SIGNED"] }))).toBe("FULLY_CREDITED");
   });
 
-  it("credits a collection with no sheet lines all or nothing", () => {
-    const back = [cr({ lines: [] })];
-    expect(chainStatus(facts({ collections: back }))).toBe("AWAITING_CREDIT");
-    expect(chainStatus(facts({ collections: back, creditedCollectionIds: new Set(["c1"]) }))).toBe("FULLY_CREDITED");
+  it("is Credited by a signed note even when the invoice never had a collection", () => {
+    expect(chainStatus(facts({ creditNoteStatuses: ["SIGNED"] }))).toBe("FULLY_CREDITED");
+    // A note still waiting does not credit anything yet.
+    expect(chainStatus(facts({ creditNoteStatuses: ["RECEIVED"] }))).toBe("DELIVERED");
   });
 
-  it("is an Exception for a rejected or failed collection, a note needing review, or over-crediting", () => {
-    expect(chainStatus(facts({ collections: [cr({ creditReview: "REJECTED" })] }))).toBe("EXCEPTION");
-    expect(chainStatus(facts({ collections: [cr({ status: "REFUSED", creditReview: null })] }))).toBe("EXCEPTION");
+  it("is an Exception for a failed collection or a note needing review", () => {
+    expect(chainStatus(facts({ collections: [cr({ status: "REFUSED" })] }))).toBe("EXCEPTION");
+    expect(chainStatus(facts({ collections: [cr({ status: "NOT_AVAILABLE" })] }))).toBe("EXCEPTION");
     expect(chainStatus(facts({ collections: [cr()], creditNoteStatuses: ["NEEDS_REVIEW"] }))).toBe("EXCEPTION");
-    expect(chainStatus(facts({ collections: [cr()], creditedByLine: new Map([["l1", 3]]) }))).toBe("EXCEPTION");
+  });
+
+  it("is Awaiting credit again when a return comes back after the last signed note", () => {
+    const day = (n: number) => new Date(Date.UTC(2026, 11, n));
+    const credited = cr({ collectedAt: day(1) });
+    const later = cr({ collectedAt: day(10) });
+    expect(chainStatus(facts({ collections: [credited], creditNoteStatuses: ["SIGNED"], lastSignedAt: day(5) }))).toBe("FULLY_CREDITED");
+    expect(chainStatus(facts({ collections: [credited, later], creditNoteStatuses: ["SIGNED"], lastSignedAt: day(5) }))).toBe("AWAITING_CREDIT");
+    // A second note signed after it covers it.
+    expect(chainStatus(facts({ collections: [credited, later], creditNoteStatuses: ["SIGNED", "SIGNED"], lastSignedAt: day(12) }))).toBe("FULLY_CREDITED");
+  });
+
+  it("returnCredited and latestSignedAt", () => {
+    const day = (n: number) => new Date(Date.UTC(2026, 11, n));
+    expect(returnCredited(day(1), null)).toBe(false);
+    expect(returnCredited(day(1), day(1))).toBe(true);
+    expect(returnCredited(day(2), day(1))).toBe(false);
+    expect(returnCredited(null, day(1))).toBe(true);
+    expect(
+      latestSignedAt([
+        { status: "SIGNED", signedAt: day(3) },
+        { status: "RECEIVED", signedAt: day(9) },
+        { status: "SIGNED", signedAt: day(5) },
+      ])
+    ).toEqual(day(5));
   });
 
   it("ignores uplifts", () => {
     expect(chainStatus(facts({ collections: [cr({ type: "NON_CREDIT_UPLIFT", status: "PENDING" })] }))).toBe("DELIVERED");
-  });
-});
-
-describe("chainBalance", () => {
-  it("sums collected and credited per item, and what is still outstanding", () => {
-    const rows = chainBalance(
-      [
-        { id: "a", itemCode: "618ABG", description: "BATTERY", qtyCollected: 2, type: "CREDIT_RETURN" },
-        { id: "b", itemCode: "618ABG", description: "BATTERY", qtyCollected: 1, type: "CREDIT_RETURN" },
-        { id: "c", itemCode: "RELAY", description: "12V RELAY", qtyCollected: 1, type: "CREDIT_RETURN" },
-        { id: "d", itemCode: "CRATE", description: "Plastic crate", qtyCollected: 4, type: "NON_CREDIT_UPLIFT" },
-      ],
-      new Map([["a", 2], ["c", 1]])
-    );
-    expect(rows).toEqual([
-      { item: "618ABG", description: "BATTERY", collected: 3, credited: 2, outstanding: 1 },
-      { item: "RELAY", description: "12V RELAY", collected: 1, credited: 1, outstanding: 0 },
-    ]);
   });
 });

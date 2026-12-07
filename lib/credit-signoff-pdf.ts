@@ -34,9 +34,10 @@ export type SignOffCheck =
 
 /**
  * A sign-off needs the dispatcher's typed name and drawn signature, and —
- * whenever the note's check found anything, warning or review — a reason it
- * is fine to sign anyway. The issues are not re-argued here; they are what the
- * dispatcher was shown, and they are printed on the sign-off page.
+ * whenever the note's own check found anything (its figures, a scan, another
+ * customer) — a reason it is fine to sign anyway. `issueCount` counts only
+ * those: the warnings about the invoice's delivery and collections never need
+ * a reason (lib/credit-warnings.ts). Every issue is still printed on the page.
  */
 export function validateSignOff(input: SignOffInput, issueCount: number): SignOffCheck {
   const name = typeof input.signedByName === "string" ? input.signedByName.replace(/\s+/g, " ").trim() : "";
@@ -93,8 +94,8 @@ export interface SignOffPageData {
     productCode: string | null;
     description: string;
     qty: number;
-    allocations: { collectionNo: string; qty: number }[];
   }[];
+  /** The credit returns recorded against the invoice — for information only. */
   collections: { collectionNo: string; status: string; collectedAt: Date | null }[];
   acknowledged: { message: string }[];
   acknowledgement: string | null;
@@ -177,9 +178,9 @@ export async function buildSignedCreditNotePdf(
   const font = await doc.embedFont(StandardFonts.Helvetica);
   const bold = await doc.embedFont(StandardFonts.HelveticaBold);
 
-  const cols = { code: MARGIN, desc: MARGIN + 80, qty: PAGE_WIDTH - MARGIN - 150, against: PAGE_WIDTH - MARGIN - 110 };
+  const cols = { code: MARGIN, desc: MARGIN + 80, qty: PAGE_WIDTH - MARGIN - 40 };
   const tableHeader = (c: Cursor) => {
-    for (const [label, x] of [["PRODUCT", cols.code], ["DESCRIPTION", cols.desc], ["QTY", cols.qty], ["COLLECTED ON", cols.against]] as const) {
+    for (const [label, x] of [["PRODUCT", cols.code], ["DESCRIPTION", cols.desc], ["QTY", cols.qty]] as const) {
       c.text(label, x, 7, bold, muted);
     }
     c.y -= 6;
@@ -196,31 +197,27 @@ export async function buildSignedCreditNotePdf(
     ["Customer", [data.customerName, data.accountNo].filter(Boolean).join(" · ") || null],
     ["Total", `${money(data.total)} (sub total ${money(data.subtotal)}, VAT ${money(data.vatAmount)})`],
     [
-      "Collections",
+      "Collections on the invoice",
       data.collections.length
         ? data.collections
             .map((col) => `${col.collectionNo} (${col.status.toLowerCase()}${col.collectedAt ? `, ${formatSaDate(col.collectedAt)}` : ""})`)
             .join(", ")
-        : "None linked",
+        : "None recorded",
     ],
   ]);
 
-  // ── Lines: what is credited, and what came back that it pays for ──
+  // ── Lines: what is credited ──
   c.y -= 4;
   c.need(40);
   tableHeader(c);
   for (const line of data.lines) {
     const desc = wrapText(pdfText(line.description), font, 9, cols.qty - cols.desc - 10);
-    const against = line.allocations.length
-      ? line.allocations.map((a) => `${a.qty} on ${a.collectionNo}`).join(", ")
-      : "not matched";
     const before = c.page;
     c.need(desc.length * 11 + 8);
     if (c.page !== before) tableHeader(c); // the table carries on over the page
     c.text(pdfText(line.productCode ?? "—").slice(0, 14) || "—", cols.code, 9, font);
     desc.forEach((t, i) => c.page.drawText(t, { x: cols.desc, y: c.y - i * 11, size: 9, font, color: ink }));
     c.text(String(line.qty), cols.qty, 9, bold);
-    c.text(pdfText(against).slice(0, 30), cols.against, 8, font, line.allocations.length ? ink : amber);
     c.y -= desc.length * 11 + 6;
   }
 
@@ -250,7 +247,7 @@ export async function buildSignedCreditNotePdf(
   c.need(150);
   c.line();
   c.y -= 18;
-  c.text("Checked against the goods collected and approved for credit.", MARGIN, 9, font);
+  c.text("Checked and signed off for credit.", MARGIN, 9, font);
   c.y -= 20;
   c.text("SIGNED OFF BY", MARGIN, 8, font, muted);
   c.y -= 12;
@@ -269,50 +266,4 @@ export async function buildSignedCreditNotePdf(
 
   doc.setSubject(`CreditNote:${data.creditNo}:SIGNED`);
   return { pdf: Buffer.from(await doc.save()), includesSource };
-}
-
-export interface CreditReference {
-  creditNo: string;
-  creditDate: Date | null;
-  invoiceNo: string | null;
-  total: number | null;
-  /** What this note credits out of THIS collection. */
-  lines: { productCode: string | null; description: string; qty: number }[];
-  signedByName: string;
-  signedAt: Date;
-}
-
-/**
- * A collection's signed receipt with a CREDIT NOTE REFERENCE page appended:
- * the receipt then shows, on its own, that the goods it records were credited
- * and by which note. Throws if the receipt cannot be read — the caller leaves
- * it as it was and says so.
- */
-export async function appendCreditReference(receipt: Buffer, ref: CreditReference): Promise<Buffer> {
-  const doc = await PDFDocument.load(receipt);
-  const font = await doc.embedFont(StandardFonts.Helvetica);
-  const bold = await doc.embedFont(StandardFonts.HelveticaBold);
-  const c = new Cursor(doc);
-  title(c, bold, "CREDIT NOTE REFERENCE");
-  rows(c, font, bold, [
-    ["Credit note", ref.creditNo],
-    ["Credit date", day(ref.creditDate)],
-    ["Credits invoice", ref.invoiceNo],
-    ["Credit total", money(ref.total)],
-    ["Signed off", `${ref.signedByName} · ${stamp(ref.signedAt)}`],
-  ]);
-  c.y -= 4;
-  c.need(30);
-  c.text("CREDITED FROM THIS COLLECTION", MARGIN, 8, bold, muted);
-  c.y -= 14;
-  if (ref.lines.length === 0) {
-    c.text("Nothing on this note was matched to this collection's lines.", MARGIN, 9, font, muted);
-  }
-  for (const line of ref.lines) {
-    const text = wrapText(pdfText(`${line.qty} × ${line.productCode ?? ""} ${line.description}`.replace(/\s+/g, " ")), font, 9, PAGE_WIDTH - MARGIN * 2);
-    c.need(text.length * 11 + 2);
-    text.forEach((l, i) => c.page.drawText(l, { x: MARGIN, y: c.y - i * 11, size: 9, font, color: ink }));
-    c.y -= text.length * 11 + 2;
-  }
-  return Buffer.from(await doc.save());
 }

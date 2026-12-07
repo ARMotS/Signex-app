@@ -7,15 +7,16 @@ import { DocChip, StatusBadge as Badge, collectionKind, collectionTone, creditNo
 import RecordFilterBar, { Highlight, type FilterBarConfig } from "@/components/admin/RecordFilterBar";
 import { usePagedRecords, useRecordFilters } from "@/hooks/useRecordFilters";
 import Pager from "@/components/ui/Pager";
+import { isChainWarning, issuesNeedingReason } from "@/lib/credit-warnings";
 
 /**
  * Credit notes from the accounting software, read off the branch's credits
- * folder and matched to the invoice they credit and the collections whose
- * goods they pay for.
+ * folder and matched to the invoice they credit — the invoice only. Any
+ * invoice can be signed against; what Signex knows about its delivery and
+ * collections is shown as warnings (lib/credit-warnings.ts), never blocking.
  *
  * The folder is looked at while this page is open (the list polls; the
  * server throttles the folder check per scope) and on "Check folder".
- * Signing off comes in a later step; this page is where a note is checked.
  */
 
 type Status = "RECEIVED" | "NEEDS_REVIEW" | "SIGNED" | "REJECTED";
@@ -37,11 +38,8 @@ interface CreditRow {
   status: Status;
   reviewCount: number;
   warningCount: number;
-  /** Waiting on the office's approval of the collection it pays for. */
-  awaitingApproval?: boolean;
-  /** Pays for a collection the office rejected for credit. */
-  collectionRejected?: boolean;
-  collectionNos: string[];
+  /** What Signex knows about the invoice; absent from a server on the previous bundle. */
+  chainWarnings?: { code: string; message: string }[];
   sourceFilename: string;
   sourceFolder: string;
   fileError: string | null;
@@ -62,12 +60,6 @@ interface Folder {
   path: string | null;
   checkedAt: string | null;
   error: string | null;
-}
-
-interface Allocation {
-  collectionLineId: string;
-  collectionNo: string;
-  qty: number;
 }
 
 interface CreditDetail {
@@ -104,22 +96,17 @@ interface CreditDetail {
     unitPrice: number | null;
     discountPct: number | null;
     nett: number | null;
-    match: { status: "MATCHED" | "OVER" | "NOT_COLLECTED"; uncoveredQty: number; allocations: Allocation[] } | null;
   }[];
-  collections: {
-    linkId: string;
-    source: "AUTO" | "MANUAL" | "EXCLUDED";
-    linkedBy: string | null;
+  /** The credit returns recorded against the invoice — information only. */
+  invoiceCollections?: {
     id: string;
     collectionNo: string;
     originalInvoiceNo: string | null;
     status: string;
     customerName: string | null;
     collectedAt: string | null;
-    hasVariance: boolean;
-    lines: { id: string; lineNo: number; itemCode: string | null; description: string; qtyListed: number; qtyCollected: number | null; isExtra: boolean; type: string }[];
+    signedFilePath: string | null;
   }[];
-  candidates: { id: string; collectionNo: string; originalInvoiceNo: string | null; customerName: string | null; collectedAt: string | null; status: string }[];
   signedByName: string | null;
   signedByLogin: string | null;
   signedAt: string | null;
@@ -135,8 +122,22 @@ interface CreditDetail {
   emailError?: string | null;
   rejectedBy: string | null;
   rejectedAt: string | null;
-  allocations: { lineNo: number; collectionNo: string; qty: number }[];
 }
+
+/** A chain warning, in a few words for the list row. */
+const CHAIN_WARNING_SHORT: Record<string, string> = {
+  INVOICE_UNKNOWN: "Invoice not on record",
+  INVOICE_NOT_SIGNED: "Delivery not signed",
+  NO_COLLECTION: "No collection",
+  COLLECTION_NOT_SIGNED: "Collection not signed",
+};
+const COLLECTION_STATUS_LABEL: Record<string, string> = {
+  PENDING: "Not collected yet",
+  COLLECTED: "Collected",
+  PARTIAL: "Partly collected",
+  NOT_AVAILABLE: "Not available",
+  REFUSED: "Refused",
+};
 
 const STATUS_LABEL: Record<Status, string> = {
   RECEIVED: "Ready to sign",
@@ -422,7 +423,7 @@ export default function CreditsPage() {
                 <th className="px-4 py-2.5">Date</th>
                 <th className="px-4 py-2.5">Invoice</th>
                 <th className="px-4 py-2.5">Customer</th>
-                <th className="px-4 py-2.5">Collections</th>
+                <th className="px-4 py-2.5">About the invoice</th>
                 <th className="px-4 py-2.5 text-right">Total</th>
                 <th className="px-4 py-2.5">Status</th>
               </tr>
@@ -447,20 +448,27 @@ export default function CreditsPage() {
                     {r.invoiceNo ? <DocChip kind="INV" number={r.invoiceNo} tone="ref" /> : "—"}
                   </td>
                   <td className="px-4 py-2.5">{r.customerName ? <Highlight text={r.customerName} query={filters.q} /> : "—"}</td>
-                  <td className="px-4 py-2.5 font-mono text-xs">
-                    {r.collectionNos.length ? r.collectionNos.join(", ") : <span className="text-ink-muted">none</span>}
+                  <td className="px-4 py-2.5">
+                    {/* Warnings only: they never hold a note back. */}
+                    {r.chainWarnings && r.chainWarnings.length > 0 ? (
+                      <span className="inline-flex flex-wrap gap-1">
+                        {[...new Set(r.chainWarnings.map((w) => w.code))].map((code) => (
+                          <Badge
+                            key={code}
+                            tone="amber"
+                            title={r.chainWarnings!.filter((w) => w.code === code).map((w) => w.message).join("\n")}
+                          >
+                            {CHAIN_WARNING_SHORT[code] ?? code}
+                          </Badge>
+                        ))}
+                      </span>
+                    ) : (
+                      <span className="text-[11px] font-mono text-ink-muted">—</span>
+                    )}
                   </td>
                   <td className="px-4 py-2.5 font-mono text-right whitespace-nowrap">{money(r.total)}</td>
                   <td className="px-4 py-2.5 whitespace-nowrap">
-                    {/* Not "ready to sign" until the collection it pays for
-                        is approved — say which it is waiting on. */}
-                    {r.awaitingApproval && (r.status === "RECEIVED" || r.status === "NEEDS_REVIEW") ? (
-                      <Badge tone="amber" dot title="Approve the collection on its trip card first">Awaiting approval</Badge>
-                    ) : r.collectionRejected && (r.status === "RECEIVED" || r.status === "NEEDS_REVIEW") ? (
-                      <Badge tone="red" dot title="The collection was rejected for credit — reject this note">Collection rejected</Badge>
-                    ) : (
-                      <StatusBadge status={r.status} />
-                    )}
+                    <StatusBadge status={r.status} />
                     {r.status === "SIGNED" && r.filingError && (
                       <Badge tone="amber" title={r.filingError} className="ml-2">Filing pending</Badge>
                     )}
@@ -469,12 +477,8 @@ export default function CreditsPage() {
                         {r.emailStatus === "NO_EMAIL" ? "No email address" : "Email failed"}
                       </Badge>
                     )}
-                    {r.status !== "SIGNED" && r.status !== "REJECTED" && (r.reviewCount > 0 || r.warningCount > 0) && (
-                      <span className="ml-2 text-[11px] font-mono text-ink-muted">
-                        {r.reviewCount > 0 && <span className="text-ink-amber">{r.reviewCount} to check</span>}
-                        {r.reviewCount > 0 && r.warningCount > 0 && " · "}
-                        {r.warningCount > 0 && `${r.warningCount} note${r.warningCount === 1 ? "" : "s"}`}
-                      </span>
+                    {r.status !== "SIGNED" && r.status !== "REJECTED" && r.reviewCount > 0 && (
+                      <span className="ml-2 text-[11px] font-mono text-ink-amber">{r.reviewCount} to check</span>
                     )}
                   </td>
                 </tr>
@@ -550,7 +554,9 @@ function CreditDetailPanel({ id, onClose, onChanged }: { id: string; onClose: ()
 
   const live = note && (note.status === "RECEIVED" || note.status === "NEEDS_REVIEW");
   const reviews = note?.issues.filter((i) => i.level === "review") ?? [];
-  const warnings = note?.issues.filter((i) => i.level === "warning") ?? [];
+  // The note's own notes, and what Signex knows about its invoice, apart.
+  const warnings = note?.issues.filter((i) => i.level === "warning" && !isChainWarning(i)) ?? [];
+  const chainWarnings = note?.issues.filter(isChainWarning) ?? [];
 
   return (
     <div className="fixed inset-0 z-50 flex justify-end bg-black/40 animate-fade-in" onClick={onClose}>
@@ -626,6 +632,17 @@ function CreditDetailPanel({ id, onClose, onChanged }: { id: string; onClose: ()
                   </ul>
                 </div>
               )}
+              {live && chainWarnings.length > 0 && (
+                <div className="px-4 py-3 rounded border bg-ink-amber-dim border-ink-amber/20">
+                  <p className="font-mono text-xs text-ink-amber uppercase tracking-wide mb-1">About the invoice</p>
+                  <ul className="text-sm text-ink-black list-disc pl-5 space-y-0.5">
+                    {chainWarnings.map((i, n) => <li key={n}>{i.message}</li>)}
+                  </ul>
+                  <p className="text-[11px] text-ink-muted mt-1">
+                    For your information — the note can still be signed, and these are recorded with the sign-off.
+                  </p>
+                </div>
+              )}
               {note.status !== "REJECTED" && warnings.length > 0 && (
                 <div className="px-4 py-3 rounded border bg-ink-surface border-ink-border">
                   <p className="font-mono text-xs text-ink-muted uppercase tracking-wide mb-1">Notes</p>
@@ -691,7 +708,6 @@ function CreditDetailPanel({ id, onClose, onChanged }: { id: string; onClose: ()
                           <th className="px-3 py-2">Description</th>
                           <th className="px-3 py-2 text-right">Qty</th>
                           <th className="px-3 py-2 text-right">Nett</th>
-                          <th className="px-3 py-2">Collected</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -708,32 +724,6 @@ function CreditDetailPanel({ id, onClose, onChanged }: { id: string; onClose: ()
                             <td className="px-3 py-2 font-mono text-right whitespace-nowrap">
                               {money(l.nett)}
                               {l.discountPct ? <span className="block text-[11px] text-ink-muted">less {l.discountPct}%</span> : null}
-                            </td>
-                            <td className="px-3 py-2 text-xs font-mono">
-                              {!l.match && note.status === "SIGNED" ? (
-                                // Signed: what it was frozen at, at signing.
-                                note.allocations.some((a) => a.lineNo === l.lineNo) ? (
-                                  <span className="text-ink-green">
-                                    ✓ {note.allocations.filter((a) => a.lineNo === l.lineNo).map((a) => `${a.qty} on ${a.collectionNo}`).join(", ")}
-                                  </span>
-                                ) : (
-                                  <span className="text-ink-muted">not matched</span>
-                                )
-                              ) : !l.match ? (
-                                <span className="text-ink-muted">—</span>
-                              ) : l.match.status === "MATCHED" ? (
-                                <span className="text-ink-green">
-                                  ✓ {l.match.allocations.map((a) => `${a.qty} on ${a.collectionNo}`).join(", ")}
-                                </span>
-                              ) : l.match.status === "OVER" ? (
-                                <span className="text-ink-amber">
-                                  {l.match.uncoveredQty} more than came back
-                                  {l.match.allocations.length > 0 &&
-                                    ` (${l.match.allocations.map((a) => `${a.qty} on ${a.collectionNo}`).join(", ")})`}
-                                </span>
-                              ) : (
-                                <span className="text-ink-amber">not collected</span>
-                              )}
                             </td>
                           </tr>
                         ))}
@@ -754,79 +744,33 @@ function CreditDetailPanel({ id, onClose, onChanged }: { id: string; onClose: ()
                 </div>
               </div>
 
-              {/* Collections */}
+              {/* The credit returns against the invoice — for information. */}
               <div>
-                <h3 className="font-mono text-xs text-ink-muted uppercase tracking-wide mb-2">Collections this note pays for</h3>
-                {note.collections.length === 0 ? (
-                  <p className="text-sm text-ink-muted">
-                    None yet. Collections are found through the invoice; link one below if it was booked against another.
-                  </p>
+                <h3 className="font-mono text-xs text-ink-muted uppercase tracking-wide mb-2">Collections against this invoice</h3>
+                {(note.invoiceCollections ?? []).length === 0 ? (
+                  <p className="text-sm text-ink-muted">None recorded in Signex.</p>
                 ) : (
-                  <ul className="space-y-2">
-                    {note.collections.map((c) => (
-                      <li
-                        key={c.linkId}
-                        className={`border rounded px-3 py-2 ${c.source === "EXCLUDED" ? "border-dashed border-ink-border opacity-60" : "border-ink-border"}`}
-                      >
-                        <div className="flex flex-wrap items-center gap-2 text-sm">
-                          <DocChip kind={collectionKind({ type: "CREDIT_RETURN", originalInvoiceNo: c.originalInvoiceNo })} number={c.collectionNo} tone={collectionTone(c.status)} />
-                          <span className="text-[11px] font-mono text-ink-muted">
-                            {c.status.toLowerCase()} {c.collectedAt ? `· ${ago(c.collectedAt)}` : ""}
-                            {" · "}
-                            {c.source === "AUTO" ? "found through the invoice" : c.source === "MANUAL" ? `linked by ${c.linkedBy ?? "the office"}` : "taken off this note"}
-                          </span>
-                          {live && (
-                            <button
-                              onClick={() => act(c.linkId, { action: c.source === "EXCLUDED" ? "link" : "unlink", collectionId: c.id })}
-                              disabled={!!busy}
-                              className={`act ml-auto ${c.source === "EXCLUDED" ? "" : "act-danger"}`}
-                            >
-                              {c.source === "EXCLUDED" ? "Put back" : "Not this one"}
-                            </button>
-                          )}
-                        </div>
-                        {c.source !== "EXCLUDED" && (
-                          <p className="text-xs text-ink-muted mt-1">
-                            {c.lines.length === 0
-                              ? "Recorded without sheet lines."
-                              : c.lines
-                                  .filter((cl) => cl.type === "CREDIT_RETURN")
-                                  .map((cl) => `${cl.itemCode ?? cl.description}: ${cl.qtyCollected ?? 0} of ${cl.qtyListed}${cl.isExtra ? " (extra)" : ""}`)
-                                  .join(" · ")}
-                          </p>
+                  <ul className="space-y-1.5">
+                    {(note.invoiceCollections ?? []).map((c) => (
+                      <li key={c.id} className="flex flex-wrap items-center gap-2 text-sm">
+                        <DocChip kind={collectionKind({ type: "CREDIT_RETURN", originalInvoiceNo: c.originalInvoiceNo })} number={c.collectionNo} tone={collectionTone(c.status)} />
+                        <span className="text-[11px] font-mono text-ink-muted">
+                          {COLLECTION_STATUS_LABEL[c.status] ?? c.status.toLowerCase()}
+                          {c.collectedAt ? ` · ${ago(c.collectedAt)}` : ""}
+                        </span>
+                        {c.signedFilePath && (
+                          <a
+                            href={`/api/collections/document/${encodeURIComponent(c.signedFilePath)}?signed=true`}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="act ml-auto"
+                          >
+                            Receipt
+                          </a>
                         )}
                       </li>
                     ))}
                   </ul>
-                )}
-
-                {live && note.candidates.length > 0 && (
-                  <div className="mt-3">
-                    <p className="text-[11px] font-mono text-ink-muted uppercase tracking-wide mb-1">Could also be</p>
-                    <ul className="space-y-1">
-                      {note.candidates.map((c) => (
-                        <li key={c.id} className="flex flex-wrap items-center gap-2 text-sm">
-                          <DocChip kind={collectionKind({ type: "CREDIT_RETURN", originalInvoiceNo: c.originalInvoiceNo })} number={c.collectionNo} tone={collectionTone(c.status)} />
-                          <span className="text-[11px] font-mono text-ink-muted inline-flex items-center gap-1.5 flex-wrap">
-                            {c.customerName}
-                            {c.originalInvoiceNo && (
-                              <>
-                                · against <DocChip kind="INV" number={c.originalInvoiceNo} tone="ref" />
-                              </>
-                            )}
-                            {c.collectedAt ? ` · ${ago(c.collectedAt)}` : ""}
-                          </span>
-                          <button
-                            onClick={() => act(c.id, { action: "link", collectionId: c.id })}
-                            disabled={!!busy}
-                            className="act act-green ml-auto"
-                          >
-                            Link
-                          </button>
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
                 )}
               </div>
 
@@ -841,6 +785,7 @@ function CreditDetailPanel({ id, onClose, onChanged }: { id: string; onClose: ()
                     onChanged();
                   }}
                   onReject={(reason) => act("reject", { action: "reject", reason })}
+                  onStale={() => setVersion((v) => v + 1)}
                   busy={!!busy}
                 />
               )}
@@ -995,6 +940,7 @@ function SignOffForm({
   onDone,
   onReject,
   busy,
+  onStale,
 }: {
   id: string;
   issues: Issue[];
@@ -1002,6 +948,8 @@ function SignOffForm({
   onDone: () => void;
   onReject: (reason: string) => void;
   busy: boolean;
+  /** Reload the note: its invoice warnings changed before it was signed. */
+  onStale?: () => void;
 }) {
   const padRef = useRef<SignaturePadHandle>(null);
   const [name, setName] = useState("");
@@ -1012,10 +960,11 @@ function SignOffForm({
   const [rejecting, setRejecting] = useState(false);
   const [rejectReason, setRejectReason] = useState("");
 
-  // A note follows from the office approving the collection it pays for:
-  // until then (or if it was rejected) there is nothing to sign past.
-  const blocker = issues.find((i) => i.code === "COLLECTION_NOT_APPROVED" || i.code === "COLLECTION_REJECTED") ?? null;
-  const ready = canSign && !blocker && name.trim().length >= 2 && hasSignature && (issues.length === 0 || ack.trim().length >= 5);
+  // Only the note's own issues need a reason; the invoice warnings are
+  // recorded with the sign-off, never in the way.
+  const needReason = issuesNeedingReason(issues);
+  const chainWarnings = issues.filter(isChainWarning);
+  const ready = canSign && name.trim().length >= 2 && hasSignature && (needReason.length === 0 || ack.trim().length >= 5);
 
   const sign = async () => {
     const signatureImage = padRef.current?.toDataURL();
@@ -1029,11 +978,20 @@ function SignOffForm({
       const res = await fetch(`/api/credit-notes/${id}/sign`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ signedByName: name.trim(), signatureImage, acknowledgement: ack.trim() }),
+        body: JSON.stringify({
+          signedByName: name.trim(),
+          signatureImage,
+          acknowledgement: ack.trim(),
+          // What this screen listed: a warning that appeared since is shown
+          // before it is recorded as acknowledged (409 WARNINGS_CHANGED).
+          shownWarnings: chainWarnings.map((w) => w.message),
+        }),
       });
       const data = await res.json();
-      if (!res.ok) setError(data.error || "The credit note could not be signed");
-      else onDone();
+      if (!res.ok) {
+        setError(data.error || "The credit note could not be signed");
+        if (data.code === "WARNINGS_CHANGED") onStale?.();
+      } else onDone();
     } catch {
       setError("Network error");
     } finally {
@@ -1048,19 +1006,20 @@ function SignOffForm({
         <p className="text-sm text-ink-amber">
           This note was not read properly, so it cannot be signed. Read it again, or reject it.
         </p>
-      ) : blocker ? (
-        <p className={`text-sm ${blocker.code === "COLLECTION_REJECTED" ? "text-ink-red" : "text-ink-amber"}`}>
-          {blocker.message}{" "}
-          {blocker.code === "COLLECTION_REJECTED"
-            ? "A credit note for a rejected collection is not signed — reject the note below."
-            : "It becomes ready to sign as soon as the collection is approved."}
-        </p>
       ) : (
         <>
-          {issues.length > 0 && (
+          {chainWarnings.length > 0 && (
+            <div className="text-xs text-ink-black">
+              <p className="text-[color:var(--tone-amber-fg)]">Signing records what is known about the invoice now:</p>
+              <ul className="list-disc pl-5 mt-0.5 space-y-0.5">
+                {chainWarnings.map((w, n) => <li key={n}>{w.message}</li>)}
+              </ul>
+            </div>
+          )}
+          {needReason.length > 0 && (
             <label className="block">
               <span className="text-xs text-ink-black">
-                The check above found {issues.length} thing{issues.length === 1 ? "" : "s"}. Why is it fine to sign anyway?
+                The check above found {needReason.length} thing{needReason.length === 1 ? "" : "s"} on the note. Why is it fine to sign anyway?
               </span>
               <textarea
                 value={ack}
@@ -1094,7 +1053,7 @@ function SignOffForm({
       )}
 
       <div className="flex flex-wrap items-center gap-2">
-        {canSign && !blocker && (
+        {canSign && (
           <button
             onClick={sign}
             disabled={!ready || signing || busy}

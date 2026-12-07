@@ -55,9 +55,11 @@ interface PdfViewerProps {
   src: string;
   title: string;
   className?: string;
+  /** Shown instead of the server's message when the document is not there (404). */
+  notFoundText?: string;
 }
 
-export default function PdfViewer({ src, title, className = "" }: PdfViewerProps) {
+export default function PdfViewer({ src, title, className = "", notFoundText }: PdfViewerProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const [state, setState] = useState<"loading" | "ready" | "error">("loading");
   const [errorText, setErrorText] = useState("");
@@ -84,6 +86,7 @@ export default function PdfViewer({ src, title, className = "" }: PdfViewerProps
         // "not found" instead of a parse error.
         const res = await fetch(src);
         if (!res.ok) {
+          if (res.status === 404 && notFoundText) throw new Error(notFoundText);
           const body = await res.json().catch(() => ({}));
           throw new Error(body.error || `Could not load the document (${res.status})`);
         }
@@ -127,7 +130,7 @@ export default function PdfViewer({ src, title, className = "" }: PdfViewerProps
     return () => {
       cancelled = true;
     };
-  }, [src, title]);
+  }, [src, title, notFoundText]);
 
   return (
     <div className={`relative overflow-y-auto bg-ink-surface ${className}`}>
