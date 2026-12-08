@@ -109,13 +109,23 @@ describe("readCourierSheet", () => {
   });
 
   it("reads a placeholder in the customer cell as blank: the row stays with the customer above", () => {
-    const result = read([HEAD, ["W1", "Kilo", "1001", "", "1"], ["W2", "Lima", "1002", "", ""], ["W2", "-", "1003", "", ""], ["W2", "…", "1004", "", ""]]);
-    expect(result.ok && result.sheet.lines.map((l) => l.customerKey)).toEqual(["kilo", "lima", "lima", "lima"]);
+    const result = read([
+      HEAD,
+      ["W1", "Kilo", "1001", "", "1"],
+      ["W2", "Lima", "1002", "", ""],
+      ["W2", "-", "1003", "", ""],
+      ["W2", "…", "1004", "", ""],
+      ["W2", "N/A", "1005", "", ""],
+      ["W2", "0", "1006", "", ""],
+      ["W2", "nil", "1007", "", ""],
+    ]);
+    expect(result.ok && result.sheet.lines.map((l) => l.customerKey)).toEqual(["kilo", "lima", "lima", "lima", "lima", "lima", "lima"]);
     expect(result.ok && result.sheet.customers.map((c) => c.name)).toEqual(["Kilo", "Lima"]);
   });
 
   it("refuses a sheet whose only customer cells are placeholders", () => {
     expect(read([HEAD, ["W1", "-", "1001", "", "1"]])).toMatchObject({ ok: false, code: "NO_CUSTOMER" });
+    expect(read([HEAD, ["W1", "N/A", "1001", "", "1"]])).toMatchObject({ ok: false, code: "NO_CUSTOMER" });
   });
 
   it("refuses a sheet that names no customer", () => {

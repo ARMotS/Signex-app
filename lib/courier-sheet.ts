@@ -8,6 +8,7 @@
  * every rule is tested on its own.
  */
 
+import { isPlaceholderCell } from "./import-fields";
 import { normalizeInvoiceNo, type InvoiceNoPattern } from "./invoice-number";
 import type { MappedSheet } from "./sheet-mapping";
 
@@ -185,11 +186,11 @@ export function readCourierSheet(
   for (const row of mapped.rows) {
     const invoiceNo = text(row.values.invoiceNumber);
     waybill = text(row.values.waybillNo) || waybill;
-    // Only a real name replaces the one carried down: a "-" or "…" in the
-    // cell is a blank, never a customer of its own (each customer is emailed
-    // its own invoices).
+    // Only a real name replaces the one carried down: "-", "…", "0", "N/A",
+    // "NIL" in the cell are blanks (as on trip sheets, isPlaceholderCell),
+    // never a customer of their own (each customer is emailed its own invoices).
     const named = text(row.values.customerName);
-    if (companyKey(named)) customer = named;
+    if (companyKey(named) && !isPlaceholderCell(named)) customer = named;
     if (!invoiceNo) continue;
     const courier = text(row.values.courierCompany);
     if (courier && !couriers.has(companyKey(courier))) couriers.set(companyKey(courier), courier);

@@ -16,7 +16,7 @@ import { scopedPrisma } from "./db-scoped";
 import { readInvoiceNoPattern } from "./config";
 import { ensureInvoices } from "./invoice-registry";
 import { buildInvoiceLookup, matchInvoiceFile } from "./invoice-number";
-import { listInvoiceFiles } from "./invoices";
+import { listInvoiceFiles, type InvoiceFile } from "./invoices";
 import { logAudit } from "./audit";
 import { parseWithTemplate, readGrid } from "./sheet-mapping";
 import { chooseTemplate, templateRef, templateSnapshot, type TemplatePrompt } from "./sheet-templates";
@@ -87,10 +87,13 @@ async function gatherFacts(
   tenantId: string,
   lines: { invoiceNo: string; invoiceNoNormalized: string | null }[],
   customers: CustomerRef[],
-  opts: { excludeSheetId?: string } = {}
+  opts: { excludeSheetId?: string; invoiceFiles?: SharedInvoiceListing } = {}
 ): Promise<{ facts: LineFacts[]; contacts: Map<string, ContactMatch | null> }> {
   const db = scopedPrisma(tenantId);
-  const [files, pattern] = await Promise.all([listInvoiceFiles(tenantId), readInvoiceNoPattern(tenantId)]);
+  const [files, pattern] = await Promise.all([
+    Promise.resolve(opts.invoiceFiles ?? listInvoiceFiles(tenantId)),
+    readInvoiceNoPattern(tenantId),
+  ]);
   const lookup = buildInvoiceLookup(files, 3, pattern);
   const signedFiles = new Set(files.filter((f) => f.isSigned).map((f) => f.filename.toLowerCase()));
   const keys = lines.map((l) => l.invoiceNoNormalized).filter((k): k is string => !!k);
@@ -185,7 +188,18 @@ interface ReadInput {
 }
 
 /** Read a courier trip sheet and check it, without saving anything. */
-export async function previewCourierSheet(tenantId: string, input: ReadInput): Promise<CourierPreview> {
+/**
+ * The invoice folder listed once and shared by several imports (the folder
+ * look reads up to INBOX_PER_LOOK sheets; listing a big folder for each one
+ * ran the look past its time limit). Seconds old at most — a look is short.
+ */
+export type SharedInvoiceListing = InvoiceFile[] | Promise<InvoiceFile[]>;
+
+export async function previewCourierSheet(
+  tenantId: string,
+  input: ReadInput,
+  { invoiceFiles }: { invoiceFiles?: SharedInvoiceListing } = {}
+): Promise<CourierPreview> {
   if (!/\.xlsx?$/i.test(input.filename)) {
     throw new CourierError("UNSUPPORTED_FILE", "Courier trip sheets are imported from Excel (.xlsx or .xls).", 400);
   }
@@ -225,7 +239,7 @@ export async function previewCourierSheet(tenantId: string, input: ReadInput): P
 
   const { sheet } = read;
   const [{ facts, contacts }, existing] = await Promise.all([
-    gatherFacts(tenantId, sheet.lines, sheet.customers),
+    gatherFacts(tenantId, sheet.lines, sheet.customers, { invoiceFiles }),
     scopedPrisma(tenantId).courierTripSheet.findFirst({
       where: { courierSheetNo: sheet.courierSheetNo },
       select: { id: true, status: true },
@@ -267,9 +281,9 @@ export async function importCourierSheet(
   tenantId: string,
   input: ReadInput,
   by: { id: string; name: string | null },
-  { originalItemId }: { originalItemId?: string } = {}
+  { originalItemId, invoiceFiles }: { originalItemId?: string; invoiceFiles?: SharedInvoiceListing } = {}
 ): Promise<{ id: string; preview: CourierPreview }> {
-  const preview = await previewCourierSheet(tenantId, input);
+  const preview = await previewCourierSheet(tenantId, input, { invoiceFiles });
   if (preview.duplicateOf) {
     throw new CourierError(
       "DUPLICATE",
@@ -642,15 +656,19 @@ export async function linkCourierContact(
   if (!contact) throw new CourierError("NOT_FOUND", "Contact not found", 404);
 
   const statuses = collected ? [...COURIER_COMPLETED_STATUSES] : OPEN;
-  await db.$transaction(async (tx) => {
+  const linked = await db.$transaction(async (tx) => {
     const still = await tx.courierTripSheet.count({ where: { id, status: { in: statuses } } });
-    if (still !== 1) return;
-    await tx.courierTripSheetCustomer.updateMany({
+    if (still !== 1) return false;
+    const done = await tx.courierTripSheetCustomer.updateMany({
       where: { id: customer.id, courierSheetId: id },
       data: { contactId: contact.id, ...(collected ? { customerEmail: contact.email?.trim() || null } : {}) },
     });
     await refreshSheetCustomers(tenantId, id, tx);
+    return done.count === 1;
   });
+  // The courier signed (or the customer left the sheet) since the check
+  // above: nothing was linked, so nothing is logged or sent.
+  if (!linked) throw new CourierError("NOT_OPEN", "The sheet changed while the contact was being linked — reload it.", 409);
 
   const forWhom = customers.length > 1 ? ` for ${customer.customerName}` : "";
   await logAudit({
@@ -673,18 +691,25 @@ export async function removeCourierInvoice(tenantId: string, id: string, lineId:
   const db = scopedPrisma(tenantId);
   const lines = await db.courierTripSheetInvoice.findMany({
     where: { courierSheetId: id },
-    select: { id: true, invoiceNo: true, waybillNo: true },
+    select: { id: true, invoiceNo: true, waybillNo: true, parcels: true },
   });
   const line = lines.find((l) => l.id === lineId);
   if (!line) throw new CourierError("NOT_FOUND", "That invoice is not on this sheet", 404);
   if (lines.length === 1) {
     throw new CourierError("LAST_INVOICE", "This is the only invoice on the sheet — delete the sheet instead.", 409);
   }
-  const waybills = [...new Set(lines.filter((l) => l.id !== lineId).map((l) => l.waybillNo))];
+  const rest = lines.filter((l) => l.id !== lineId);
+  const waybills = [...new Set(rest.map((l) => l.waybillNo))];
+  // Parcels as the import totals them: every counted row of what is left. A
+  // sheet whose rows carry no count at all keeps the total it has.
+  const counted = rest.filter((l) => l.parcels !== null);
+  const parcels = lines.some((l) => l.parcels !== null)
+    ? { parcels: counted.length ? counted.reduce((sum, l) => sum + l.parcels!, 0) : null }
+    : {};
   await db.$transaction(async (tx) => {
     // The sheet first, and only while it is open: one signed for since the
     // check above keeps every invoice its handover covered.
-    const open = await tx.courierTripSheet.updateMany({ where: { id, status: { in: OPEN } }, data: { waybills } });
+    const open = await tx.courierTripSheet.updateMany({ where: { id, status: { in: OPEN } }, data: { waybills, ...parcels } });
     if (open.count !== 1) {
       throw new CourierError("NOT_OPEN", "The sheet changed while the invoice was being removed — reload it.", 409);
     }

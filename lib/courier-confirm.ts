@@ -74,7 +74,9 @@ export type CourierEmailOutcome =
   | "in_flight"
   /** Not collected yet, or its signed copies are not all filed. */
   | "not_ready"
-  | "not_found";
+  | "not_found"
+  /** A Resend that names no customer on a several-customer sheet (a tab on the previous bundle). */
+  | "choose_customer";
 
 export interface CourierEmailResult {
   outcome: CourierEmailOutcome;
@@ -155,13 +157,18 @@ export async function sendCourierConfirmation(
     const targets = opts.customerId ? sheet.customers.filter((c) => c.id === opts.customerId) : sheet.customers;
     // Another sheet's (or scope's) customer is not on this one.
     if (targets.length === 0) return { outcome: "not_found" };
+    // A Resend re-mails what already went: on a several-customer sheet it
+    // must say whose, or every customer is mailed again.
+    if (opts.force && !opts.customerId && sheet.customers.length > 1) return { outcome: "choose_customer" };
 
     const results: NonNullable<CourierEmailResult["customers"]> = [];
     for (const customer of targets) {
       const r = await sendToCustomer(tenantId, sheet, customer, opts);
       results.push({ customerId: customer.id, customerName: customer.customerName, ...r });
+      // After each one, not once at the end: a run cut short (the function's
+      // time limit) still leaves the sheet showing what went.
+      await rollUpCourierEmail(tenantId, id);
     }
-    await rollUpCourierEmail(tenantId, id);
 
     if (results.length === 1) return { ...results[0], customers: undefined };
     // Several: the one the office must hear about first.
@@ -314,24 +321,31 @@ export async function scheduleCourierConfirmation(tenantId: string, id: string, 
 }
 
 /**
- * Sheets whose email waits for an address — sent as soon as one may exist
- * (a contact was saved). Bounded; the daily job catches the rest.
+ * Customers whose email waits for an address — sent as soon as one may exist
+ * (a contact was saved). Only those customers: the sheet's others may have
+ * FAILED past the daily job's cap, and a contact save must not mail them
+ * again. Bounded; the daily job catches the rest.
  */
 export async function scheduleWaitingCourierEmails(tenantId: string): Promise<void> {
-  const waiting = await scopedPrisma(tenantId).courierTripSheet.findMany({
-    where: {
-      status: { in: COMPLETED },
-      filingCompletedAt: { not: null },
-      OR: [
-        { customers: { some: { emailStatus: { in: ["NO_EMAIL", "NOT_SENT"] } } } },
-        // Written by the previous bundle, with no customer rows yet.
-        { customers: { none: {} }, emailStatus: { in: ["NO_EMAIL", "NOT_SENT"] } },
-      ],
-    },
-    select: { id: true },
-    take: 20,
-  });
-  for (const s of waiting) await scheduleCourierConfirmation(tenantId, s.id);
+  const db = scopedPrisma(tenantId);
+  const waiting = { in: ["NO_EMAIL", "NOT_SENT"] as ("NO_EMAIL" | "NOT_SENT")[] };
+  const sendable = { status: { in: COMPLETED }, filingCompletedAt: { not: null } };
+  const [customers, legacy] = await Promise.all([
+    db.courierTripSheetCustomer.findMany({
+      where: { courierSheet: sendable, emailStatus: waiting },
+      orderBy: { updatedAt: "asc" },
+      select: { id: true, courierSheetId: true },
+      take: 20,
+    }),
+    // Written by the previous bundle, with no customer rows yet: one customer.
+    db.courierTripSheet.findMany({
+      where: { ...sendable, customers: { none: {} }, emailStatus: waiting },
+      select: { id: true },
+      take: 20,
+    }),
+  ]);
+  for (const c of customers) await scheduleCourierConfirmation(tenantId, c.courierSheetId, c.id);
+  for (const s of legacy) await scheduleCourierConfirmation(tenantId, s.id);
 }
 
 // ─── Links already sent (read-only) ──────────────────────────────────────

@@ -1298,8 +1298,11 @@ suite("cross-ADMIN isolation", () => {
       useSession(adminSession(f.a));
       const remove = (lineId: string) =>
         route.PUT(req(`/api/courier/${mine.id}`, { method: "PUT", body: { action: "removeInvoice", lineId } }), params({ id: mine.id }));
+      expect(mine.parcels).toBe(3);
       expect((await remove(mine.invoices[1].id)).status).toBe(200);
       expect(await db().courierTripSheetCustomer.count({ where: { courierSheetId: mine.id } })).toBe(2);
+      // Its 2 parcels leave the total with it.
+      expect((await db().courierTripSheet.findUniqueOrThrow({ where: { id: mine.id } })).parcels).toBe(1);
       expect((await remove(mine.invoices[2].id)).status).toBe(200);
 
       const after = await db().courierTripSheet.findUniqueOrThrow({ where: { id: mine.id }, include: { customers: true } });
@@ -1429,6 +1432,97 @@ suite("cross-ADMIN isolation", () => {
         useSession(adminSession(f.a));
         const asA = await (await list.GET(req("/api/courier"))).json();
         expect(asA.inbox.failures.map((x: { fileName: string }) => x.fileName)).toEqual(["cts-600002-p5.xlsx"]);
+      });
+
+      it("Check folder reads files that failed before, files away copies of sheets already imported, and lists only what is left", async () => {
+        // A two-customer sheet the previous release refused (MULTIPLE_CUSTOMERS),
+        // a second new sheet, a copy of 600001 (imported above), and the bad file.
+        const twoCustomers = xlsxBytes([
+          ["W610", "Acme Trading", "6031", "14/10/2026", 1],
+          ["W611", "Bravo Co", "6032", "14/10/2026", 2],
+        ]);
+        const another = xlsxBytes([["W620", "Acme Trading", "6041", "14/10/2026", 1]]);
+        await db().courierImportFailure.create({
+          data: {
+            tenantId: f.a.tenantId,
+            itemId: "inbox-multi",
+            fileName: "cts-600003-p5.xlsx",
+            lastModified: new Date("2026-10-22T08:03:00Z"),
+            code: "MULTIPLE_CUSTOMERS",
+            error: "The sheet names 2 customers.",
+          },
+        });
+        // A failure from before the sheet was imported another way: not listed.
+        await db().courierImportFailure.create({
+          data: {
+            tenantId: f.a.tenantId,
+            itemId: "inbox-gone-copy",
+            fileName: "cts-600001-p5 (1).xlsx",
+            lastModified: new Date("2026-10-22T08:00:00Z"),
+            code: "NEEDS_TEMPLATE",
+            error: "Unknown layout",
+          },
+        });
+        await db().cloudAccount.updateMany({ where: { tenantId: f.a.tenantId }, data: { courierCheckedAt: null } });
+        {
+          const list = await import("@/app/api/courier/route");
+          useSession(adminSession(f.a));
+          const before = await (await list.GET(req("/api/courier"))).json();
+          expect(before.inbox.failures.map((x: { fileName: string }) => x.fileName).sort()).toEqual([
+            "cts-600002-p5.xlsx",
+            "cts-600003-p5.xlsx",
+          ]);
+        }
+
+        const fetchMock = vi.mocked(fetch);
+        const original = fetchMock.getMockImplementation()!;
+        const folderA = fakeFolderA(original);
+        fetchMock.mockImplementation(async (url: any, init: any) => {
+          const u = String(url);
+          const method = init?.method ?? "GET";
+          const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
+          if (method === "GET" && u.includes("/items/courier-folder-A/children")) {
+            calls.push({ method, url: u, token: null });
+            return json({
+              value: [
+                { id: "inbox-bad", name: "cts-600002-p5.xlsx", size: 1, file: {}, lastModifiedDateTime: "2026-10-22T08:01:00Z" },
+                { id: "inbox-multi", name: "cts-600003-p5.xlsx", size: 1, file: {}, lastModifiedDateTime: "2026-10-22T08:03:00Z" },
+                { id: "inbox-another", name: "cts-600004-p5.xlsx", size: 1, file: {}, lastModifiedDateTime: "2026-10-22T08:04:00Z" },
+                { id: "inbox-copy", name: "cts-600001-p5 (1).xlsx", size: 1, file: {}, lastModifiedDateTime: "2026-10-22T08:05:00Z" },
+              ],
+            });
+          }
+          if (u.includes("/items/inbox-multi/content")) return new Response(new Uint8Array(twoCustomers));
+          if (u.includes("/items/inbox-another/content")) return new Response(new Uint8Array(another));
+          if (method === "PATCH" && /\/items\/inbox-(multi|another|copy)\b/.test(u)) {
+            calls.push({ method, url: u, token: null });
+            return json({ id: u.match(/inbox-[a-z]+/)![0] });
+          }
+          return folderA(url, init);
+        });
+        calls.length = 0;
+        let body: any;
+        try {
+          const { POST } = await import("@/app/api/courier/inbox/route");
+          useSession(adminSession(f.a));
+          body = await (await POST(req("/api/courier/inbox", { method: "POST", body: { action: "check" } }))).json();
+        } finally {
+          fetchMock.mockImplementation(original);
+        }
+
+        expect(body.result).toMatchObject({ outcome: "checked", imported: 2, failed: 1, alreadyImported: 1, remaining: 0 });
+        const multi = await db().courierTripSheet.findFirstOrThrow({
+          where: { tenantId: f.a.tenantId, courierSheetNo: "600003" },
+          include: { customers: { orderBy: { position: "asc" } } },
+        });
+        expect(multi.customers.map((c) => c.customerName)).toEqual(["Acme Trading", "Bravo Co"]);
+        // The copy was moved beside 600001's original, not imported.
+        expect(calls.some((c) => c.method === "PATCH" && c.url.includes("/items/inbox-copy"))).toBe(true);
+        expect(await db().courierTripSheet.count({ where: { tenantId: f.a.tenantId, courierSheetNo: "600001" } })).toBe(1);
+        // The invoice folder was listed once for both imports.
+        expect(calls.filter((c) => c.url.includes("/items/invoice-folder-A/children")).length).toBe(1);
+        // Only the file that still cannot be read is listed.
+        expect(body.inbox.failures.map((x: { fileName: string }) => x.fileName)).toEqual(["cts-600002-p5.xlsx"]);
       });
 
       it("the folder is the caller's own, and never inside the trip sheet folder", async () => {
@@ -1884,6 +1978,25 @@ suite("cross-ADMIN isolation", () => {
             ["SENT", "bravo-a@example.test"],
           ]);
           expect(courierEmails).toHaveLength(1);
+
+          // A Resend that names no customer (a tab on the previous bundle)
+          // would mail everyone again: refused.
+          const unnamed = await notify(f.a, sheet.id, { force: true });
+          expect(unnamed.status).toBe(400);
+          expect(unnamed.body.outcome).toBe("choose_customer");
+          expect(courierEmails).toHaveLength(1);
+
+          // Saving a contact sends only to the customers waiting on one: a
+          // customer that FAILED past the daily job's cap is not mailed again.
+          await db().courierTripSheetCustomer.update({ where: { id: acme.id }, data: { emailStatus: "NO_EMAIL" } });
+          await db().courierTripSheetCustomer.update({ where: { id: bravoRow.id }, data: { emailStatus: "FAILED", emailAttempts: 5 } });
+          await db().contact.update({ where: { id: bravo.id }, data: { email: "bravo-a@example.test" } });
+          courierEmails.length = 0;
+          const { scheduleWaitingCourierEmails } = await import("@/lib/courier-confirm");
+          await scheduleWaitingCourierEmails(f.a.tenantId);
+          const mine = courierEmails.filter((e) => ["720021", "720022"].includes(e.invoiceNos[0]));
+          expect(mine.map((e) => [e.to, e.invoiceNos])).toEqual([["acme-a@example.test", ["720021"]]]);
+          expect((await db().courierTripSheetCustomer.findUniqueOrThrow({ where: { id: bravoRow.id } })).emailStatus).toBe("FAILED");
         } finally {
           await db().courierTripSheet.deleteMany({ where: { tenantId: f.a.tenantId, courierSheetNo: "720020" } });
           await db().contact.delete({ where: { id: bravo.id } });
