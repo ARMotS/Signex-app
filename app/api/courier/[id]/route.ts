@@ -51,7 +51,8 @@ export const GET = withAuth(async (_request: NextRequest, { params }: Ctx) => {
  * The office's actions on a sheet the courier has not signed for yet
  * (linkContact also after, for the confirmation email):
  *   { action: "recheck" }
- *   { action: "linkContact", contactId }
+ *   { action: "linkContact", contactId, customerId? } — customerId names which
+ *     customer; required when the sheet has several
  *   { action: "removeInvoice", lineId }
  */
 export const PUT = withAuth(async (request: NextRequest, { params }: Ctx) => {
@@ -67,14 +68,16 @@ export const PUT = withAuth(async (request: NextRequest, { params }: Ctx) => {
         if (!(await getCourierSheet(ctx.tenantId, id))) throw new CourierError("NOT_FOUND", "Courier trip sheet not found", 404);
         await recheckCourierSheet(ctx.tenantId, id, who);
         break;
-      case "linkContact":
+      case "linkContact": {
         if (typeof body.contactId !== "string") throw new CourierError("BAD_REQUEST", "Choose a contact.", 400);
-        // After the handover the contact is where the email goes: send it
-        // now if it was waiting for an address (a no-op otherwise).
-        if ((await linkCourierContact(ctx.tenantId, id, body.contactId, who)).status === "COLLECTED") {
-          await scheduleCourierConfirmation(ctx.tenantId, id);
-        }
+        // Which of the sheet's customers; may be left out on a one-customer sheet.
+        const customerId = typeof body.customerId === "string" ? body.customerId : null;
+        // After the handover the contact is where that customer's email goes:
+        // send it now if it was waiting for an address (a no-op otherwise).
+        const linked = await linkCourierContact(ctx.tenantId, id, body.contactId, who, customerId);
+        if (linked.status === "COLLECTED") await scheduleCourierConfirmation(ctx.tenantId, id, linked.customerId);
         break;
+      }
       case "removeInvoice":
         if (typeof body.lineId !== "string") throw new CourierError("BAD_REQUEST", "Choose an invoice.", 400);
         await removeCourierInvoice(ctx.tenantId, id, body.lineId, who);

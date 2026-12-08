@@ -70,7 +70,8 @@ export async function resolveCourierFolder(
 
 export interface OriginalNames {
   courierSheetNo: string;
-  customerName: string;
+  /** The sheet's customers, in sheet order (one name on an older caller). */
+  customerName: string | string[];
   /** YYYY-MM-DD */
   sheetDate: string;
   sourceFileName: string;

@@ -16,13 +16,14 @@ import { scopedPrisma } from "./db-scoped";
 import { readInvoiceNoPattern } from "./config";
 import { ensureInvoices } from "./invoice-registry";
 import { buildInvoiceLookup, matchInvoiceFile } from "./invoice-number";
-import { listInvoiceFiles } from "./invoices";
+import { listInvoiceFiles, type InvoiceFile } from "./invoices";
 import { logAudit } from "./audit";
 import { parseWithTemplate, readGrid } from "./sheet-mapping";
 import { chooseTemplate, templateRef, templateSnapshot, type TemplatePrompt } from "./sheet-templates";
 import { getTripSheetFolderPath } from "./trip-sheet-folder";
 import { downloadFileById } from "./microsoft-graph";
 import { fileCourierOriginal, resolveCourierFolder } from "./courier-folder";
+import { adoptOrphanLines, refreshSheetCustomers } from "./courier-customers";
 import {
   assessCourierSheet,
   blocksHandover,
@@ -69,19 +70,30 @@ interface ContactMatch {
   email: string | null;
 }
 
+interface CustomerRef {
+  key: string;
+  name: string;
+  /** Linked by hand (or found before) — it stands. */
+  contactId?: string | null;
+}
+
 /**
- * What the scope knows about these invoices and this customer: the PDFs,
+ * What the scope knows about these invoices and these customers: the PDFs,
  * whether one of our drivers has them, whether another courier sheet does,
- * and the contact. `excludeSheetId` keeps a sheet from flagging itself.
+ * and each customer's contact (by key). `excludeSheetId` keeps a sheet from
+ * flagging itself.
  */
 async function gatherFacts(
   tenantId: string,
   lines: { invoiceNo: string; invoiceNoNormalized: string | null }[],
-  customerName: string,
-  opts: { excludeSheetId?: string; contactId?: string | null } = {}
-): Promise<{ facts: LineFacts[]; contact: ContactMatch | null }> {
+  customers: CustomerRef[],
+  opts: { excludeSheetId?: string; invoiceFiles?: SharedInvoiceListing } = {}
+): Promise<{ facts: LineFacts[]; contacts: Map<string, ContactMatch | null> }> {
   const db = scopedPrisma(tenantId);
-  const [files, pattern] = await Promise.all([listInvoiceFiles(tenantId), readInvoiceNoPattern(tenantId)]);
+  const [files, pattern] = await Promise.all([
+    Promise.resolve(opts.invoiceFiles ?? listInvoiceFiles(tenantId)),
+    readInvoiceNoPattern(tenantId),
+  ]);
   const lookup = buildInvoiceLookup(files, 3, pattern);
   const signedFiles = new Set(files.filter((f) => f.isSigned).map((f) => f.filename.toLowerCase()));
   const keys = lines.map((l) => l.invoiceNoNormalized).filter((k): k is string => !!k);
@@ -107,7 +119,7 @@ async function gatherFacts(
         })
       : Promise.resolve([]),
     db.contact.findMany({
-      where: { deletedAt: null, ...(opts.contactId ? { id: opts.contactId } : {}) },
+      where: { deletedAt: null },
       select: { id: true, companyName: true, email: true },
     }),
   ]);
@@ -129,16 +141,25 @@ async function gatherFacts(
 
   // A contact linked by hand stands; otherwise the exact company name finds
   // one — preferring one with an email, as that is what the contact is for.
-  let contact: ContactMatch | null = null;
-  if (opts.contactId) {
-    contact = contacts[0] ?? null;
-  } else {
-    const key = companyKey(customerName);
+  const byCustomer = new Map<string, ContactMatch | null>();
+  for (const customer of customers) {
+    if (customer.contactId) {
+      byCustomer.set(customer.key, contacts.find((c) => c.id === customer.contactId) ?? null);
+      continue;
+    }
+    const key = companyKey(customer.name);
     const named = contacts.filter((c) => companyKey(c.companyName) === key);
-    contact = named.find((c) => c.email?.trim()) ?? named[0] ?? null;
+    byCustomer.set(customer.key, named.find((c) => c.email?.trim()) ?? named[0] ?? null);
   }
-  return { facts, contact };
+  return { facts, contacts: byCustomer };
 }
+
+/** assessCourierSheet's view of each customer's contact. */
+const contactFacts = (customers: CustomerRef[], contacts: Map<string, ContactMatch | null>) =>
+  customers.map((c) => {
+    const contact = contacts.get(c.key) ?? null;
+    return { name: c.name, key: c.key, found: !!contact, email: contact?.email?.trim() || null };
+  });
 
 const issuesOf = (value: Prisma.JsonValue | null): CourierIssue[] =>
   Array.isArray(value) ? (value as unknown as CourierIssue[]) : [];
@@ -148,7 +169,10 @@ const issuesOf = (value: Prisma.JsonValue | null): CourierIssue[] =>
 export interface CourierPreview {
   template: { id: string; name: string; prompts: TemplatePrompt[] };
   sheet: CourierSheetRead;
-  lines: (CourierSheetRead["lines"][number] & { invoiceFile: string | null })[];
+  lines: (CourierSheetRead["lines"][number] & { invoiceFile: string | null; customerName: string })[];
+  /** Each customer on the sheet with the contact found for it. */
+  customers: { key: string; name: string; contact: ContactMatch | null; invoiceCount: number }[];
+  /** The one customer's contact; null when the sheet has several (a tab on the previous bundle reads this). */
   contact: ContactMatch | null;
   issues: CourierIssue[];
   status: CourierStatus;
@@ -164,7 +188,18 @@ interface ReadInput {
 }
 
 /** Read a courier trip sheet and check it, without saving anything. */
-export async function previewCourierSheet(tenantId: string, input: ReadInput): Promise<CourierPreview> {
+/**
+ * The invoice folder listed once and shared by several imports (the folder
+ * look reads up to INBOX_PER_LOOK sheets; listing a big folder for each one
+ * ran the look past its time limit). Seconds old at most — a look is short.
+ */
+export type SharedInvoiceListing = InvoiceFile[] | Promise<InvoiceFile[]>;
+
+export async function previewCourierSheet(
+  tenantId: string,
+  input: ReadInput,
+  { invoiceFiles }: { invoiceFiles?: SharedInvoiceListing } = {}
+): Promise<CourierPreview> {
   if (!/\.xlsx?$/i.test(input.filename)) {
     throw new CourierError("UNSUPPORTED_FILE", "Courier trip sheets are imported from Excel (.xlsx or .xls).", 400);
   }
@@ -199,15 +234,12 @@ export async function previewCourierSheet(tenantId: string, input: ReadInput): P
     typedSheetNo: input.prompts.courierSheetNo,
   });
   if (!read.ok) {
-    throw new CourierError(read.code, read.error, 400, {
-      template: templateRef(choice),
-      ...(read.customers ? { customers: read.customers } : {}),
-    });
+    throw new CourierError(read.code, read.error, 400, { template: templateRef(choice) });
   }
 
   const { sheet } = read;
-  const [{ facts, contact }, existing] = await Promise.all([
-    gatherFacts(tenantId, sheet.lines, sheet.customerName),
+  const [{ facts, contacts }, existing] = await Promise.all([
+    gatherFacts(tenantId, sheet.lines, sheet.customers, { invoiceFiles }),
     scopedPrisma(tenantId).courierTripSheet.findFirst({
       where: { courierSheetNo: sheet.courierSheetNo },
       select: { id: true, status: true },
@@ -215,15 +247,22 @@ export async function previewCourierSheet(tenantId: string, input: ReadInput): P
   ]);
   const issues = assessCourierSheet({
     lines: facts,
-    contact: { found: !!contact, email: contact?.email?.trim() || null },
+    customers: contactFacts(sheet.customers, contacts),
     readWarnings: sheet.warnings,
   });
+  const nameOf = new Map(sheet.customers.map((c) => [c.key, c.name]));
 
   return {
     template: templateRef(choice),
     sheet,
-    lines: sheet.lines.map((l, i) => ({ ...l, invoiceFile: facts[i].invoiceFile })),
-    contact,
+    lines: sheet.lines.map((l, i) => ({ ...l, invoiceFile: facts[i].invoiceFile, customerName: nameOf.get(l.customerKey) ?? "" })),
+    customers: sheet.customers.map((c) => ({
+      key: c.key,
+      name: c.name,
+      contact: contacts.get(c.key) ?? null,
+      invoiceCount: sheet.lines.filter((l) => l.customerKey === c.key).length,
+    })),
+    contact: sheet.customers.length === 1 ? contacts.get(sheet.customers[0].key) ?? null : null,
     issues,
     status: blocksHandover(issues) ? "NEEDS_ATTENTION" : "AWAITING_COLLECTION",
     duplicateOf: existing,
@@ -242,9 +281,9 @@ export async function importCourierSheet(
   tenantId: string,
   input: ReadInput,
   by: { id: string; name: string | null },
-  { originalItemId }: { originalItemId?: string } = {}
+  { originalItemId, invoiceFiles }: { originalItemId?: string; invoiceFiles?: SharedInvoiceListing } = {}
 ): Promise<{ id: string; preview: CourierPreview }> {
-  const preview = await previewCourierSheet(tenantId, input);
+  const preview = await previewCourierSheet(tenantId, input, { invoiceFiles });
   if (preview.duplicateOf) {
     throw new CourierError(
       "DUPLICATE",
@@ -262,9 +301,10 @@ export async function importCourierSheet(
   // here leaves no half-saved sheet.
   const invoiceIds = await ensureInvoices(
     tenantId,
-    preview.lines.map((l) => ({ invoiceNo: l.invoiceNo, pdfFilename: l.invoiceFile, customerName: sheet.customerName })),
+    preview.lines.map((l) => ({ invoiceNo: l.invoiceNo, pdfFilename: l.invoiceFile, customerName: l.customerName })),
     pattern
   );
+  const only = preview.customers.length === 1 ? preview.customers[0].contact : null;
 
   const choice = await chooseTemplate(tenantId, "COURIER_TRIP_SHEET", input.buffer, input.filename, preview.template.id);
 
@@ -279,8 +319,9 @@ export async function importCourierSheet(
           courierService: sheet.courierService,
           courierContact: sheet.courierContact,
           customerName: sheet.customerName,
-          contactId: preview.contact?.id ?? null,
-          customerEmail: preview.contact?.email?.trim() || null,
+          // The one customer's contact; with several, each customer row has its own.
+          contactId: only?.id ?? null,
+          customerEmail: only?.email?.trim() || null,
           parcels: sheet.parcels,
           waybills: sheet.waybills,
           status: preview.status,
@@ -297,9 +338,25 @@ export async function importCourierSheet(
         },
         select: { id: true },
       });
+      const customerIds = new Map<string, string>();
+      for (const [n, c] of preview.customers.entries()) {
+        const created = await tx.courierTripSheetCustomer.create({
+          data: {
+            courierSheetId: row.id,
+            position: n + 1,
+            customerName: c.name,
+            customerKey: c.key,
+            contactId: c.contact?.id ?? null,
+            customerEmail: c.contact?.email?.trim() || null,
+          },
+          select: { id: true },
+        });
+        customerIds.set(c.key, created.id);
+      }
       await tx.courierTripSheetInvoice.createMany({
         data: preview.lines.map((l) => ({
           courierSheetId: row.id,
+          customerId: customerIds.get(l.customerKey) ?? null,
           lineNo: l.lineNo,
           invoiceNo: l.invoiceNo,
           invoiceNoNormalized: l.invoiceNoNormalized,
@@ -331,7 +388,7 @@ export async function importCourierSheet(
     entity: "courier_sheet",
     entityId: created.id,
     userName: by.name ?? undefined,
-    details: `Imported courier trip sheet ${sheet.courierSheetNo} for ${sheet.customerName} (${sheet.lines.length} invoice${
+    details: `Imported courier trip sheet ${sheet.courierSheetNo} for ${sheet.customers.map((c) => c.name).join(", ")} (${sheet.lines.length} invoice${
       sheet.lines.length === 1 ? "" : "s"
     }) from ${input.filename}${preview.status === "NEEDS_ATTENTION" ? " — needs attention" : ""}`,
     tenantId,
@@ -369,15 +426,17 @@ export async function storeCourierOriginal(
       sourceFileBytes: true,
       sourceFileId: true,
       sourceFilePath: true,
+      customers: { orderBy: { position: "asc" }, select: { customerName: true } },
     },
   });
   if (!row) throw new CourierError("NOT_FOUND", "Courier trip sheet not found", 404);
   const inFolder = !row.sourceFileBytes && !!row.sourceFileId && !row.sourceFilePath;
   if (!row.sourceFileBytes && !inFolder) return { ok: true };
 
+  const customerNames = row.customers.length ? row.customers.map((c) => c.customerName) : [row.customerName];
   const names = {
     courierSheetNo: row.courierSheetNo,
-    customerName: row.customerName,
+    customerName: customerNames,
     sheetDate: row.sheetDate.toISOString().slice(0, 10),
     sourceFileName: row.sourceFileName,
   };
@@ -415,7 +474,7 @@ export async function storeCourierOriginal(
       fs.mkdirSync(dir, { recursive: true });
       const bytes = Buffer.from(row.sourceFileBytes);
       for (let attempt = 1; attempt <= 50 && !stored; attempt++) {
-        const file = path.join(dir, originalFileName(row.courierSheetNo, row.customerName, row.sourceFileName, attempt));
+        const file = path.join(dir, originalFileName(row.courierSheetNo, customerNames, row.sourceFileName, attempt));
         try {
           fs.writeFileSync(file, bytes, { flag: "wx" });
           stored = { id: null, path: file };
@@ -455,26 +514,33 @@ export async function storeCourierOriginal(
  */
 export async function recheckCourierSheet(tenantId: string, id: string, userName: string | null = null) {
   const db = scopedPrisma(tenantId);
+  const before = await db.courierTripSheet.findFirst({ where: { id }, select: { status: true } });
+  if (!before) throw new CourierError("NOT_FOUND", "Courier trip sheet not found", 404);
+  if (!OPEN.includes(before.status)) return { status: before.status, changed: false };
+  await adoptOrphanLines(tenantId, id);
   const row = await db.courierTripSheet.findFirst({
     where: { id },
     select: {
       status: true,
-      customerName: true,
-      contactId: true,
       issues: true,
-      invoices: { orderBy: { lineNo: "asc" }, select: { id: true, invoiceNo: true, invoiceNoNormalized: true, invoiceFile: true } },
+      customers: {
+        orderBy: { position: "asc" },
+        select: { id: true, customerKey: true, customerName: true, contactId: true },
+      },
+      invoices: {
+        orderBy: { lineNo: "asc" },
+        select: { id: true, invoiceNo: true, invoiceNoNormalized: true, invoiceFile: true, customer: { select: { customerName: true } } },
+      },
     },
   });
   if (!row) throw new CourierError("NOT_FOUND", "Courier trip sheet not found", 404);
   if (!OPEN.includes(row.status)) return { status: row.status, changed: false };
 
-  const { facts, contact } = await gatherFacts(tenantId, row.invoices, row.customerName, {
-    excludeSheetId: id,
-    contactId: row.contactId,
-  });
+  const customers: CustomerRef[] = row.customers.map((c) => ({ key: c.customerKey, name: c.customerName, contactId: c.contactId }));
+  const { facts, contacts } = await gatherFacts(tenantId, row.invoices, customers, { excludeSheetId: id });
   const issues = assessCourierSheet({
     lines: facts,
-    contact: { found: !!contact, email: contact?.email?.trim() || null },
+    customers: contactFacts(customers, contacts),
     readWarnings: issuesOf(row.issues).filter((i) => READ_CODES.has(i.code)),
   });
   const status: CourierStatus = blocksHandover(issues) ? "NEEDS_ATTENTION" : "AWAITING_COLLECTION";
@@ -485,11 +551,12 @@ export async function recheckCourierSheet(tenantId: string, id: string, userName
   const invoiceIds = found.length
     ? await ensureInvoices(
         tenantId,
-        found.map((x) => ({ invoiceNo: x.inv.invoiceNo, pdfFilename: x.file, customerName: row.customerName })),
+        found.map((x) => ({ invoiceNo: x.inv.invoiceNo, pdfFilename: x.file, customerName: x.inv.customer?.customerName ?? null })),
         pattern
       )
     : new Map<string, string>();
 
+  const only = row.customers.length === 1 ? contacts.get(row.customers[0].customerKey) ?? null : null;
   const updated = await db.$transaction(async (tx) => {
     const claim = await tx.courierTripSheet.updateMany({
       where: { id, status: { in: OPEN } },
@@ -497,11 +564,19 @@ export async function recheckCourierSheet(tenantId: string, id: string, userName
         status,
         issues: issues as unknown as Prisma.InputJsonValue,
         checkedAt: new Date(),
-        contactId: contact?.id ?? null,
-        customerEmail: contact?.email?.trim() || null,
+        // The one customer's contact; with several, each row has its own.
+        contactId: only?.id ?? null,
+        customerEmail: only?.email?.trim() || null,
       },
     });
     if (claim.count === 1) {
+      for (const c of row.customers) {
+        const contact = contacts.get(c.customerKey) ?? null;
+        await tx.courierTripSheetCustomer.updateMany({
+          where: { id: c.id },
+          data: { contactId: contact?.id ?? null, customerEmail: contact?.email?.trim() || null },
+        });
+      }
       for (const { inv, file } of found) {
         await tx.courierTripSheetInvoice.updateMany({
           where: { id: inv.id },
@@ -543,44 +618,71 @@ async function openSheet(tenantId: string, id: string) {
 }
 
 /**
- * Link a contact by hand — the sheet's customer name did not match one. Also
- * allowed once the sheet is completed: the contact is then only where the
+ * Link a contact by hand to one of the sheet's customers — its name did not
+ * match one. `customerId` may be left out on a one-customer sheet (a tab on
+ * the previous bundle sends none); with several it is required. Also allowed
+ * once the sheet is completed: the contact is then only where that customer's
  * confirmation email goes (the caller sends it).
  */
-export async function linkCourierContact(tenantId: string, id: string, contactId: string, userName: string | null) {
-  const sheet = await scopedPrisma(tenantId).courierTripSheet.findFirst({ where: { id }, select: { status: true } });
+export async function linkCourierContact(
+  tenantId: string,
+  id: string,
+  contactId: string,
+  userName: string | null,
+  customerId?: string | null
+): Promise<{ status: CourierStatus; changed: boolean; customerId: string }> {
+  const db = scopedPrisma(tenantId);
+  const sheet = await db.courierTripSheet.findFirst({ where: { id }, select: { status: true } });
   const collected = !!sheet && isCourierCompleted(sheet.status);
   if (!collected) await openSheet(tenantId, id);
-  const contact = await scopedPrisma(tenantId).contact.findFirst({
+  await adoptOrphanLines(tenantId, id);
+
+  const customers = await db.courierTripSheetCustomer.findMany({
+    where: { courierSheetId: id },
+    select: { id: true, customerName: true },
+  });
+  const customer = customerId ? customers.find((c) => c.id === customerId) : customers.length === 1 ? customers[0] : undefined;
+  if (!customer) {
+    // Another sheet's (or scope's) customer is simply not on this sheet.
+    if (customerId) throw new CourierError("NOT_FOUND", "That customer is not on this sheet", 404);
+    throw new CourierError("CHOOSE_CUSTOMER", "This sheet has several customers — choose which one the contact is for.", 400);
+  }
+
+  const contact = await db.contact.findFirst({
     where: { id: contactId, deletedAt: null },
     select: { id: true, companyName: true, email: true },
   });
   // Another scope's contact is simply not found.
   if (!contact) throw new CourierError("NOT_FOUND", "Contact not found", 404);
-  await scopedPrisma(tenantId).courierTripSheet.updateMany({
-    where: { id, status: { in: collected ? [...COURIER_COMPLETED_STATUSES] : OPEN } },
-    data: { contactId: contact.id, ...(collected ? { customerEmail: contact.email?.trim() || null } : {}) },
-  });
-  if (collected) {
-    await logAudit({
-      action: "CONFIG_UPDATE",
-      entity: "courier_sheet",
-      entityId: id,
-      userName: userName ?? undefined,
-      details: `Linked contact ${contact.companyName} for the confirmation email`,
-      tenantId,
+
+  const statuses = collected ? [...COURIER_COMPLETED_STATUSES] : OPEN;
+  const linked = await db.$transaction(async (tx) => {
+    const still = await tx.courierTripSheet.count({ where: { id, status: { in: statuses } } });
+    if (still !== 1) return false;
+    const done = await tx.courierTripSheetCustomer.updateMany({
+      where: { id: customer.id, courierSheetId: id },
+      data: { contactId: contact.id, ...(collected ? { customerEmail: contact.email?.trim() || null } : {}) },
     });
-    return { status: "COLLECTED" as CourierStatus, changed: true };
-  }
+    await refreshSheetCustomers(tenantId, id, tx);
+    return done.count === 1;
+  });
+  // The courier signed (or the customer left the sheet) since the check
+  // above: nothing was linked, so nothing is logged or sent.
+  if (!linked) throw new CourierError("NOT_OPEN", "The sheet changed while the contact was being linked — reload it.", 409);
+
+  const forWhom = customers.length > 1 ? ` for ${customer.customerName}` : "";
   await logAudit({
     action: "CONFIG_UPDATE",
     entity: "courier_sheet",
     entityId: id,
     userName: userName ?? undefined,
-    details: `Linked contact ${contact.companyName}`,
+    details: collected
+      ? `Linked contact ${contact.companyName}${forWhom} for the confirmation email`
+      : `Linked contact ${contact.companyName}${forWhom}`,
     tenantId,
   });
-  return recheckCourierSheet(tenantId, id, userName);
+  if (collected) return { status: "COLLECTED", changed: true, customerId: customer.id };
+  return { ...(await recheckCourierSheet(tenantId, id, userName)), customerId: customer.id };
 }
 
 /** Take one invoice off the sheet — the fix for a block that is a sheet mistake. */
@@ -589,16 +691,32 @@ export async function removeCourierInvoice(tenantId: string, id: string, lineId:
   const db = scopedPrisma(tenantId);
   const lines = await db.courierTripSheetInvoice.findMany({
     where: { courierSheetId: id },
-    select: { id: true, invoiceNo: true, waybillNo: true },
+    select: { id: true, invoiceNo: true, waybillNo: true, parcels: true },
   });
   const line = lines.find((l) => l.id === lineId);
   if (!line) throw new CourierError("NOT_FOUND", "That invoice is not on this sheet", 404);
   if (lines.length === 1) {
     throw new CourierError("LAST_INVOICE", "This is the only invoice on the sheet — delete the sheet instead.", 409);
   }
-  await db.courierTripSheetInvoice.deleteMany({ where: { id: lineId, courierSheetId: id } });
-  const waybills = [...new Set(lines.filter((l) => l.id !== lineId).map((l) => l.waybillNo))];
-  await db.courierTripSheet.updateMany({ where: { id, status: { in: OPEN } }, data: { waybills } });
+  const rest = lines.filter((l) => l.id !== lineId);
+  const waybills = [...new Set(rest.map((l) => l.waybillNo))];
+  // Parcels as the import totals them: every counted row of what is left. A
+  // sheet whose rows carry no count at all keeps the total it has.
+  const counted = rest.filter((l) => l.parcels !== null);
+  const parcels = lines.some((l) => l.parcels !== null)
+    ? { parcels: counted.length ? counted.reduce((sum, l) => sum + l.parcels!, 0) : null }
+    : {};
+  await db.$transaction(async (tx) => {
+    // The sheet first, and only while it is open: one signed for since the
+    // check above keeps every invoice its handover covered.
+    const open = await tx.courierTripSheet.updateMany({ where: { id, status: { in: OPEN } }, data: { waybills, ...parcels } });
+    if (open.count !== 1) {
+      throw new CourierError("NOT_OPEN", "The sheet changed while the invoice was being removed — reload it.", 409);
+    }
+    await tx.courierTripSheetInvoice.deleteMany({ where: { id: lineId, courierSheetId: id } });
+    // A customer whose last invoice this was leaves the sheet with it.
+    await refreshSheetCustomers(tenantId, id, tx);
+  });
   await logAudit({
     action: "CONFIG_UPDATE",
     entity: "courier_sheet",
@@ -631,7 +749,10 @@ export interface CourierSheetSummary {
   id: string;
   courierSheetNo: string;
   sheetDate: string;
+  /** The one customer, or "FIRST + 2 more". */
   customerName: string;
+  /** Every customer on the sheet, in sheet order. */
+  customers: string[];
   waybills: string[];
   invoiceCount: number;
   invoiceNos: string[];
@@ -661,6 +782,7 @@ const SUMMARY_SELECT = {
   emailStatus: true,
   createdAt: true,
   invoices: { orderBy: { lineNo: "asc" }, select: { invoiceNo: true } },
+  customers: { orderBy: { position: "asc" }, select: { customerName: true, customerEmail: true } },
 } satisfies Prisma.CourierTripSheetSelect;
 
 type SummaryRow = Prisma.CourierTripSheetGetPayload<{ select: typeof SUMMARY_SELECT }>;
@@ -672,6 +794,7 @@ function toSummary(r: SummaryRow): CourierSheetSummary {
     courierSheetNo: r.courierSheetNo,
     sheetDate: r.sheetDate.toISOString().slice(0, 10),
     customerName: r.customerName,
+    customers: r.customers.length ? r.customers.map((c) => c.customerName) : [r.customerName],
     waybills: r.waybills,
     invoiceCount: r.invoices.length,
     invoiceNos: r.invoices.map((i) => i.invoiceNo),
@@ -680,7 +803,8 @@ function toSummary(r: SummaryRow): CourierSheetSummary {
     status: r.status,
     blockCount: issues.filter((i) => i.level === "block").length,
     warningCount: issues.filter((i) => i.level === "warning").length,
-    hasEmail: !!r.customerEmail,
+    // Every customer has an address (a sheet written by the previous bundle: its own).
+    hasEmail: r.customers.length ? r.customers.every((c) => !!c.customerEmail) : !!r.customerEmail,
     confirmation: confirmationState(r),
     createdAt: r.createdAt.toISOString(),
   };
@@ -760,6 +884,8 @@ export async function listCourierSheetsPage(
       OR: [
         { courierSheetNo: contains },
         { customerName: contains },
+        // customerName holds "FIRST + 2 more": the others are found here.
+        { customers: { some: { customerName: contains } } },
         { courierCompany: contains },
         { waybills: { has: q } },
         { waybills: { has: q.toUpperCase() } },
@@ -802,6 +928,8 @@ export async function listCourierSheetsPage(
 
 /** One sheet, as the detail view shows it. Another scope's id is not found. */
 export async function getCourierSheet(tenantId: string, id: string) {
+  // Invoice rows the previous bundle wrote with no customer join the sheet's.
+  await adoptOrphanLines(tenantId, id);
   const row = await scopedPrisma(tenantId).courierTripSheet.findFirst({
     where: { id },
     select: {
@@ -840,10 +968,25 @@ export async function getCourierSheet(tenantId: string, id: string) {
       createdAt: true,
       updatedAt: true,
       contact: { select: { id: true, companyName: true, email: true, contactPerson: true, phone: true } },
+      customers: {
+        orderBy: { position: "asc" },
+        select: {
+          id: true,
+          customerName: true,
+          customerKey: true,
+          customerEmail: true,
+          emailStatus: true,
+          emailSentAt: true,
+          emailRecipient: true,
+          emailError: true,
+          contact: { select: { id: true, companyName: true, email: true, contactPerson: true, phone: true } },
+        },
+      },
       invoices: {
         orderBy: { lineNo: "asc" },
         select: {
           id: true,
+          customerId: true,
           lineNo: true,
           invoiceNo: true,
           invoiceFile: true,

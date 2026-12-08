@@ -37,6 +37,8 @@ interface SheetSummary {
   courierSheetNo: string;
   sheetDate: string;
   customerName: string;
+  /** Every customer on the sheet; absent from a server on the previous deploy. */
+  customers?: string[];
   waybills: string[];
   invoiceCount: number;
   invoiceNos: string[];
@@ -365,7 +367,9 @@ export default function CourierPage() {
                         </Link>
                       </td>
                       <td className="px-4 py-3 text-ink-muted whitespace-nowrap">{formatSheetDate(s.sheetDate)}</td>
-                      <td className="px-4 py-3 text-ink-black">{s.customerName}</td>
+                      <td className="px-4 py-3 text-ink-black" title={(s.customers ?? []).length > 1 ? s.customers!.join(", ") : undefined}>
+                        {s.customerName}
+                      </td>
                       <td className="px-4 py-3 font-mono text-ink-muted">
                         {s.waybills[0]}
                         {s.waybills.length > 1 ? ` +${s.waybills.length - 1}` : ""}
@@ -395,7 +399,9 @@ export default function CourierPage() {
                       <span className="text-xs text-ink-muted flex-1 min-w-0 truncate whitespace-nowrap">{formatSheetDate(s.sheetDate)}</span>
                       <CourierStatusBadge status={s.status} />
                     </div>
-                    <p className="text-sm text-ink-black mt-0.5 truncate">{s.customerName}</p>
+                    <p className="text-sm text-ink-black mt-0.5 truncate" title={(s.customers ?? []).length > 1 ? s.customers!.join(", ") : undefined}>
+                      {s.customerName}
+                    </p>
                     <p className="text-xs text-ink-muted mt-0.5 font-mono break-words">
                       {s.invoiceCount} invoice{s.invoiceCount === 1 ? "" : "s"} · waybill {s.waybills.join(", ")}
                       {s.parcels ? ` · ${s.parcels} parcel${s.parcels === 1 ? "" : "s"}` : ""}

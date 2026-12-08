@@ -8,6 +8,7 @@
  * every rule is tested on its own.
  */
 
+import { isPlaceholderCell } from "./import-fields";
 import { normalizeInvoiceNo, type InvoiceNoPattern } from "./invoice-number";
 import type { MappedSheet } from "./sheet-mapping";
 
@@ -65,6 +66,16 @@ export interface CourierLine {
   invoiceDate: string | null;
   /** As the row wrote it; null where the cell was blank. */
   parcels: number | null;
+  /** companyKey of the customer the row is for — a key of `customers`. */
+  customerKey: string;
+}
+
+/** One customer on the sheet, in order of first appearance. */
+export interface CourierCustomerRead {
+  /** As the sheet first wrote it. */
+  name: string;
+  /** companyKey(name): spelling variants of one customer are one. */
+  key: string;
 }
 
 export interface CourierIssue {
@@ -82,6 +93,8 @@ export interface CourierIssue {
   /** "block" holds the sheet in NEEDS_ATTENTION; "warning" is shown only. */
   level: "block" | "warning";
   invoiceNo?: string;
+  /** A contact warning: which customer (companyKey). */
+  customerKey?: string;
   message: string;
 }
 
@@ -92,7 +105,10 @@ export interface CourierSheetRead {
   courierCompany: string | null;
   courierService: string | null;
   courierContact: string | null;
+  /** For display: the one customer, or "FIRST + 2 more" (customersLabel). */
   customerName: string;
+  /** Every customer on the sheet — several are allowed (2026-12-08). */
+  customers: CourierCustomerRead[];
   lines: CourierLine[];
   waybills: string[];
   parcels: number | null;
@@ -104,10 +120,19 @@ export type CourierReadResult =
   | { ok: true; sheet: CourierSheetRead }
   | {
       ok: false;
-      code: "NEEDS_TEMPLATE" | "NEEDS_SHEET_NUMBER" | "MULTIPLE_CUSTOMERS" | "NO_INVOICES";
+      code: "NEEDS_TEMPLATE" | "NEEDS_SHEET_NUMBER" | "NO_CUSTOMER" | "NO_INVOICES";
       error: string;
-      customers?: string[];
     };
+
+/**
+ * The customers of a sheet in one short name: "Kilo Kitchens", or
+ * "Kilo Kitchens + 2 more". What the sheet's own customerName holds — the
+ * list, the dashboard and the history read it without knowing there are rows.
+ */
+export function customersLabel(names: string[]): string {
+  if (names.length <= 1) return names[0] ?? "";
+  return `${names[0]} + ${names.length - 1} more`;
+}
 
 const text = (v: unknown) => (v === null || v === undefined ? "" : String(v).trim());
 
@@ -117,6 +142,10 @@ const text = (v: unknown) => (v === null || v === undefined ? "" : String(v).tri
  * Rows with no invoice number are passed over — a footer ("Received in good
  * order and checked") must not become an invoice. A blank waybill or customer
  * cell carries the one above: exports merge them down a consignment.
+ *
+ * A sheet may name several customers and several waybills (2026-12-08): each
+ * invoice row keeps its own of both. Rows above the first customer named
+ * belong to that first customer, as they did when a sheet had only one.
  */
 export function readCourierSheet(
   mapped: MappedSheet,
@@ -147,6 +176,7 @@ export function readCourierSheet(
   const warnings: CourierIssue[] = [];
   const lines: CourierLine[] = [];
   const seen = new Map<string, string>();
+  // Customer names as first written, by companyKey, in sheet order.
   const customers = new Map<string, string>();
   // Courier names as written, by companyKey: one consignment has one courier.
   const couriers = new Map<string, string>();
@@ -156,7 +186,11 @@ export function readCourierSheet(
   for (const row of mapped.rows) {
     const invoiceNo = text(row.values.invoiceNumber);
     waybill = text(row.values.waybillNo) || waybill;
-    customer = text(row.values.customerName) || customer;
+    // Only a real name replaces the one carried down: "-", "…", "0", "N/A",
+    // "NIL" in the cell are blanks (as on trip sheets, isPlaceholderCell),
+    // never a customer of their own (each customer is emailed its own invoices).
+    const named = text(row.values.customerName);
+    if (companyKey(named) && !isPlaceholderCell(named)) customer = named;
     if (!invoiceNo) continue;
     const courier = text(row.values.courierCompany);
     if (courier && !couriers.has(companyKey(courier))) couriers.set(companyKey(courier), courier);
@@ -173,7 +207,8 @@ export function readCourierSheet(
       continue;
     }
     seen.set(key, String(row.rowNumber));
-    if (customer) customers.set(companyKey(customer), customers.get(companyKey(customer)) ?? customer);
+    const customerKey = companyKey(customer);
+    if (customerKey && !customers.has(customerKey)) customers.set(customerKey, customer);
 
     const parcels = typeof row.values.parcels === "number" && row.values.parcels > 0 ? row.values.parcels : null;
     lines.push({
@@ -184,23 +219,19 @@ export function readCourierSheet(
       waybillNo: waybill,
       invoiceDate: text(row.values.invoiceDate) || null,
       parcels,
+      customerKey,
     });
   }
 
   if (lines.length === 0) {
     return { ok: false, code: "NO_INVOICES", error: "The sheet lists no invoice numbers." };
   }
-  if (customers.size !== 1) {
-    const names = [...customers.values()];
-    return {
-      ok: false,
-      code: "MULTIPLE_CUSTOMERS",
-      error: names.length
-        ? `A courier trip sheet is for one customer; this one names ${names.length}: ${names.join(", ")}.`
-        : "The sheet names no customer.",
-      customers: names,
-    };
+  if (customers.size === 0) {
+    return { ok: false, code: "NO_CUSTOMER", error: "The sheet names no customer." };
   }
+  // Rows above the first customer named are that customer's.
+  const firstKey = [...customers.keys()][0];
+  for (const line of lines) if (!line.customerKey) line.customerKey = firstKey;
 
   // Parcels are per invoice row: every filled-in NOP counts, down the whole
   // sheet. A blank row's goods are packed in with a row that has a count — when
@@ -229,7 +260,8 @@ export function readCourierSheet(
       courierCompany: [...couriers.values()][0] ?? null,
       courierService: text(mapped.header.courierService) || null,
       courierContact: text(mapped.header.courierContact) || null,
-      customerName: [...customers.values()][0],
+      customerName: customersLabel([...customers.values()]),
+      customers: [...customers.entries()].map(([key, name]) => ({ key, name })),
       lines,
       waybills,
       parcels,
@@ -255,11 +287,19 @@ export function customerSlug(name: string): string {
 /**
  * The name an original is kept under in Courier Trip Sheets/{YYYY}/{MM}/:
  * CTS200189_KILO-HARDWARE.xlsx, then _2, _3 on a clash (never overwritten).
+ * A sheet for several customers: CTS200189_KILO-HARDWARE-AND-2-MORE.xlsx.
  */
-export function originalFileName(sheetNo: string, customerName: string, sourceName: string, attempt = 1): string {
+export function originalFileName(
+  sheetNo: string,
+  customers: string | string[],
+  sourceName: string,
+  attempt = 1
+): string {
+  const names = Array.isArray(customers) ? customers : [customers];
   const ext = /\.xls$/i.test(sourceName) ? ".xls" : ".xlsx";
   const no = String(sheetNo).replace(/[^A-Za-z0-9-]+/g, "") || "SHEET";
-  return `CTS${no}_${customerSlug(customerName)}${attempt > 1 ? `_${attempt}` : ""}${ext}`;
+  const who = customerSlug(names[0] ?? "") + (names.length > 1 ? `-AND-${names.length - 1}-MORE` : "");
+  return `CTS${no}_${who}${attempt > 1 ? `_${attempt}` : ""}${ext}`;
 }
 
 /** Courier Trip Sheets/{YYYY}/{MM} for a sheet dated YYYY-MM-DD. */
@@ -289,7 +329,11 @@ export interface LineFacts {
  */
 export function assessCourierSheet(input: {
   lines: LineFacts[];
-  contact: { found: boolean; email: string | null };
+  /**
+   * Each customer's contact, in sheet order. A one-customer sheet's warnings
+   * read as they always did; with several, each names its customer.
+   */
+  customers: { name: string; key: string; found: boolean; email: string | null }[];
   /** Kept from import — duplicate rows, parcel counts that disagree. */
   readWarnings?: CourierIssue[];
 }): CourierIssue[] {
@@ -330,20 +374,27 @@ export function assessCourierSheet(input: {
     }
   }
 
-  if (!input.contact.found) {
-    issues.push({
-      code: "NO_CONTACT",
-      level: "warning",
-      message:
-        "No contact for this customer. Add or link one so the delivery confirmation email can be sent — the courier can still sign.",
-    });
-  } else if (!input.contact.email) {
-    issues.push({
-      code: "NO_EMAIL",
-      level: "warning",
-      message:
-        "The customer's contact has no email. Add one so the delivery confirmation email can be sent — the courier can still sign.",
-    });
+  const several = input.customers.length > 1;
+  for (const c of input.customers) {
+    if (!c.found) {
+      issues.push({
+        code: "NO_CONTACT",
+        level: "warning",
+        customerKey: c.key,
+        message: several
+          ? `No contact for ${c.name}. Add or link one so their delivery confirmation email can be sent — the courier can still sign.`
+          : "No contact for this customer. Add or link one so the delivery confirmation email can be sent — the courier can still sign.",
+      });
+    } else if (!c.email) {
+      issues.push({
+        code: "NO_EMAIL",
+        level: "warning",
+        customerKey: c.key,
+        message: several
+          ? `${c.name}'s contact has no email. Add one so their delivery confirmation email can be sent — the courier can still sign.`
+          : "The customer's contact has no email. Add one so the delivery confirmation email can be sent — the courier can still sign.",
+      });
+    }
   }
 
   return [...issues, ...(input.readWarnings ?? [])];
@@ -364,7 +415,8 @@ export function todayInJohannesburg(now = new Date()): string {
  * What still follows a completed sheet, for the list, the dashboard and the
  * branch overview (null while the sheet is still open):
  * - filing: signed copies not all filed yet — the email waits for them
- * - email_problem: no address on file, or the email failed
+ * - email_problem: no address on file, the email failed, or it is still
+ *   not out EMAIL_OVERDUE_MS after filing
  * - sending: the email is due or going out now
  * - emailed: the customer has their confirmation email — nothing left to do
  *
@@ -374,16 +426,46 @@ export function todayInJohannesburg(now = new Date()): string {
  */
 export type ConfirmationState = "filing" | "email_problem" | "sending" | "emailed";
 
-export function confirmationState(r: {
-  status: string;
-  filingCompletedAt: Date | string | null;
-  emailStatus: string;
-}): ConfirmationState | null {
+/**
+ * An email that should have gone this long after every copy was filed needs
+ * the office: the automatic send stops at its time budget (several customers)
+ * or was cut off, and otherwise only the next morning's job would send it.
+ */
+export const EMAIL_OVERDUE_MS = 10 * 60_000;
+
+export function confirmationState(
+  r: {
+    status: string;
+    filingCompletedAt: Date | string | null;
+    emailStatus: string;
+  },
+  now: Date = new Date()
+): ConfirmationState | null {
   if (!isCourierCompleted(r.status)) return null;
   if (!r.filingCompletedAt) return "filing";
   if (r.emailStatus === "FAILED" || r.emailStatus === "NO_EMAIL") return "email_problem";
-  if (r.emailStatus !== "SENT") return "sending";
+  if (r.emailStatus !== "SENT") {
+    const filedAt = new Date(r.filingCompletedAt).getTime();
+    return now.getTime() - filedAt > EMAIL_OVERDUE_MS ? "email_problem" : "sending";
+  }
   return "emailed";
+}
+
+export type CourierEmailState = "NOT_SENT" | "SENDING" | "SENT" | "FAILED" | "NO_EMAIL";
+
+/**
+ * The sheet's email state from its customers' own (each customer has its own
+ * email since 2026-12-08). Sent only when every customer's went; otherwise
+ * what the office must act on comes first — a failure, then a missing
+ * address — before one still going out.
+ */
+export function rollUpEmailStatus(states: CourierEmailState[]): CourierEmailState {
+  if (states.length === 0) return "NOT_SENT";
+  if (states.every((s) => s === "SENT")) return "SENT";
+  if (states.includes("FAILED")) return "FAILED";
+  if (states.includes("NO_EMAIL")) return "NO_EMAIL";
+  if (states.includes("SENDING")) return "SENDING";
+  return "NOT_SENT";
 }
 
 /** The follow-ups the office has to act on — what the dashboard lists. */

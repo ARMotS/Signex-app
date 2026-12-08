@@ -6,6 +6,7 @@
 
 import { describe, it, expect } from "vitest";
 import {
+  courierSheetNoOf,
   INBOX_FAILURE_RETRY_MS,
   INBOX_PER_LOOK,
   isCourierSheetFile,
@@ -85,8 +86,48 @@ describe("planInboxLook", () => {
     expect(result.gone).toEqual(["gone"]);
   });
 
-  it("reads at most a handful per look", () => {
+  it("reads at most a handful per look, and says how many are left", () => {
     const many = Array.from({ length: INBOX_PER_LOOK + 5 }, (_, i) => file(String(i), undefined, `2026-10-22T08:${String(i).padStart(2, "0")}:00Z`));
     expect(plan(many).read).toHaveLength(INBOX_PER_LOOK);
+    expect(plan(many).later).toBe(5);
+  });
+
+  it("reads new files before earlier failures, and those least recently tried first", () => {
+    const tried = (minutesAgo: number): { lastModified: Date; updatedAt: Date } => ({
+      lastModified: new Date("2026-10-22T06:00:00Z"),
+      updatedAt: new Date(NOW.getTime() - minutesAgo * 60_000),
+    });
+    const result = plan(
+      [
+        file("old-fail", undefined, "2026-10-22T06:00:00Z"),
+        file("older-fail", undefined, "2026-10-22T06:00:00Z"),
+        file("new", undefined, "2026-10-22T09:00:00Z"),
+      ],
+      { failures: [["old-fail", tried(1)], ["older-fail", tried(30)]], force: true }
+    );
+    expect(result.read.map((f) => f.id)).toEqual(["new", "older-fail", "old-fail"]);
+  });
+
+  it("files away a copy of a sheet already imported instead of reading it", () => {
+    const result = planInboxLook({
+      files: [file("copy", "cts-600001-p5.xlsx"), file("new", "cts-600002-p5.xlsx"), file("bare", "600001.xlsx")],
+      imported: new Set(),
+      sheetNos: new Map([["600001", "sheet-1"]]),
+      failures: new Map(),
+      now: NOW,
+      force: false,
+    });
+    expect(result.copies).toEqual([{ file: file("copy", "cts-600001-p5.xlsx"), sheetId: "sheet-1" }]);
+    // A bare number is not taken as a courier sheet number without reading the file.
+    expect(result.read.map((f) => f.id)).toEqual(["new", "bare"]);
+  });
+});
+
+describe("courierSheetNoOf", () => {
+  it("reads the number only from a name that says it is a courier sheet", () => {
+    expect(courierSheetNoOf("cts-200189-p5.xlsx")).toBe("200189");
+    expect(courierSheetNoOf("Courier Trip Sheet 200189.xlsx")).toBe("200189");
+    expect(courierSheetNoOf("ts-102371-p5.xlsx")).toBeNull();
+    expect(courierSheetNoOf("200189.xlsx")).toBeNull();
   });
 });

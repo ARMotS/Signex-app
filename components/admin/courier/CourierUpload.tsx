@@ -29,7 +29,17 @@ interface Preview {
     waybills: string[];
     parcels: number | null;
   };
-  lines: { lineNo: number; invoiceNo: string; invoiceDate: string | null; waybillNo: string; invoiceFile: string | null }[];
+  lines: {
+    lineNo: number;
+    invoiceNo: string;
+    invoiceDate: string | null;
+    waybillNo: string;
+    invoiceFile: string | null;
+    customerName: string;
+  }[];
+  /** Every customer on the sheet with the contact found for it — several are allowed. */
+  /** Absent from a server on the previous deploy. */
+  customers?: { key: string; name: string; contact: { id: string; companyName: string; email: string | null } | null; invoiceCount: number }[];
   contact: { id: string; companyName: string; email: string | null } | null;
   issues: Issue[];
   status: CourierStatus;
@@ -40,10 +50,12 @@ interface Problem {
   code: string;
   message: string;
   template?: { id: string; name: string };
-  customers?: string[];
 }
 
 const TEMPLATE_CODES = new Set(["NEEDS_TEMPLATE", "MISSING_COLUMNS"]);
+
+const contactText = (c: { companyName: string; email: string | null } | null | undefined) =>
+  c ? c.email || `${c.companyName} (no email)` : "No contact found";
 
 export default function CourierUpload({ onImported }: { onImported: (id: string) => void }) {
   const input = useRef<HTMLInputElement>(null);
@@ -78,7 +90,7 @@ export default function CourierUpload({ onImported }: { onImported: (id: string)
     try {
       const { res, data } = await send(sample, "preview", opts);
       if (!res.ok) {
-        setProblem({ code: data.code, message: data.error, template: data.template, customers: data.customers });
+        setProblem({ code: data.code, message: data.error, template: data.template });
         return;
       }
       const p = data.preview as Preview;
@@ -133,6 +145,8 @@ export default function CourierUpload({ onImported }: { onImported: (id: string)
 
   const blocks = preview?.issues.filter((i) => i.level === "block") ?? [];
   const warnings = preview?.issues.filter((i) => i.level === "warning") ?? [];
+  // A server on the previous deploy sends no customers: one customer, as then.
+  const several = (preview?.customers?.length ?? 0) > 1;
 
   return (
     <div className="space-y-4">
@@ -182,9 +196,6 @@ export default function CourierUpload({ onImported }: { onImported: (id: string)
             {problem.code === "DUPLICATE" ? "Already imported" : `Could not import ${file?.name ?? "the sheet"}`}
           </p>
           <p className="text-xs text-ink-muted font-mono break-words">{problem.message}</p>
-          {problem.customers && problem.customers.length > 1 && (
-            <p className="text-xs text-ink-black">Split the sheet so each customer has their own, then upload each.</p>
-          )}
           <div className="flex flex-wrap items-end gap-2">
             {TEMPLATE_CODES.has(problem.code) && file && (
               <>
@@ -235,7 +246,8 @@ export default function CourierUpload({ onImported }: { onImported: (id: string)
           <div className="px-5 py-4 border-b border-ink-border flex flex-wrap items-start gap-3">
             <div className="min-w-0 flex-1">
               <h3 className="font-mono text-sm font-medium text-ink-black">
-                Courier trip sheet {preview.sheet.courierSheetNo} · {preview.sheet.customerName}
+                Courier trip sheet {preview.sheet.courierSheetNo} ·{" "}
+                {several ? `${(preview.customers ?? []).length} customers` : preview.sheet.customerName}
               </h3>
               <p className="text-xs text-ink-muted mt-0.5">
                 {file.name} · read with {preview.template.name}
@@ -260,13 +272,32 @@ export default function CourierUpload({ onImported }: { onImported: (id: string)
                 <dt className="text-[11px] font-mono text-ink-muted uppercase tracking-wide">Parcels</dt>
                 <dd className="text-ink-black">{preview.sheet.parcels ?? "—"}</dd>
               </div>
-              <div>
-                <dt className="text-[11px] font-mono text-ink-muted uppercase tracking-wide">Customer contact</dt>
-                <dd className="text-ink-black break-words">
-                  {preview.contact ? preview.contact.email || `${preview.contact.companyName} (no email)` : "None found"}
-                </dd>
-              </div>
+              {!several && (
+                <div>
+                  <dt className="text-[11px] font-mono text-ink-muted uppercase tracking-wide">Customer contact</dt>
+                  <dd className="text-ink-black break-words">{contactText(preview.customers?.[0]?.contact ?? preview.contact)}</dd>
+                </div>
+              )}
             </dl>
+
+            {several && (
+              <div>
+                <p className="text-[11px] font-mono text-ink-muted uppercase tracking-wide mb-1">
+                  Customers — each gets their own confirmation email
+                </p>
+                <ul className="border border-ink-border rounded divide-y divide-ink-border text-sm">
+                  {(preview.customers ?? []).map((c) => (
+                    <li key={c.key} className="px-3 py-2 flex flex-wrap gap-x-3 gap-y-0.5">
+                      <span className="text-ink-black font-medium">{c.name}</span>
+                      <span className="text-ink-muted">
+                        {c.invoiceCount} invoice{c.invoiceCount === 1 ? "" : "s"}
+                      </span>
+                      <span className={`ml-auto break-words ${c.contact?.email ? "text-ink-black" : "text-ink-red"}`}>{contactText(c.contact)}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
 
             {preview.template.prompts.some((p) => p.key === "courierCompany") && (
               <label className="block max-w-xs">
@@ -312,6 +343,7 @@ export default function CourierUpload({ onImported }: { onImported: (id: string)
                 <thead className="bg-ink-surface text-[11px] font-mono text-ink-muted uppercase tracking-wide">
                   <tr>
                     <th className="px-3 py-2 text-left font-normal">Invoice</th>
+                    {several && <th className="px-3 py-2 text-left font-normal">Customer</th>}
                     <th className="px-3 py-2 text-left font-normal">Date</th>
                     <th className="px-3 py-2 text-left font-normal">Waybill</th>
                     <th className="px-3 py-2 text-left font-normal">PDF</th>
@@ -321,6 +353,7 @@ export default function CourierUpload({ onImported }: { onImported: (id: string)
                   {preview.lines.map((l) => (
                     <tr key={l.lineNo} className="border-t border-ink-border">
                       <td className="px-3 py-2 font-mono">{l.invoiceNo}</td>
+                      {several && <td className="px-3 py-2 text-ink-black">{l.customerName}</td>}
                       <td className="px-3 py-2 text-ink-muted">{l.invoiceDate ? formatSheetDate(l.invoiceDate) : "—"}</td>
                       <td className="px-3 py-2 font-mono text-ink-muted">{l.waybillNo}</td>
                       <td className="px-3 py-2">
