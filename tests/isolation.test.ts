@@ -8130,6 +8130,81 @@ suite("cross-ADMIN isolation", () => {
       await db().creditNote.deleteMany({ where: { creditNo: { in: ["990001", "990002"] } } });
     });
 
+    it("credits: invoices credited but not in Signex are this scope's own, live, and grouped per invoice", async () => {
+      const note = (fx: typeof f.a, no: string, invoiceNo: string, status: "RECEIVED" | "SIGNED" | "REJECTED" = "RECEIVED") =>
+        db().creditNote.create({
+          data: {
+            tenantId: fx.tenantId,
+            creditNo: no,
+            creditNoNormalized: no,
+            creditNoClaim: status === "REJECTED" ? null : no,
+            invoiceNo,
+            invoiceNoNormalized: invoiceNo.replace(/\D/g, ""),
+            creditDate: new Date("2024-06-0" + no.slice(-1) + "T00:00:00Z"),
+            deliverToName: "Missing Co",
+            status,
+            sourceItemId: `missing-${fx.tenantId}-${no}`,
+            sourceFilename: `CR-${no}.pdf`,
+            sourceFolder: "Originals",
+          },
+        });
+      const { GET } = await import("@/app/api/credit-notes/route");
+      useSession(adminSession(f.a));
+      // The tab's count is the whole scope's; earlier tests leave notes in it.
+      const before = (await (await GET(req("/api/credit-notes?view=page"))).json()).missingInvoices;
+
+      // 770101: credited twice (one note signed), on record nowhere in A.
+      await note(f.a, "880001", "IV-770101");
+      await note(f.a, "880002", "770101", "SIGNED");
+      // 770102: on record in B only — another scope's invoice never counts.
+      await note(f.a, "880003", "770102");
+      await db().invoice.create({ data: { tenantId: f.b.tenantId, invoiceNo: "770102", invoiceNoNormalized: "770102", pdfFilename: "770102.pdf" } });
+      // 770103: only a stub in A (a collection named it, no PDF) — still missing.
+      await note(f.a, "880004", "770103");
+      await db().invoice.create({ data: { tenantId: f.a.tenantId, invoiceNo: "770103", invoiceNoNormalized: "770103", isStub: true } });
+      // 770104: on record in A — not missing.
+      await note(f.a, "880005", "770104");
+      await db().invoice.create({ data: { tenantId: f.a.tenantId, invoiceNo: "770104", invoiceNoNormalized: "770104", pdfFilename: "770104.pdf" } });
+      // 770105: only a rejected note — credits nothing.
+      await note(f.a, "880006", "770105", "REJECTED");
+      // B's own note for 770101 is B's business.
+      await note(f.b, "880001", "770101");
+
+      const range = "from=2024-06-01&to=2024-06-30&tzOffset=-120";
+      const all = await (await GET(req(`/api/credit-notes?view=page&${range}`))).json();
+      const flagged = (body: { creditNotes: { creditNo: string; invoiceMissing: boolean }[] }) =>
+        body.creditNotes.filter((n) => n.invoiceMissing).map((n) => n.creditNo).sort();
+      expect(flagged(all)).toEqual(["880001", "880002", "880003", "880004"]);
+      expect(all.missingInvoices).toEqual({ notes: before.notes + 4, invoices: before.invoices + 3 });
+      expect(all.missingInvoiceList).toBeUndefined();
+
+      const tab = await (await GET(req(`/api/credit-notes?view=page&status=INVOICE_MISSING&${range}`))).json();
+      expect(tab.total).toBe(4);
+      expect(tab.missingInvoiceTotal).toBe(3);
+      const first = tab.missingInvoiceList.find((m: { invoiceNoNormalized: string }) => m.invoiceNoNormalized === "770101");
+      expect(first.notes.map((n: { creditNo: string }) => n.creditNo)).toEqual(["880001", "880002"]);
+      expect(first.invoiceNo).toBe("IV-770101");
+
+      const csv = await (await GET(req(`/api/credit-notes?view=page&status=INVOICE_MISSING&format=csv&group=invoice&${range}`))).text();
+      expect(csv.split("\n")[0]).toContain("Invoice No");
+      expect(csv).toContain("880001 880002");
+      expect(csv).not.toContain("770104");
+
+      const theirs = await db().creditNote.findFirstOrThrow({ where: { tenantId: f.b.tenantId, creditNo: "880001" } });
+      expect(JSON.stringify(tab)).not.toContain(theirs.id);
+
+      // Bringing the invoice in clears it on the next read, no re-check needed.
+      await db().invoice.update({
+        where: { tenantId_invoiceNoNormalized: { tenantId: f.a.tenantId, invoiceNoNormalized: "770103" } },
+        data: { isStub: false, pdfFilename: "770103.pdf" },
+      });
+      const after = await (await GET(req(`/api/credit-notes?view=page&${range}`))).json();
+      expect(flagged(after)).toEqual(["880001", "880002", "880003"]);
+
+      await db().creditNote.deleteMany({ where: { creditNo: { startsWith: "88000" } } });
+      await db().invoice.deleteMany({ where: { invoiceNoNormalized: { in: ["770102", "770103", "770104"] } } });
+    });
+
     it("collections: says when a ceiling cut the read short", async () => {
       const { listCollections } = await import("@/lib/trip-data");
       const all = await listCollections(f.a.tenantId, { limit: 2000 });

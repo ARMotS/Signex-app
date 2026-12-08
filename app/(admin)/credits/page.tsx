@@ -8,6 +8,7 @@ import RecordFilterBar, { Highlight, type FilterBarConfig } from "@/components/a
 import { usePagedRecords, useRecordFilters } from "@/hooks/useRecordFilters";
 import Pager from "@/components/ui/Pager";
 import { isChainWarning, issuesNeedingReason } from "@/lib/credit-warnings";
+import { INVOICE_MISSING, type MissingInvoice } from "@/lib/missing-invoices";
 
 /**
  * Credit notes from the accounting software, read off the branch's credits
@@ -40,6 +41,8 @@ interface CreditRow {
   warningCount: number;
   /** What Signex knows about the invoice; absent from a server on the previous bundle. */
   chainWarnings?: { code: string; message: string }[];
+  /** Signex has no record of the invoice (lib/credit-missing-invoices.ts). */
+  invoiceMissing?: boolean;
   sourceFilename: string;
   sourceFolder: string;
   fileError: string | null;
@@ -146,12 +149,21 @@ const STATUS_LABEL: Record<Status, string> = {
   REJECTED: "Rejected",
 };
 
-const TABS: { key: "" | Status; label: string }[] = [
+type TabKey = "" | Status | typeof INVOICE_MISSING;
+
+const TABS: { key: TabKey; label: string; title?: string }[] = [
   { key: "", label: "All" },
   { key: "NEEDS_REVIEW", label: "Needs review" },
   { key: "RECEIVED", label: "Ready to sign" },
   { key: "SIGNED", label: "Signed" },
   { key: "REJECTED", label: "Rejected" },
+  // A tag, not a status: notes crediting an invoice that never reached
+  // Signex — credited inside the accounting software before any trip.
+  {
+    key: INVOICE_MISSING,
+    label: "Invoice not in Signex",
+    title: "Credit notes for invoices Signex has no record of — credited in the accounting software without reaching a trip",
+  },
 ];
 
 const money = (n: number | null) =>
@@ -183,6 +195,11 @@ interface PageExtra {
   facets: { customers: string[] };
   /** The read behind the list stopped at its ceiling: older rows need a date range. */
   capped?: boolean;
+  /** The whole scope's notes / invoices with no record in Signex. */
+  missingInvoices?: { notes: number; invoices: number };
+  /** On the Invoice not in Signex tab: one entry per invoice (first 100). */
+  missingInvoiceList?: MissingInvoice[];
+  missingInvoiceTotal?: number;
 }
 
 export default function CreditsPage() {
@@ -200,7 +217,12 @@ export default function CreditsPage() {
   const fileInput = useRef<HTMLInputElement>(null);
 
   // The tabs are the status filter's quick form: one status, or none.
-  const tab: "" | Status = filters.status.length === 1 ? (filters.status[0] as Status) : "";
+  const tab: TabKey = filters.status.length === 1 ? (filters.status[0] as TabKey) : "";
+  const tabCount = (key: TabKey): number | null => {
+    if (!key) return null;
+    if (key === INVOICE_MISSING) return list.extra?.missingInvoices?.notes ?? null;
+    return counts ? counts[key] : null;
+  };
 
   // Polling is also what keeps the folder looked at (the server throttles it).
   useEffect(() => {
@@ -381,10 +403,11 @@ export default function CreditsPage() {
             key={t.key || "all"}
             onClick={() => setFilters({ ...filters, status: t.key ? [t.key] : [] })}
             aria-pressed={tab === t.key}
+            title={t.title}
             className={`act ${tab === t.key ? "!bg-ink-black !text-white !border-ink-black" : ""}`}
           >
             {t.label}
-            {counts && t.key && <span className="opacity-70">{counts[t.key]}</span>}
+            {tabCount(t.key) !== null && <span className="opacity-70">{tabCount(t.key)}</span>}
           </button>
         ))}
       </div>
@@ -396,6 +419,20 @@ export default function CreditsPage() {
         loading={list.loading}
         exportHref={list.csvHref}
       />
+
+      {tab === INVOICE_MISSING && list.extra?.missingInvoiceList && (
+        <MissingInvoicesPanel
+          invoices={list.extra.missingInvoiceList}
+          total={list.extra.missingInvoiceTotal ?? list.extra.missingInvoiceList.length}
+          csvHref={`${list.csvHref}&group=invoice`}
+          onOpenNote={setOpenId}
+          onUploaded={(text) => {
+            flash(true, text);
+            load();
+          }}
+          onError={(text) => flash(false, text)}
+        />
+      )}
 
       {/* ── Table ───────────────────────────────────────────── */}
       {list.loading && rows.length === 0 ? (
@@ -450,9 +487,15 @@ export default function CreditsPage() {
                   <td className="px-4 py-2.5">{r.customerName ? <Highlight text={r.customerName} query={filters.q} /> : "—"}</td>
                   <td className="px-4 py-2.5">
                     {/* Warnings only: they never hold a note back. */}
-                    {r.chainWarnings && r.chainWarnings.length > 0 ? (
+                    {r.invoiceMissing || (r.chainWarnings && r.chainWarnings.length > 0) ? (
                       <span className="inline-flex flex-wrap gap-1">
-                        {[...new Set(r.chainWarnings.map((w) => w.code))].map((code) => (
+                        {r.invoiceMissing && (
+                          <Badge tone="amber" title="Signex has no record of this invoice — it was credited without reaching a trip. Bring it in from the Invoice not in Signex tab.">
+                            Invoice not in Signex
+                          </Badge>
+                        )}
+                        {/* Said once: the live check above covers a stored "not on record". */}
+                        {[...new Set((r.chainWarnings ?? []).map((w) => w.code))].filter((code) => !(r.invoiceMissing && code === "INVOICE_UNKNOWN")).map((code) => (
                           <Badge
                             key={code}
                             tone="amber"
@@ -502,6 +545,118 @@ export default function CreditsPage() {
       )}
 
       {openId && <CreditDetailPanel id={openId} onClose={() => setOpenId(null)} onChanged={load} />}
+    </div>
+  );
+}
+
+// ─── Invoices credited that never reached Signex ─────────────────────────
+
+/**
+ * One line per invoice the accounting software credited that Signex has no
+ * record of, so a branch can find each and bring it in. Upload files the PDF
+ * under the invoice number the note printed (matching is by filename), which
+ * registers it: the line drops off on the next load.
+ */
+function MissingInvoicesPanel({
+  invoices,
+  total,
+  csvHref,
+  onOpenNote,
+  onUploaded,
+  onError,
+}: {
+  invoices: MissingInvoice[];
+  total: number;
+  csvHref: string;
+  onOpenNote: (id: string) => void;
+  onUploaded: (text: string) => void;
+  onError: (text: string) => void;
+}) {
+  const fileInput = useRef<HTMLInputElement>(null);
+  const [target, setTarget] = useState<MissingInvoice | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+
+  const choose = (m: MissingInvoice) => {
+    setTarget(m);
+    fileInput.current?.click();
+  };
+
+  const upload = async (file: File) => {
+    const m = target;
+    if (!m) return;
+    setBusy(m.invoiceNoNormalized);
+    try {
+      const form = new FormData();
+      form.append("file", file);
+      form.append("invoiceNumber", m.invoiceNo);
+      const res = await fetch("/api/invoices/upload", { method: "POST", body: form });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) onUploaded(`Invoice ${m.invoiceNo} uploaded as ${data.filename ?? "a PDF"} — it is in Signex now.`);
+      else if (res.status === 409 && data.conflict)
+        onError(`${data.filename ?? "That file"} is already in the invoice folder. Open the Invoices tab so Signex picks it up.`);
+      else onError(data.error || "Upload failed");
+    } catch {
+      onError("Network error");
+    } finally {
+      setBusy(null);
+      setTarget(null);
+      if (fileInput.current) fileInput.current.value = "";
+    }
+  };
+
+  return (
+    <div className="mb-4 bg-ink-card border border-ink-border rounded">
+      <input
+        ref={fileInput}
+        type="file"
+        accept="application/pdf,.pdf"
+        className="hidden"
+        onChange={(e) => e.target.files?.[0] && upload(e.target.files[0])}
+      />
+      <div className="flex flex-wrap items-start justify-between gap-3 px-4 py-3 border-b border-ink-border">
+        <div>
+          <p className="font-mono text-sm text-ink-black">
+            {total} invoice{total === 1 ? "" : "s"} credited but not in Signex
+          </p>
+          <p className="text-xs text-ink-muted mt-0.5">
+            Credited in the accounting software without reaching a trip. Upload each PDF, or save it to the invoice folder, to bring it in.
+          </p>
+        </div>
+        <a href={csvHref} className="act">
+          Download list (CSV)
+        </a>
+      </div>
+      {invoices.length === 0 ? (
+        <p className="px-4 py-3 text-xs font-mono text-ink-muted">Nothing missing for the filters in force.</p>
+      ) : (
+        <ul className="divide-y divide-ink-border">
+          {invoices.map((m) => (
+            <li key={m.invoiceNoNormalized} className="flex flex-wrap items-center gap-x-4 gap-y-1.5 px-4 py-2.5 text-sm">
+              <DocChip kind="INV" number={m.invoiceNo} tone="amber" />
+              <span className="min-w-0 flex-1 truncate">{m.customerName ?? "—"}</span>
+              <span className="inline-flex flex-wrap gap-1">
+                {m.notes.map((n) => (
+                  <button key={n.id} type="button" onClick={() => onOpenNote(n.id)} className="cursor-pointer" title="Open the credit note">
+                    <DocChip kind="CN" number={n.creditNo ?? "?"} tone="ref" />
+                  </button>
+                ))}
+              </span>
+              <span className="text-[11px] font-mono text-ink-muted whitespace-nowrap">
+                Credited {formatDate(m.lastCredited)}
+                {m.firstCredited !== m.lastCredited && ` (first ${formatDate(m.firstCredited)})`}
+              </span>
+              <button type="button" className="act" disabled={busy !== null} onClick={() => choose(m)}>
+                {busy === m.invoiceNoNormalized ? "Uploading…" : "Upload PDF"}
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {total > invoices.length && (
+        <p className="px-4 py-2 border-t border-ink-border text-[11px] font-mono text-ink-muted">
+          Showing the {invoices.length} most recently credited. The CSV lists all {total}.
+        </p>
+      )}
     </div>
   );
 }
