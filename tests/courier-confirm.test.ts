@@ -7,7 +7,7 @@
 import { describe, it, expect } from "vitest";
 import { render } from "@react-email/render";
 import crypto from "crypto";
-import { hashConfirmToken } from "@/lib/courier-confirm";
+import { consignmentOf, hashConfirmToken } from "@/lib/courier-confirm";
 import { appBaseUrl } from "@/lib/app-url";
 import { confirmationState } from "@/lib/courier-sheet";
 import { CourierDispatch } from "@/emails/CourierDispatch";
@@ -102,5 +102,22 @@ describe("the email", () => {
   it("says which copies could not be attached", async () => {
     const html = await render(CourierDispatch({ ...props, attached: 1, notAttached: ["634574"] }));
     expect(html).toContain("Invoice 634574 could not be attached");
+  });
+});
+
+describe("one customer's part of a sheet", () => {
+  const rows = [
+    { waybillNo: "W1", parcels: 2 },
+    { waybillNo: "W1", parcels: null },
+    { waybillNo: "W2", parcels: 3 },
+  ];
+
+  it("lists only that customer's waybills and adds up only their parcels", () => {
+    expect(consignmentOf(rows)).toEqual({ waybills: ["W1", "W2"], parcels: 5 });
+    expect(consignmentOf([rows[1]])).toEqual({ waybills: ["W1"], parcels: null });
+  });
+
+  it("falls back to the sheet's own total for a one-customer sheet whose rows give none", () => {
+    expect(consignmentOf([rows[1]], 4)).toEqual({ waybills: ["W1"], parcels: 4 });
   });
 });

@@ -12,14 +12,17 @@ import {
   assessCourierSheet,
   blocksHandover,
   companyKey,
+  customersLabel,
   customerSlug,
   originalFileName,
   originalFolder,
   readCourierSheet,
+  rollUpEmailStatus,
   todayInJohannesburg,
   type LineFacts,
 } from "@/lib/courier-sheet";
 import { courierTabOf } from "@/lib/courier-sheet";
+import { readSheetFilename } from "@/lib/sheet-filename";
 
 const TODAY = "2026-10-22";
 const read = (grid: Grid, filename = "cts-200189-p5.xlsx", prompts: Record<string, string> = {}) =>
@@ -69,14 +72,62 @@ describe("readCourierSheet", () => {
     });
   });
 
-  it("refuses a sheet for two customers, naming them", () => {
-    const result = read([HEAD, ["W1", "Kilo Kitchens", "1001", "", "1"], ["W2", "Lima Logistics", "1002", "", "1"]]);
-    expect(result).toMatchObject({ ok: false, code: "MULTIPLE_CUSTOMERS", customers: ["Kilo Kitchens", "Lima Logistics"] });
+  it("takes several customers and several waybills, each row keeping its own", () => {
+    const result = read([
+      HEAD,
+      ["W1", "Kilo Kitchens", "1001", "", "1"],
+      ["", "", "1002", "", ""],
+      ["W2", "Lima Logistics", "1003", "", "2"],
+      ["W3", "kilo kitchens.", "1004", "", "1"],
+      ["W3", "Mike Motors", "1005", "", ""],
+    ]);
+    expect(result).toMatchObject({
+      ok: true,
+      sheet: {
+        customerName: "Kilo Kitchens + 2 more",
+        customers: [
+          { key: "kilo kitchens", name: "Kilo Kitchens" },
+          { key: "lima logistics", name: "Lima Logistics" },
+          { key: "mike motors", name: "Mike Motors" },
+        ],
+        waybills: ["W1", "W2", "W3"],
+        parcels: 4,
+      },
+    });
+    expect(result.ok && result.sheet.lines.map((l) => [l.invoiceNo, l.customerKey, l.waybillNo])).toEqual([
+      ["1001", "kilo kitchens", "W1"],
+      ["1002", "kilo kitchens", "W1"],
+      ["1003", "lima logistics", "W2"],
+      ["1004", "kilo kitchens", "W3"],
+      ["1005", "mike motors", "W3"],
+    ]);
+  });
+
+  it("gives rows above the first customer named to that customer", () => {
+    const result = read([HEAD, ["W1", "", "1001", "", "1"], ["W1", "Kilo", "1002", "", ""], ["W2", "Lima", "1003", "", ""]]);
+    expect(result.ok && result.sheet.lines.map((l) => l.customerKey)).toEqual(["kilo", "kilo", "lima"]);
+  });
+
+  it("reads a placeholder in the customer cell as blank: the row stays with the customer above", () => {
+    const result = read([HEAD, ["W1", "Kilo", "1001", "", "1"], ["W2", "Lima", "1002", "", ""], ["W2", "-", "1003", "", ""], ["W2", "…", "1004", "", ""]]);
+    expect(result.ok && result.sheet.lines.map((l) => l.customerKey)).toEqual(["kilo", "lima", "lima", "lima"]);
+    expect(result.ok && result.sheet.customers.map((c) => c.name)).toEqual(["Kilo", "Lima"]);
+  });
+
+  it("refuses a sheet whose only customer cells are placeholders", () => {
+    expect(read([HEAD, ["W1", "-", "1001", "", "1"]])).toMatchObject({ ok: false, code: "NO_CUSTOMER" });
+  });
+
+  it("refuses a sheet that names no customer", () => {
+    expect(read([HEAD, ["W1", "", "1001", "", "1"]])).toMatchObject({ ok: false, code: "NO_CUSTOMER" });
   });
 
   it("treats spelling variants of one customer as one", () => {
     const result = read([HEAD, ["W1", "Kilo Hardware & Wholesaler", "1001", "", "1"], ["W1", "kilo hardware and wholesaler.", "1002", "", ""]]);
-    expect(result).toMatchObject({ ok: true, sheet: { customerName: "Kilo Hardware & Wholesaler" } });
+    expect(result).toMatchObject({
+      ok: true,
+      sheet: { customerName: "Kilo Hardware & Wholesaler", customers: [{ name: "Kilo Hardware & Wholesaler" }] },
+    });
   });
 
   it("carries a merged waybill and customer down, and passes over the footer", () => {
@@ -207,6 +258,15 @@ describe("the kept original", () => {
     expect(originalFolder("2026-10-22")).toEqual(["Courier Trip Sheets", "2026", "10"]);
   });
 
+  it("names the first of several customers and how many more", () => {
+    expect(originalFileName("200189", ["Kilo Hardware"], "x.xlsx")).toBe("CTS200189_KILO-HARDWARE.xlsx");
+    expect(originalFileName("200189", ["Kilo Hardware", "Lima", "Mike"], "x.xlsx", 2)).toBe(
+      "CTS200189_KILO-HARDWARE-AND-2-MORE_2.xlsx"
+    );
+    // Its sheet number still reads back from the kept name.
+    expect(readSheetFilename("CTS200189_KILO-HARDWARE-AND-2-MORE.xlsx")).toMatchObject({ number: "200189" });
+  });
+
   it("cannot be steered out of its folder by a sheet number", () => {
     expect(originalFileName("../../etc/200189", "Kilo", "x.xlsx")).toBe("CTSetc200189_KILO.xlsx");
   });
@@ -220,10 +280,11 @@ describe("assessCourierSheet", () => {
     liveRun: null,
     otherCourierSheet: null,
   };
-  const withEmail = { found: true, email: "orders@kilo.test" };
+  const one = (found: boolean, email: string | null) => [{ name: "Kilo", key: "kilo", found, email }];
+  const withEmail = one(true, "orders@kilo.test");
 
   it("has nothing to say about a clean sheet", () => {
-    expect(assessCourierSheet({ lines: [clean], contact: withEmail })).toEqual([]);
+    expect(assessCourierSheet({ lines: [clean], customers: withEmail })).toEqual([]);
   });
 
   it("blocks the handover over the goods and the paperwork", () => {
@@ -234,7 +295,7 @@ describe("assessCourierSheet", () => {
         { ...clean, invoiceNo: "3", liveRun: { driverName: "Jane Delivery" } },
         { ...clean, invoiceNo: "4", otherCourierSheet: { courierSheetNo: "200100" } },
       ],
-      contact: withEmail,
+      customers: withEmail,
     });
     expect(issues.map((i) => [i.code, i.level, i.invoiceNo])).toEqual([
       ["INVOICE_NOT_FOUND", "block", "1"],
@@ -247,21 +308,57 @@ describe("assessCourierSheet", () => {
   });
 
   it("only warns about the contact — the courier can still sign (client decision)", () => {
-    const none = assessCourierSheet({ lines: [clean], contact: { found: false, email: null } });
-    const noEmail = assessCourierSheet({ lines: [clean], contact: { found: true, email: null } });
+    const none = assessCourierSheet({ lines: [clean], customers: one(false, null) });
+    const noEmail = assessCourierSheet({ lines: [clean], customers: one(true, null) });
     expect(none.map((i) => [i.code, i.level])).toEqual([["NO_CONTACT", "warning"]]);
     expect(noEmail.map((i) => [i.code, i.level])).toEqual([["NO_EMAIL", "warning"]]);
     expect(blocksHandover([...none, ...noEmail])).toBe(false);
     expect(none[0].message).toMatch(/confirmation email/);
+    expect(none[0].message).toMatch(/^No contact for this customer/);
+  });
+
+  it("warns about each customer's contact by name when there are several", () => {
+    const issues = assessCourierSheet({
+      lines: [clean],
+      customers: [
+        { name: "Kilo", key: "kilo", found: true, email: "orders@kilo.test" },
+        { name: "Lima", key: "lima", found: false, email: null },
+        { name: "Mike", key: "mike", found: true, email: null },
+      ],
+    });
+    expect(issues.map((i) => [i.code, i.customerKey])).toEqual([
+      ["NO_CONTACT", "lima"],
+      ["NO_EMAIL", "mike"],
+    ]);
+    expect(issues[0].message).toMatch(/^No contact for Lima\./);
+    expect(issues[1].message).toMatch(/^Mike's contact has no email/);
+    expect(blocksHandover(issues)).toBe(false);
   });
 
   it("keeps what the import found", () => {
     const issues = assessCourierSheet({
       lines: [clean],
-      contact: withEmail,
+      customers: withEmail,
       readWarnings: [{ code: "DUPLICATE_INVOICE", level: "warning", message: "x" }],
     });
     expect(issues.map((i) => i.code)).toEqual(["DUPLICATE_INVOICE"]);
+  });
+});
+
+describe("several customers' emails, rolled up onto the sheet", () => {
+  it("is sent only once every customer's is, and shows a problem before progress", () => {
+    expect(rollUpEmailStatus(["SENT"])).toBe("SENT");
+    expect(rollUpEmailStatus(["SENT", "SENT"])).toBe("SENT");
+    expect(rollUpEmailStatus(["SENT", "NOT_SENT"])).toBe("NOT_SENT");
+    expect(rollUpEmailStatus(["SENT", "SENDING"])).toBe("SENDING");
+    expect(rollUpEmailStatus(["SENDING", "NO_EMAIL"])).toBe("NO_EMAIL");
+    expect(rollUpEmailStatus(["NO_EMAIL", "FAILED", "SENT"])).toBe("FAILED");
+    expect(rollUpEmailStatus([])).toBe("NOT_SENT");
+  });
+
+  it("labels the sheet with its first customer and how many more", () => {
+    expect(customersLabel(["Kilo"])).toBe("Kilo");
+    expect(customersLabel(["Kilo", "Lima", "Mike"])).toBe("Kilo + 2 more");
   });
 });
 

@@ -23,8 +23,9 @@ const MESSAGE: Partial<Record<CourierEmailOutcome, string>> = {
 };
 
 /**
- * The office's Send / Resend for the customer's email. ADMIN only.
- * Body: { force?: boolean } — force re-sends one already sent.
+ * The office's Send / Resend for the customers' emails. ADMIN only.
+ * Body: { force?: boolean, customerId?: string } — force re-sends one already
+ * sent; customerId sends only that customer's (else every customer's).
  */
 export const POST = withAuth(async (request: NextRequest, { params }: Ctx) => {
   const ctx = await getScope();
@@ -32,7 +33,11 @@ export const POST = withAuth(async (request: NextRequest, { params }: Ctx) => {
   const { id } = await params;
   const body = await request.json().catch(() => ({}));
 
-  const result = await sendCourierConfirmation(ctx.tenantId, id, { force: body?.force === true, userName: ctx.name ?? null });
+  const result = await sendCourierConfirmation(ctx.tenantId, id, {
+    force: body?.force === true,
+    userName: ctx.name ?? null,
+    customerId: typeof body?.customerId === "string" ? body.customerId : null,
+  });
   const status = STATUS[result.outcome] ?? 200;
   if (status === 404) return NextResponse.json({ error: MESSAGE.not_found }, { status });
   return NextResponse.json(

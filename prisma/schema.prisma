@@ -55,57 +55,58 @@ enum TenantKind {
 }
 
 model Tenant {
-  id                       String                    @id @default(cuid())
-  name                     String
-  slug                     String                    @unique
-  kind                     TenantKind                @default(BRANCH)
+  id                        String                     @id @default(cuid())
+  name                      String
+  slug                      String                     @unique
+  kind                      TenantKind                 @default(BRANCH)
   // The company a BRANCH belongs to (null until assigned), or the company a
   // COMPANY scope is the home of. Always null for ROOT (CHECK in migration).
-  companyId                String?
-  company                  Company?                  @relation(fields: [companyId], references: [id], onDelete: Restrict)
-  allocations              CompanyAdminAllocation[]
+  companyId                 String?
+  company                   Company?                   @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  allocations               CompanyAdminAllocation[]
   // Shown in the public driver-login company picker. The only field of a scope
   // that is ever exposed pre-authentication, and only for scopes whose owning
   // ADMIN is active.
-  companyName              String?
+  companyName               String?
   // The ADMIN this scope belongs to. Null for the root (SUPER_ADMIN) scope.
-  ownerAdminId             String?                   @unique
-  createdAt                DateTime                  @default(now())
-  users                    User[]
-  admins                   Admin[]
-  drivers                  Driver[]
-  contacts                 Contact[]
-  tripSheets               TripSheet[]
-  completedTripSheets      CompletedTripSheet[]
-  archivedEmailResends     ArchivedEmailResend[]
-  stops                    Stop[]
-  appConfigs               AppConfig[]
-  cloudAccounts            CloudAccount[]
-  importedFiles            ImportedFile[]
-  collections              Collection[]
-  collectionLines          CollectionLine[]
-  removedStops             RemovedStop[]
-  removedCollections       RemovedCollection[]
-  rejectedLines            RejectedLine[]
-  reallocatedStops         ReallocatedStop[]
-  invoices                 Invoice[]
-  creditNotes              CreditNote[]
-  creditNoteLines          CreditNoteLine[]
-  invoiceLines             InvoiceLine[]
-  creditNoteCollections    CreditNoteCollection[]
-  creditNoteAllocations    CreditNoteAllocation[]
-  importTemplates          ImportTemplate[]
-  courierTripSheets        CourierTripSheet[]
-  courierTripSheetInvoices CourierTripSheetInvoice[]
-  courierImportFailures    CourierImportFailure[]
-  invoiceFolderFiles       InvoiceFolderFile[]
-  vehicles                 Vehicle[]
-  tripNumberCounters       TripNumberCounter[]
-  courierCompanies         CourierCompany[]
-  tripDrafts               TripDraft[]
-  tripDraftStops           TripDraftStop[]
-  tripDraftDeliveries      TripDraftDelivery[]
-  tripDraftCollections     TripDraftCollection[]
+  ownerAdminId              String?                    @unique
+  createdAt                 DateTime                   @default(now())
+  users                     User[]
+  admins                    Admin[]
+  drivers                   Driver[]
+  contacts                  Contact[]
+  tripSheets                TripSheet[]
+  completedTripSheets       CompletedTripSheet[]
+  archivedEmailResends      ArchivedEmailResend[]
+  stops                     Stop[]
+  appConfigs                AppConfig[]
+  cloudAccounts             CloudAccount[]
+  importedFiles             ImportedFile[]
+  collections               Collection[]
+  collectionLines           CollectionLine[]
+  removedStops              RemovedStop[]
+  removedCollections        RemovedCollection[]
+  rejectedLines             RejectedLine[]
+  reallocatedStops          ReallocatedStop[]
+  invoices                  Invoice[]
+  creditNotes               CreditNote[]
+  creditNoteLines           CreditNoteLine[]
+  invoiceLines              InvoiceLine[]
+  creditNoteCollections     CreditNoteCollection[]
+  creditNoteAllocations     CreditNoteAllocation[]
+  importTemplates           ImportTemplate[]
+  courierTripSheets         CourierTripSheet[]
+  courierTripSheetInvoices  CourierTripSheetInvoice[]
+  courierTripSheetCustomers CourierTripSheetCustomer[]
+  courierImportFailures     CourierImportFailure[]
+  invoiceFolderFiles        InvoiceFolderFile[]
+  vehicles                  Vehicle[]
+  tripNumberCounters        TripNumberCounter[]
+  courierCompanies          CourierCompany[]
+  tripDrafts                TripDraft[]
+  tripDraftStops            TripDraftStop[]
+  tripDraftDeliveries       TripDraftDelivery[]
+  tripDraftCollections      TripDraftCollection[]
 
   // Composite-FK target: an allocation names a branch together with its
   // company and kind, so allocating across companies, or allocating anything
@@ -292,14 +293,14 @@ model Vehicle {
 /// into the same rows an Excel sheet parses to and sends them through the
 /// existing preview → deploy (lib/trip-draft.ts); the draft is then deleted.
 model TripDraft {
-  id              String              @id @default(cuid())
-  tenantId        String              @default("")
-  tenant          Tenant              @relation(fields: [tenantId], references: [id])
+  id              String                @id @default(cuid())
+  tenantId        String                @default("")
+  tenant          Tenant                @relation(fields: [tenantId], references: [id])
   /// The manual trip number (SX-…, lib/trip-number.ts), issued when the
   /// draft is created. It becomes the trip's sourceFilename on deploy.
   tripNumber      String
   /// The day the trip is for (reference, as the sheet's Date column).
-  tripDate        DateTime            @db.Date
+  tripDate        DateTime              @db.Date
   /// Required to deploy, not to save.
   driverId        String?
   /// Required to deploy, and never pre-filled — not from the driver, not from
@@ -317,8 +318,8 @@ model TripDraft {
   stops           TripDraftStop[]
   deliveries      TripDraftDelivery[]
   collections     TripDraftCollection[]
-  createdAt       DateTime            @default(now())
-  updatedAt       DateTime            @updatedAt
+  createdAt       DateTime              @default(now())
+  updatedAt       DateTime              @updatedAt
 
   // Restrict: deleting a driver or vehicle first clears it from drafts
   // (a composite SET NULL would null tenantId too).
@@ -335,9 +336,9 @@ model TripDraft {
 /// as two consecutive stops — exactly what an Excel sheet with those two rows
 /// gives, since a Stop carries one invoice.
 model TripDraftStop {
-  id           String              @id @default(cuid())
-  tenantId     String              @default("")
-  tenant       Tenant              @relation(fields: [tenantId], references: [id])
+  id           String                @id @default(cuid())
+  tenantId     String                @default("")
+  tenant       Tenant                @relation(fields: [tenantId], references: [id])
   draftId      String
   position     Int
   customerName String
@@ -1317,10 +1318,15 @@ model CourierTripSheet {
   courierCompany        String?
   courierService        String?
   courierContact        String?
-  /// One customer per sheet — a sheet naming two is refused at import.
+  /// The customers, for display: the one name, or "FIRST + 2 more" when the
+  /// sheet has several (2026-12-08). Each customer is a CourierTripSheetCustomer
+  /// row — that is where contacts and emails live.
   customerName          String
+  /// Kept for a one-customer sheet (that customer's contact); null when the
+  /// sheet has several, so an older bundle can never mail one customer another's
+  /// invoices.
   contactId             String?
-  /// Copied from the contact when linked; null when it has no email.
+  /// As contactId: the one customer's address, null when there are several.
   customerEmail         String?
   /// Total parcels: every row's NOP added up (blank rows are packed with another).
   parcels               Int?
@@ -1363,8 +1369,9 @@ model CourierTripSheet {
   filingCompletedAt     DateTime?
   filingError           String?       @db.Text
   // ── The customer's confirmation (lib/courier-confirm.ts) ──
-  /// Same lease semantics as Stop.emailStatus. NO_EMAIL waits for a contact
-  /// email; the daily job and the office's Send pick it up.
+  /// A ROLL-UP of the customers' own email states (CourierTripSheetCustomer),
+  /// written after each send: what the list, the dashboard and the cursor read.
+  /// The claim/lease is per customer now, never on these columns.
   emailStatus           EmailStatus   @default(NOT_SENT)
   emailAttempts         Int           @default(0)
   emailLastAttemptAt    DateTime?
@@ -1385,9 +1392,10 @@ model CourierTripSheet {
   createdAt             DateTime      @default(now())
   updatedAt             DateTime      @updatedAt
 
-  invoices CourierTripSheetInvoice[]
+  invoices  CourierTripSheetInvoice[]
+  customers CourierTripSheetCustomer[]
   // Restrict, as Stop's: the composite FK includes the required tenantId.
-  contact  Contact?                  @relation(fields: [tenantId, contactId], references: [tenantId, id], onDelete: Restrict, onUpdate: NoAction)
+  contact   Contact?                   @relation(fields: [tenantId, contactId], references: [tenantId, id], onDelete: Restrict, onUpdate: NoAction)
 
   @@unique([tenantId, courierSheetNo])
   @@unique([tenantId, id])
@@ -1410,6 +1418,9 @@ model CourierTripSheetInvoice {
   invoiceFile         String?
   invoiceDate         DateTime? @db.Date
   waybillNo           String
+  /// Whose invoice it is. Null only on a row written by the previous bundle
+  /// (a rollback); lib/courier-customers.ts adopts those into the sheet's customer.
+  customerId          String?
   /// As the sheet wrote it on this row; often only on a waybill's first row.
   parcels             Int?
   /// The stamped copy in the existing signed-invoice location, under the
@@ -1420,12 +1431,53 @@ model CourierTripSheetInvoice {
   signedFilePath      String?
   createdAt           DateTime  @default(now())
 
-  courierSheet CourierTripSheet @relation(fields: [tenantId, courierSheetId], references: [tenantId, id], onDelete: Cascade, onUpdate: NoAction)
-  invoice      Invoice?         @relation(fields: [tenantId, invoiceId], references: [tenantId, id], onDelete: Restrict, onUpdate: NoAction)
+  courierSheet CourierTripSheet          @relation(fields: [tenantId, courierSheetId], references: [tenantId, id], onDelete: Cascade, onUpdate: NoAction)
+  invoice      Invoice?                  @relation(fields: [tenantId, invoiceId], references: [tenantId, id], onDelete: Restrict, onUpdate: NoAction)
+  // NoAction: a customer is deleted only with its sheet (which takes the
+  // invoices too) or once it has no invoices left.
+  customer     CourierTripSheetCustomer? @relation(fields: [tenantId, customerId], references: [tenantId, id], onDelete: NoAction, onUpdate: NoAction)
 
   @@unique([tenantId, courierSheetId, lineNo])
   @@index([tenantId, invoiceNoNormalized])
   @@index([courierSheetId])
+}
+
+/// One customer on a courier trip sheet (several allowed since 2026-12-08).
+/// Each has its own contact and its own confirmation email, carrying only its
+/// own invoices: one customer is never sent another's signed copies. The
+/// email claim/lease is here, as on Stop; the sheet's email columns are a
+/// roll-up of these rows.
+model CourierTripSheetCustomer {
+  id                 String      @id @default(cuid())
+  tenantId           String      @default("")
+  tenant             Tenant      @relation(fields: [tenantId], references: [id])
+  courierSheetId     String
+  /// Order of first appearance on the sheet.
+  position           Int
+  /// As the sheet first wrote it.
+  customerName       String
+  /// companyKey(customerName): spelling variants of one customer are one row.
+  customerKey        String
+  contactId          String?
+  /// Copied from the contact when linked; null when it has no email.
+  customerEmail      String?
+  emailStatus        EmailStatus @default(NOT_SENT)
+  emailAttempts      Int         @default(0)
+  emailLastAttemptAt DateTime?
+  emailSentAt        DateTime?
+  emailRecipient     String?
+  emailError         String?     @db.Text
+  createdAt          DateTime    @default(now())
+  updatedAt          DateTime    @updatedAt
+
+  courierSheet CourierTripSheet          @relation(fields: [tenantId, courierSheetId], references: [tenantId, id], onDelete: Cascade, onUpdate: NoAction)
+  contact      Contact?                  @relation(fields: [tenantId, contactId], references: [tenantId, id], onDelete: Restrict, onUpdate: NoAction)
+  invoices     CourierTripSheetInvoice[]
+
+  @@unique([tenantId, courierSheetId, customerKey])
+  @@unique([tenantId, id])
+  @@index([courierSheetId])
+  @@index([tenantId, emailStatus])
 }
 
 /// A file in the courier folder that could not be imported, and why — the
@@ -1590,22 +1642,23 @@ enum ContactSource {
 }
 
 model Contact {
-  id                String             @id @default(cuid())
-  tenantId          String             @default("")
-  tenant            Tenant             @relation(fields: [tenantId], references: [id])
-  companyName       String
-  contactPerson     String?
-  email             String?
-  phone             String?
-  altPhone          String?
-  address           String?
-  notes             String?
-  source            ContactSource      @default(MANUAL)
-  deletedAt         DateTime?
-  createdAt         DateTime           @default(now())
-  updatedAt         DateTime           @updatedAt
-  stops             Stop[]
-  courierTripSheets CourierTripSheet[]
+  id                        String                     @id @default(cuid())
+  tenantId                  String                     @default("")
+  tenant                    Tenant                     @relation(fields: [tenantId], references: [id])
+  companyName               String
+  contactPerson             String?
+  email                     String?
+  phone                     String?
+  altPhone                  String?
+  address                   String?
+  notes                     String?
+  source                    ContactSource              @default(MANUAL)
+  deletedAt                 DateTime?
+  createdAt                 DateTime                   @default(now())
+  updatedAt                 DateTime                   @updatedAt
+  stops                     Stop[]
+  courierTripSheets         CourierTripSheet[]
+  courierTripSheetCustomers CourierTripSheetCustomer[]
 
   // Composite-FK target so a Stop cannot reference a contact in another scope.
   @@unique([tenantId, id])

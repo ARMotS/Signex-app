@@ -1212,6 +1212,102 @@ suite("cross-ADMIN isolation", () => {
       expect((await db().courierTripSheet.findUniqueOrThrow({ where: { id: mine.id } })).contactId).toBe(f.a.contact.id);
     });
 
+    // Several customers on one sheet (2026-12-08): each customer is its own
+    // row, with its own contact found in the importer's own scope.
+    it("a sheet for several customers keeps each one, with its own contact from the importer's scope", async () => {
+      const file = () =>
+        courierFile("cts-500003-p5.xlsx", [
+          ["W531", "ACME TRADING", "5301", "", 1],
+          ["W532", "Nobody Ltd", "5302", "", 2],
+          ["W532", "", "5303", "", ""],
+        ]);
+      const a = await post(f.a, file(), { action: "import" });
+      const b = await post(f.b, file(), { action: "import" });
+      expect([a.status, b.status]).toEqual([201, 201]);
+
+      const mine = await db().courierTripSheet.findUniqueOrThrow({
+        where: { id: a.body.id },
+        include: { customers: { orderBy: { position: "asc" } }, invoices: { orderBy: { lineNo: "asc" } } },
+      });
+      expect(mine).toMatchObject({ customerName: "ACME TRADING + 1 more", contactId: null, customerEmail: null, waybills: ["W531", "W532"] });
+      expect(mine.customers.map((c) => [c.customerName, c.contactId, c.customerEmail, c.tenantId])).toEqual([
+        ["ACME TRADING", f.a.contact.id, "acme-a@example.test", f.a.tenantId],
+        ["Nobody Ltd", null, null, f.a.tenantId],
+      ]);
+      const [acme, nobody] = mine.customers;
+      expect(mine.invoices.map((i) => [i.invoiceNo, i.customerId])).toEqual([
+        ["5301", acme.id],
+        ["5302", nobody.id],
+        ["5303", nobody.id],
+      ]);
+      expect((mine.issues as { code: string; customerKey?: string }[]).filter((i) => i.code === "NO_CONTACT")).toEqual([
+        expect.objectContaining({ customerKey: "nobody ltd" }),
+      ]);
+      const theirs = await db().courierTripSheetCustomer.findMany({ where: { courierSheetId: b.body.id } });
+      expect(theirs.find((c) => c.customerKey === "acme trading")?.contactId).toBe(f.b.contact.id);
+
+      // Found by any of its customers, never only the first.
+      const { GET } = await import("@/app/api/courier/route");
+      useSession(adminSession(f.a));
+      const found = await (await GET(req("/api/courier?view=page&q=nobody"))).json();
+      expect(found.sheets.map((s: { id: string; customers: string[] }) => [s.id, s.customers])).toEqual([
+        [a.body.id, ["ACME TRADING", "Nobody Ltd"]],
+      ]);
+    });
+
+    it("a contact is linked to one named customer of a several-customer sheet, never another sheet's", async () => {
+      const mine = await db().courierTripSheet.findFirstOrThrow({
+        where: { tenantId: f.a.tenantId, courierSheetNo: "500003" },
+        include: { customers: { orderBy: { position: "asc" } } },
+      });
+      const theirs = await db().courierTripSheetCustomer.findFirstOrThrow({
+        where: { tenantId: f.b.tenantId, courierSheet: { courierSheetNo: "500003" } },
+      });
+      const route = await import("@/app/api/courier/[id]/route");
+      useSession(adminSession(f.a));
+      const link = (body: Record<string, unknown>) =>
+        route.PUT(req(`/api/courier/${mine.id}`, { method: "PUT", body: { action: "linkContact", ...body } }), params({ id: mine.id }));
+
+      // Which customer? Required once there are several.
+      const unnamed = await link({ contactId: f.a.contact.id });
+      expect(unnamed.status).toBe(400);
+      expect((await unnamed.json()).code).toBe("CHOOSE_CUSTOMER");
+      // Another scope's customer row is not on this sheet.
+      expect((await link({ contactId: f.a.contact.id, customerId: theirs.id })).status).toBe(404);
+      expect((await db().courierTripSheetCustomer.findUniqueOrThrow({ where: { id: theirs.id } })).contactId).toBe(f.b.contact.id);
+      // Another scope's contact, for a customer of mine.
+      expect((await link({ contactId: f.b.contact.id, customerId: mine.customers[1].id })).status).toBe(404);
+
+      const ok = await link({ contactId: f.a.contact.id, customerId: mine.customers[1].id });
+      expect(ok.status).toBe(200);
+      const body = await ok.json();
+      expect(body.sheet.customers.map((c: { customerName: string; contact: { id: string } | null }) => [c.customerName, c.contact?.id])).toEqual([
+        ["ACME TRADING", f.a.contact.id],
+        ["Nobody Ltd", f.a.contact.id],
+      ]);
+      // The sheet's own contact stays empty: it has several customers.
+      expect((await db().courierTripSheet.findUniqueOrThrow({ where: { id: mine.id } })).contactId).toBeNull();
+    });
+
+    it("taking a customer's last invoice off the sheet takes the customer off too", async () => {
+      const mine = await db().courierTripSheet.findFirstOrThrow({
+        where: { tenantId: f.a.tenantId, courierSheetNo: "500003" },
+        include: { invoices: { orderBy: { lineNo: "asc" } } },
+      });
+      const route = await import("@/app/api/courier/[id]/route");
+      useSession(adminSession(f.a));
+      const remove = (lineId: string) =>
+        route.PUT(req(`/api/courier/${mine.id}`, { method: "PUT", body: { action: "removeInvoice", lineId } }), params({ id: mine.id }));
+      expect((await remove(mine.invoices[1].id)).status).toBe(200);
+      expect(await db().courierTripSheetCustomer.count({ where: { courierSheetId: mine.id } })).toBe(2);
+      expect((await remove(mine.invoices[2].id)).status).toBe(200);
+
+      const after = await db().courierTripSheet.findUniqueOrThrow({ where: { id: mine.id }, include: { customers: true } });
+      expect(after.customers.map((c) => c.customerName)).toEqual(["ACME TRADING"]);
+      // One customer again: the sheet carries that customer's name and contact.
+      expect(after).toMatchObject({ customerName: "ACME TRADING", contactId: f.a.contact.id, waybills: ["W531"] });
+    });
+
     it("is blocked by an invoice on a live run only in the scope whose run it is", async () => {
       const stop = await db().stop.create({
         data: {
@@ -1251,7 +1347,7 @@ suite("cross-ADMIN isolation", () => {
         return XLSX.write(wb, { type: "buffer", bookType: "xlsx" }) as Buffer;
       };
       const good = xlsxBytes([["W600", "Acme Trading", "6001", "14/10/2026", 1]]);
-      const twoCustomers = xlsxBytes([["W1", "Acme Trading", "6101", "", 1], ["W2", "Other Co", "6102", "", 1]]);
+      const noCustomer = xlsxBytes([["W1", "", "6101", "", 1]]);
       const calls: { method: string; url: string; token: string | null }[] = [];
 
       /** A's courier folder, as OneDrive would answer for it. */
@@ -1274,7 +1370,7 @@ suite("cross-ADMIN isolation", () => {
             });
           }
           if (u.includes("/items/inbox-good/content")) return new Response(new Uint8Array(good));
-          if (u.includes("/items/inbox-bad/content")) return new Response(new Uint8Array(twoCustomers));
+          if (u.includes("/items/inbox-bad/content")) return new Response(new Uint8Array(noCustomer));
           if (method === "GET" && u.includes("/items/year-2026/children")) return json({ value: [] });
           if (method === "POST" && u.includes("/items/year-2026/children")) return json({ id: "month-10" });
           if (method === "PATCH" && u.includes("/items/inbox-good")) return json({ id: "inbox-good" });
@@ -1317,7 +1413,7 @@ suite("cross-ADMIN isolation", () => {
         expect(calls.some((c) => c.url.includes("inbox-lock"))).toBe(false);
 
         const failure = await db().courierImportFailure.findFirstOrThrow({ where: { itemId: "inbox-bad" } });
-        expect(failure).toMatchObject({ tenantId: f.a.tenantId, code: "MULTIPLE_CUSTOMERS", fileName: "cts-600002-p5.xlsx" });
+        expect(failure).toMatchObject({ tenantId: f.a.tenantId, code: "NO_CUSTOMER", fileName: "cts-600002-p5.xlsx" });
         expect(await db().courierTripSheet.count({ where: { tenantId: f.b.tenantId, courierSheetNo: "600001" } })).toBe(0);
       });
 
@@ -1705,6 +1801,134 @@ suite("cross-ADMIN isolation", () => {
         // A sheet a customer confirmed before confirming was retired is completed too: Resend works.
         await db().courierTripSheet.update({ where: { id: a.id }, data: { status: "DELIVERED" } });
         expect((await notify(f.a, a.id, { force: true })).body.outcome).toBe("sent");
+      });
+
+      it("each customer of a several-customer sheet is emailed only its own invoices, from the caller's own contacts", async () => {
+        const bravo = await db().contact.create({
+          data: { tenantId: f.a.tenantId, companyName: "Bravo Co", email: "bravo-a@example.test" },
+        });
+        try {
+          const sheet = await db().courierTripSheet.create({
+            data: {
+              tenantId: f.a.tenantId,
+              courierSheetNo: "720020",
+              sheetDate: new Date("2026-10-22"),
+              customerName: "Acme Trading + 1 more",
+              courierCompany: "The Courier Guy",
+              courierDriverName: "Sipho K",
+              sourceFileName: "cts-720020-p5.xlsx",
+              importedById: f.a.admin.id,
+              status: "COLLECTED",
+              collectedAt: new Date(),
+              filingCompletedAt: new Date(),
+              waybills: ["W81", "W82"],
+            },
+          });
+          const [acme, bravoRow] = await Promise.all(
+            [
+              [1, "Acme Trading", "acme trading"],
+              [2, "Bravo Co", "bravo co"],
+            ].map(([position, customerName, customerKey]) =>
+              db().courierTripSheetCustomer.create({
+                data: { tenantId: f.a.tenantId, courierSheetId: sheet.id, position: position as number, customerName: customerName as string, customerKey: customerKey as string },
+              })
+            )
+          );
+          const line = (lineNo: number, no: string, customerId: string, waybillNo: string, parcels: number | null) => ({
+            tenantId: f.a.tenantId,
+            courierSheetId: sheet.id,
+            customerId,
+            lineNo,
+            invoiceNo: no,
+            invoiceNoNormalized: no,
+            waybillNo,
+            parcels,
+            signedAt: new Date(),
+            signedFileName: `IV-${no}.pdf`,
+          });
+          await db().courierTripSheetInvoice.createMany({
+            data: [line(1, "720021", acme.id, "W81", 1), line(2, "720022", bravoRow.id, "W82", 2), line(3, "720023", bravoRow.id, "W82", null)],
+          });
+
+          const sent = await notify(f.a, sheet.id);
+          expect(sent.status).toBe(200);
+          expect(sent.body.outcome).toBe("sent");
+          expect(courierEmails.map((e) => [e.to, e.invoiceNos])).toEqual([
+            ["acme-a@example.test", ["720021"]],
+            ["bravo-a@example.test", ["720022", "720023"]],
+          ]);
+          const rows = await db().courierTripSheetCustomer.findMany({ where: { courierSheetId: sheet.id }, orderBy: { position: "asc" } });
+          expect(rows.map((r) => [r.emailStatus, r.emailRecipient, r.contactId])).toEqual([
+            ["SENT", "acme-a@example.test", f.a.contact.id],
+            ["SENT", "bravo-a@example.test", bravo.id],
+          ]);
+          expect(await db().courierTripSheet.findUniqueOrThrow({ where: { id: sheet.id } })).toMatchObject({ emailStatus: "SENT" });
+
+          // Resend to one customer only; another scope's customer id is 404 here.
+          courierEmails.length = 0;
+          const one = await notify(f.a, sheet.id, { force: true, customerId: bravoRow.id });
+          expect(one.body).toMatchObject({ outcome: "sent", recipient: "bravo-a@example.test" });
+          expect(courierEmails.map((e) => e.to)).toEqual(["bravo-a@example.test"]);
+          const other = await db().courierTripSheetCustomer.findFirst({ where: { tenantId: f.b.tenantId } });
+          if (other) expect((await notify(f.a, sheet.id, { force: true, customerId: other.id })).status).toBe(404);
+          expect(courierEmails).toHaveLength(1);
+
+          // A customer already emailed stays SENT when a later send for the
+          // sheet finds its contact without an address (saving any contact
+          // sends for every customer of a waiting sheet).
+          await db().contact.update({ where: { id: bravo.id }, data: { email: null } });
+          expect((await notify(f.a, sheet.id)).body.outcome).toBe("already_sent");
+          const kept = await db().courierTripSheetCustomer.findMany({ where: { courierSheetId: sheet.id }, orderBy: { position: "asc" } });
+          expect(kept.map((r) => [r.emailStatus, r.emailRecipient])).toEqual([
+            ["SENT", "acme-a@example.test"],
+            ["SENT", "bravo-a@example.test"],
+          ]);
+          expect(courierEmails).toHaveLength(1);
+        } finally {
+          await db().courierTripSheet.deleteMany({ where: { tenantId: f.a.tenantId, courierSheetNo: "720020" } });
+          await db().contact.delete({ where: { id: bravo.id } });
+        }
+      });
+
+      it("a sheet the previous bundle wrote is taken up once, however many readers arrive at the same moment", async () => {
+        const sheet = await collectedSheet(f.a, "720030");
+        const { adoptOrphanLines } = await import("@/lib/courier-customers");
+        try {
+          await Promise.all([1, 2, 3, 4].map(() => adoptOrphanLines(f.a.tenantId, sheet.id)));
+          const customers = await db().courierTripSheetCustomer.findMany({ where: { courierSheetId: sheet.id } });
+          expect(customers.map((c) => c.customerKey)).toEqual(["acme trading"]);
+          expect(await db().courierTripSheetInvoice.count({ where: { courierSheetId: sheet.id, customerId: null } })).toBe(0);
+        } finally {
+          await db().courierTripSheet.delete({ where: { id: sheet.id } });
+        }
+      });
+
+      it("a send the previous bundle recorded on the sheet only is not sent again", async () => {
+        // Rolled back, the previous bundle emailed the customer and wrote SENT
+        // on the sheet; the customer row (this bundle's) still reads NO_EMAIL.
+        const sheet = await collectedSheet(f.a, "720031");
+        const sentAt = new Date(Date.now() - 60_000);
+        await db().courierTripSheet.update({
+          where: { id: sheet.id },
+          data: { emailStatus: "SENT", emailSentAt: sentAt, emailRecipient: "acme-a@example.test", emailAttempts: 1 },
+        });
+        const customer = await db().courierTripSheetCustomer.create({
+          data: { tenantId: f.a.tenantId, courierSheetId: sheet.id, position: 1, customerName: "Acme Trading", customerKey: "acme trading", emailStatus: "NO_EMAIL" },
+        });
+        await db().courierTripSheetInvoice.updateMany({ where: { courierSheetId: sheet.id }, data: { customerId: customer.id } });
+
+        const r = await notify(f.a, sheet.id);
+        expect(r.body.outcome).toBe("already_sent");
+        expect(courierEmails).toHaveLength(0);
+        expect(await db().courierTripSheetCustomer.findUniqueOrThrow({ where: { id: customer.id } })).toMatchObject({
+          emailStatus: "SENT",
+          emailSentAt: sentAt,
+          emailRecipient: "acme-a@example.test",
+        });
+        // Resend still works.
+        expect((await notify(f.a, sheet.id, { force: true })).body.outcome).toBe("sent");
+        await db().courierTripSheet.delete({ where: { id: sheet.id } });
+        expect(courierEmails).toHaveLength(1);
       });
 
       it("a link from an older email shows only its own delivery and changes nothing", async () => {

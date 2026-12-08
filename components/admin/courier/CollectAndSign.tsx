@@ -25,7 +25,17 @@ export interface CollectSheet {
   courierCompany: string | null;
   parcels: number | null;
   waybills: string[];
-  invoices: { id: string; invoiceNo: string; invoiceDate: string | null; invoiceFile: string | null; waybillNo: string }[];
+  /** Every customer on the sheet — several are allowed, each emailed separately. */
+  /** Absent from a server on the previous deploy. */
+  customers?: { id: string; customerName: string; customerEmail: string | null }[];
+  invoices: {
+    id: string;
+    customerId: string | null;
+    invoiceNo: string;
+    invoiceDate: string | null;
+    invoiceFile: string | null;
+    waybillNo: string;
+  }[];
 }
 
 const field =
@@ -82,6 +92,14 @@ export default function CollectAndSign({
 
   const count = sheet.invoices.length;
   const parcels = sheet.parcels ?? 0;
+  const customers = sheet.customers ?? [];
+  const several = customers.length > 1;
+  const customerOf = new Map(customers.map((c) => [c.id, c.customerName]));
+  const noEmail = customers.length
+    ? customers.filter((c) => !c.customerEmail)
+    : sheet.customerEmail
+      ? []
+      : [{ id: "", customerName: sheet.customerName, customerEmail: null }];
   const ready =
     checked && dispatcherName.trim() !== "" && courierDriverName.trim() !== "" && courierCompany.trim() !== "" && signed;
   const missing = [
@@ -148,7 +166,7 @@ export default function CollectAndSign({
           <div className="flex-1 min-w-0">
             <h3 className="font-mono text-sm font-medium text-ink-black">Collect &amp; sign</h3>
             <p className="text-xs text-ink-muted mt-0.5 truncate">
-              Courier trip sheet {sheet.courierSheetNo} · {sheet.customerName}
+              Courier trip sheet {sheet.courierSheetNo} · {several ? `${customers.length} customers` : sheet.customerName}
             </p>
           </div>
           <button type="button" className="act act-icon" onClick={onClose} disabled={submitting} aria-label="Close">
@@ -163,8 +181,8 @@ export default function CollectAndSign({
           {/* Summary */}
           <dl className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-sm">
             <div>
-              <dt className="text-[11px] font-mono text-ink-muted uppercase tracking-wide">Customer</dt>
-              <dd className="text-ink-black">{sheet.customerName}</dd>
+              <dt className="text-[11px] font-mono text-ink-muted uppercase tracking-wide">{several ? "Customers" : "Customer"}</dt>
+              <dd className="text-ink-black">{several ? customers.length : sheet.customerName}</dd>
             </div>
             <div>
               <dt className="text-[11px] font-mono text-ink-muted uppercase tracking-wide">
@@ -187,7 +205,11 @@ export default function CollectAndSign({
             {sheet.invoices.map((inv) => (
               <li key={inv.id} className="flex items-center gap-3 px-3 py-2.5 text-sm">
                 <span className="font-mono text-ink-black">{inv.invoiceNo}</span>
-                <span className="text-ink-muted flex-1">{inv.invoiceDate ? formatSheetDate(inv.invoiceDate) : ""}</span>
+                <span className="text-ink-muted flex-1 min-w-0 truncate">
+                  {[several && inv.customerId ? customerOf.get(inv.customerId) : null, inv.invoiceDate ? formatSheetDate(inv.invoiceDate) : null]
+                    .filter(Boolean)
+                    .join(" · ")}
+                </span>
                 {inv.invoiceFile && (
                   <button type="button" className="act" onClick={() => setViewing({ file: inv.invoiceFile!, invoiceNo: inv.invoiceNo })}>
                     View
@@ -197,10 +219,11 @@ export default function CollectAndSign({
             ))}
           </ul>
 
-          {!sheet.customerEmail && (
+          {noEmail.length > 0 && (
             <p className="px-3 py-2 text-sm rounded bg-ink-amber-dim border border-ink-amber/30" style={{ color: "var(--tone-amber-fg)" }}>
-              No email for this customer yet. The courier can still sign — add a contact email so the delivery
-              confirmation email can be sent.
+              {several
+                ? `No email yet for ${noEmail.map((c) => c.customerName).join(", ")}. The courier can still sign — add a contact email so each delivery confirmation email can be sent.`
+                : "No email for this customer yet. The courier can still sign — add a contact email so the delivery confirmation email can be sent."}
             </p>
           )}
 

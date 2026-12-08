@@ -50,9 +50,13 @@ interface Sheet {
   emailRecipient: string | null;
   emailError: string | null;
   createdAt: string;
-  contact: { id: string; companyName: string; email: string | null; contactPerson: string | null; phone: string | null } | null;
+  contact: Contact | null;
+  /** Every customer on the sheet (several allowed), each with its own contact and email. */
+  /** Absent from a server on the previous deploy. */
+  customers?: Customer[];
   invoices: {
     id: string;
+    customerId: string | null;
     lineNo: number;
     invoiceNo: string;
     invoiceFile: string | null;
@@ -62,6 +66,22 @@ interface Sheet {
     signedAt: string | null;
     signedFileName: string | null;
   }[];
+}
+
+type Contact = { id: string; companyName: string; email: string | null; contactPerson: string | null; phone: string | null };
+
+type EmailStatus = "NOT_SENT" | "SENDING" | "SENT" | "FAILED" | "NO_EMAIL";
+
+interface Customer {
+  id: string;
+  customerName: string;
+  customerKey: string;
+  customerEmail: string | null;
+  emailStatus: EmailStatus;
+  emailSentAt: string | null;
+  emailRecipient: string | null;
+  emailError: string | null;
+  contact: Contact | null;
 }
 
 interface AuditEntry {
@@ -171,14 +191,14 @@ export default function CourierSheetPage() {
     void load();
   };
 
-  /** Send (or with force, re-send) the customer's confirmation email. */
-  const sendEmail = async (force: boolean) => {
+  /** Send (or with force, re-send) one customer's confirmation email. */
+  const sendEmail = async (force: boolean, customerId: string) => {
     setBusy("email");
     setMessage(null);
     const res = await fetch(`/api/courier/${id}/notify`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ force }),
+      body: JSON.stringify({ force, customerId }),
     }).catch(() => null);
     const data = res ? await res.json().catch(() => ({})) : {};
     setBusy(null);
@@ -218,6 +238,10 @@ export default function CourierSheetPage() {
   const blocks = sheet.issues.filter((i) => i.level === "block");
   const warnings = sheet.issues.filter((i) => i.level === "warning");
   const lineFor = (invoiceNo?: string) => sheet.invoices.find((l) => l.invoiceNo === invoiceNo);
+  const customers = sheet.customers ?? [];
+  const several = customers.length > 1;
+  const customerOf = new Map(customers.map((c) => [c.id, c.customerName]));
+  const invoicesOf = (customerId: string) => sheet.invoices.filter((l) => l.customerId === customerId).length;
 
   return (
     <div className="animate-fade-in space-y-5">
@@ -233,7 +257,8 @@ export default function CourierSheetPage() {
             <CourierStatusBadge status={sheet.status} />
           </div>
           <p className="text-sm text-ink-muted mt-1">
-            {sheet.customerName} · {formatSheetDate(sheet.sheetDate)} · {sheet.invoices.length} invoice
+            {several ? `${customers.length} customers` : sheet.customerName} · {formatSheetDate(sheet.sheetDate)} ·{" "}
+            {sheet.invoices.length} invoice
             {sheet.invoices.length === 1 ? "" : "s"}
           </p>
         </div>
@@ -294,7 +319,8 @@ export default function CourierSheetPage() {
                     {sheet.filingError ?? "The rest have not been filed yet."}
                   </p>
                   <p className="text-xs text-ink-muted">
-                    The handover is recorded either way. The customer&apos;s email waits until every copy is filed.
+                    The handover is recorded either way. {several ? "The customers' emails wait" : "The customer's email waits"}{" "}
+                    until every copy is filed.
                   </p>
                   <button type="button" className="act act-amber" disabled={busy !== null || !sheet.signatureHeld} onClick={retryFiling}>
                     {busy === "filing" ? "Filing…" : "Retry filing"}
@@ -302,7 +328,13 @@ export default function CourierSheetPage() {
                 </div>
               );
             })()}
-            <CustomerConfirmation sheet={sheet} busy={busy !== null} onSend={sendEmail} />
+            {sheet.filingCompletedAt && (
+              <div className="pt-2 border-t border-ink-border space-y-3">
+                {customers.map((c) => (
+                  <CustomerConfirmation key={c.id} customer={c} several={several} busy={busy !== null} onSend={(force) => sendEmail(force, c.id)} />
+                ))}
+              </div>
+            )}
           </div>
         </section>
       )}
@@ -349,15 +381,34 @@ export default function CourierSheetPage() {
       )}
 
       <div className="grid gap-5 lg:grid-cols-2">
-        {/* Customer */}
+        {/* Customers — each has its own contact, and its own email */}
         <section className="bg-ink-card border border-ink-border rounded overflow-hidden">
           <h2 className="px-5 py-3 border-b border-ink-border font-mono text-sm font-medium text-ink-black uppercase tracking-wide">
-            Customer
+            {several ? `Customers (${customers.length})` : "Customer"}
           </h2>
-          <div className="px-5 py-4 space-y-3 text-sm">
-            <p className="text-ink-black font-medium">{sheet.customerName}</p>
-            <ContactFixer sheet={sheet} open={open || completed} busy={busy !== null} act={act} setMessage={setMessage} />
-          </div>
+          <ul className="divide-y divide-ink-border">
+            {customers.map((c) => (
+              <li key={c.id} className="px-5 py-4 space-y-3 text-sm">
+                <p className="text-ink-black font-medium">
+                  {c.customerName}
+                  {several && (
+                    <span className="text-ink-muted font-normal">
+                      {" "}
+                      · {invoicesOf(c.id)} invoice{invoicesOf(c.id) === 1 ? "" : "s"}
+                    </span>
+                  )}
+                </p>
+                <ContactFixer
+                  customer={c}
+                  completed={completed}
+                  open={open || completed}
+                  busy={busy !== null}
+                  act={act}
+                  setMessage={setMessage}
+                />
+              </li>
+            ))}
+          </ul>
         </section>
 
         {/* Courier */}
@@ -379,6 +430,7 @@ export default function CourierSheetPage() {
             <thead className="text-[11px] font-mono text-ink-muted uppercase tracking-wide">
               <tr className="border-b border-ink-border">
                 <th className="px-5 py-2 text-left font-normal">Invoice</th>
+                {several && <th className="px-5 py-2 text-left font-normal">Customer</th>}
                 <th className="px-5 py-2 text-left font-normal">Date</th>
                 <th className="px-5 py-2 text-left font-normal">Waybill</th>
                 <th className="px-5 py-2 text-right font-normal">Parcels</th>
@@ -390,6 +442,7 @@ export default function CourierSheetPage() {
               {sheet.invoices.map((l) => (
                 <tr key={l.id} className="border-b border-ink-border last:border-0">
                   <td className="px-5 py-2.5 font-mono">{l.invoiceNo}</td>
+                  {several && <td className="px-5 py-2.5 text-ink-black">{(l.customerId && customerOf.get(l.customerId)) || "—"}</td>}
                   <td className="px-5 py-2.5 text-ink-muted whitespace-nowrap">{l.invoiceDate ? formatSheetDate(l.invoiceDate) : "—"}</td>
                   <td className="px-5 py-2.5 font-mono text-ink-muted">{l.waybillNo}</td>
                   <td className="px-5 py-2.5 text-right">{l.parcels ?? ""}</td>
@@ -535,35 +588,49 @@ export default function CourierSheetPage() {
 // ─── Pieces ─────────────────────────────────────────────────────────────────
 
 /**
- * The customer's confirmation email, once every signed copy is filed. It asks
+ * One customer's confirmation email, once every signed copy is filed. It asks
  * the customer for nothing: the sheet is complete once the courier signs.
+ * Each customer on a sheet gets their own, with only their own invoices.
  */
-function CustomerConfirmation({ sheet, busy, onSend }: { sheet: Sheet; busy: boolean; onSend: (force: boolean) => void }) {
-  if (!sheet.filingCompletedAt) return null;
-
+function CustomerConfirmation({
+  customer,
+  several,
+  busy,
+  onSend,
+}: {
+  customer: Customer;
+  several: boolean;
+  busy: boolean;
+  onSend: (force: boolean) => void;
+}) {
   const button = (label: string, force: boolean) => (
     <button type="button" className="act" disabled={busy} onClick={() => onSend(force)}>
       {label}
     </button>
   );
+  const who = several ? <p className="text-ink-black font-medium">{customer.customerName}</p> : null;
 
   return (
-    <div className="pt-2 border-t border-ink-border space-y-2">
-      {sheet.emailStatus === "SENT" && sheet.emailSentAt ? (
+    <div className="space-y-2">
+      {who}
+      {customer.emailStatus === "SENT" && customer.emailSentAt ? (
         <>
           <p className="text-ink-black">
-            ✓ Confirmation email sent to {sheet.emailRecipient} on {fmtTime(sheet.emailSentAt)}
+            ✓ Confirmation email sent to {customer.emailRecipient} on {fmtTime(customer.emailSentAt)}
           </p>
           {button("Resend email", true)}
         </>
-      ) : sheet.emailStatus === "NO_EMAIL" ? (
+      ) : customer.emailStatus === "NO_EMAIL" ? (
         <div className="px-3 py-2 rounded bg-ink-amber-dim border border-ink-amber/30 space-y-2" style={{ color: "var(--tone-amber-fg)" }}>
-          <p>No email address for this customer. Add one under Customer and the confirmation email goes by itself.</p>
+          <p>
+            No email address for {several ? customer.customerName : "this customer"}. Add one under{" "}
+            {several ? "Customers" : "Customer"} and the confirmation email goes by itself.
+          </p>
           {button("Send email", false)}
         </div>
-      ) : sheet.emailStatus === "FAILED" ? (
+      ) : customer.emailStatus === "FAILED" ? (
         <div className="px-3 py-2 rounded bg-ink-red-dim border border-ink-red/20 space-y-2">
-          <p className="text-ink-red">The confirmation email did not go: {sheet.emailError ?? "the mail server rejected it"}</p>
+          <p className="text-ink-red">The confirmation email did not go: {customer.emailError ?? "the mail server rejected it"}</p>
           {button("Send again", false)}
         </div>
       ) : (
@@ -622,21 +689,24 @@ function UploadPdf({
   );
 }
 
+/** One customer's contact: shown, and while it matters, fixable (create, add an email, link another). */
 function ContactFixer({
-  sheet,
+  customer,
+  completed,
   open,
   busy,
   act,
   setMessage,
 }: {
-  sheet: Sheet;
+  customer: Customer;
+  completed: boolean;
   open: boolean;
   busy: boolean;
   act: Act;
   setMessage: (m: { ok: boolean; text: string } | null) => void;
 }) {
   const [changing, setChanging] = useState(false);
-  const [query, setQuery] = useState(sheet.customerName);
+  const [query, setQuery] = useState(customer.customerName);
   const [results, setResults] = useState<{ id: string; companyName: string; email: string | null }[] | null>(null);
   const [newEmail, setNewEmail] = useState("");
   const [saving, setSaving] = useState(false);
@@ -647,7 +717,7 @@ function ContactFixer({
   };
 
   const link = async (contactId: string) => {
-    if (await act("link", { action: "linkContact", contactId }, "Contact linked")) {
+    if (await act("link", { action: "linkContact", contactId, customerId: customer.id }, "Contact linked")) {
       setChanging(false);
       setResults(null);
     }
@@ -660,8 +730,8 @@ function ContactFixer({
     setSaving(true);
     setMessage(null);
     try {
-      if (sheet.contact) {
-        const res = await fetch(`/api/contacts/${sheet.contact.id}`, {
+      if (customer.contact) {
+        const res = await fetch(`/api/contacts/${customer.contact.id}`, {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ email }),
@@ -670,13 +740,13 @@ function ContactFixer({
         await act(
           "recheck",
           { action: "recheck" },
-          sheet.status === "COLLECTED" || sheet.status === "DELIVERED" ? "Email added — the confirmation email is on its way" : "Email added"
+          completed ? "Email added — the confirmation email is on its way" : "Email added"
         );
       } else {
         const res = await fetch("/api/contacts", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ companyName: sheet.customerName, email }),
+          body: JSON.stringify({ companyName: customer.customerName, email }),
         });
         const data = await res.json();
         if (!res.ok) throw new Error(data.error);
@@ -690,7 +760,7 @@ function ContactFixer({
     }
   };
 
-  const contact = sheet.contact;
+  const contact = customer.contact;
   return (
     <div className="space-y-3">
       {contact ? (
@@ -712,7 +782,7 @@ function ContactFixer({
             value={newEmail}
             onChange={(e) => setNewEmail(e.target.value)}
             placeholder="customer@example.co.za"
-            aria-label="Customer email"
+            aria-label={`Email for ${customer.customerName}`}
             className={`${inputClass} flex-1 min-w-[12rem]`}
           />
           <button type="button" className="act act-green" disabled={busy || saving || !newEmail.trim()} onClick={saveEmail}>
@@ -740,7 +810,7 @@ function ContactFixer({
                   type="search"
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
-                  aria-label="Search contacts"
+                  aria-label={`Search contacts for ${customer.customerName}`}
                   className={`${inputClass} flex-1 min-w-[12rem]`}
                 />
                 <button type="submit" className="act">
