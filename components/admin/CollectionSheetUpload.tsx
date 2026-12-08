@@ -15,7 +15,7 @@ interface UploadResponse {
   filename?: string;
   collectionNo?: string;
   fromFilename?: boolean;
-  attached?: { collectionNo: string; customerName: string; read: boolean }[];
+  attached?: { collectionNo: string; customerName: string }[];
 }
 
 /** What came of one file, in the office's words. */
@@ -23,8 +23,7 @@ function describe(data: UploadResponse): string {
   const attached = data.attached ?? [];
   if (attached.length > 0) {
     const first = attached[0];
-    const notRead = attached.some((a) => !a.read) ? " It could not be read yet; check it on the trip card." : "";
-    return `Saved as ${data.filename} and attached to collection ${first.collectionNo} (${first.customerName}).${notRead}`;
+    return `Saved as ${data.filename} and attached to collection ${first.collectionNo} (${first.customerName}).`;
   }
   const from = data.fromFilename ? " The number came from the file name." : "";
   return `Saved as ${data.filename}. It is picked up when collection ${data.collectionNo} arrives on a trip sheet.${from}`;

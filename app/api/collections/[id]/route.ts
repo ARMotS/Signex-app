@@ -17,6 +17,7 @@ import {
   type Confirmation,
   type ConfirmInput,
 } from "@/lib/collection-confirm";
+import { SHEET_SOURCE_RECEIPT, buildCollectionReceiptPdf, readReceiptItems } from "@/lib/collection-receipt";
 import { logAudit } from "@/lib/audit";
 import { readCollectionDeclaration, readInvoiceNoPattern } from "@/lib/config";
 import { normalizedInvoiceNoOrNull } from "@/lib/invoice-number";
@@ -54,8 +55,8 @@ async function loadCollection(
   const collection = await ctx.db.collection.findFirst({
     where: { id },
     include: {
-      stop: { select: { id: true, customerName: true, stopNumber: true } },
-      tripSheet: { select: { driverId: true } },
+      stop: { select: { id: true, customerName: true, stopNumber: true, invoiceNumber: true } },
+      tripSheet: { select: { driverId: true, regNo: true } },
       // What the office's sheet lists — shown to the driver read-only. The
       // sheet carries no prices, and nothing priced is selected here.
       lines: {
@@ -158,7 +159,13 @@ export const PUT = withAuth(async (
     signatureImage?: string;
   };
 
-  // Two shapes. With `mode`, the driver confirmed against the office's sheet
+  // A collection from an Excel trip sheet: view the sheet, sign, receipt.
+  if (collection.collectionSource === "PDF") {
+    return recordSheetCollection(ctx, collection, { signedByName, signatureImage });
+  }
+
+  // A collection entered in Signex (the trip builder) — confirmed against
+  // its own lines, as before. Two shapes. With `mode`, the driver confirmed against the office's sheet
   // (confirm-by-exception) and the outcome is derived from the lines. Without
   // it, the outcome is given directly — a collection whose sheet was never
   // read, and any phone still running the previous version of the screen.
@@ -405,6 +412,160 @@ export const PUT = withAuth(async (
     },
   });
 });
+
+type LoadedCollection = NonNullable<Awaited<ReturnType<typeof loadCollection>>>;
+
+/**
+ * Record a collection booked on an Excel trip sheet: the customer signs and a
+ * Collection Receipt is filed. No outcome choices, no line counts, nothing to
+ * approve — the client checks the office's sheet by hand. A phone still on the
+ * previous screen may send its old payload (a mode, line counts, a quantity):
+ * with a signature it is recorded the same way, the counts ignored. Without
+ * one it was a failed collection, which the phone no longer records — the
+ * office takes it off the run (Remove…).
+ *
+ * Same order as everywhere a customer signs: the record first, then the
+ * document, then the email — and neither of the last two can undo the first.
+ */
+async function recordSheetCollection(
+  ctx: Awaited<ReturnType<typeof getScope>>,
+  collection: LoadedCollection,
+  input: { signedByName?: string; signatureImage?: string }
+) {
+  const id = collection.id;
+  const signerName = typeof input.signedByName === "string" ? input.signedByName.trim() : "";
+  if (!input.signatureImage || !signerName) {
+    return NextResponse.json(
+      {
+        error:
+          "The customer's name and signature are needed. If nothing can be collected, ask the office to take this collection off your run.",
+      },
+      { status: 400 }
+    );
+  }
+  const validation = validateCollectionOutcome({
+    status: "COLLECTED",
+    exceptionReason: null,
+    collectedQty: null,
+    expectedQty: null,
+    signedByName: signerName,
+    signatureImage: input.signatureImage,
+  });
+  if (!validation.ok) {
+    return NextResponse.json({ error: validation.error }, { status: 400 });
+  }
+
+  const driver = await ctx.db.driver.findFirst({
+    where: { id: ctx.role === "DRIVER" ? ctx.userId : collection.tripSheet!.driverId },
+  });
+  const collectedAt = new Date();
+
+  // 1. The record. Conditional on the trip and status it was loaded with, so
+  //    a second submit, or the office removing it meanwhile, cannot record it
+  //    twice or bring it back.
+  //    Whatever an earlier record or a sheet read before 2026-12-07 left on
+  //    it goes in the same transaction: lines read off the sheet (they would
+  //    show "0 of N items" beside a signed receipt), a variance, a fail
+  //    reason. `sheetSource: RECEIPT` says the receipt is Signex's record and
+  //    the office's sheet is not needed for it (deleteCollectionDocument).
+  const recorded = await ctx.db.$transaction(async (tx) => {
+    const res = await tx.collection.updateMany({
+      where: {
+        id,
+        tripSheetId: collection.tripSheetId,
+        ...(ctx.role === "DRIVER" ? { status: "PENDING" as const } : {}),
+      },
+      data: {
+        status: "COLLECTED",
+        exceptionReason: null,
+        collectedQty: null,
+        signedByName: signerName,
+        signature: input.signatureImage,
+        collectedAt,
+        driverId: driver?.id ?? null,
+        hasVariance: false,
+        failReason: null,
+        sheetSource: SHEET_SOURCE_RECEIPT,
+      },
+    });
+    if (res.count > 0) await tx.collectionLine.deleteMany({ where: { collectionId: id } });
+    return res;
+  });
+  if (recorded.count === 0) {
+    return NextResponse.json(
+      { error: "This collection has already been completed, or is no longer on this run." },
+      { status: 409 }
+    );
+  }
+
+  // 2. The receipt — the only document Signex keeps for it. The sheet is read
+  //    for its items now, never stored; a sheet that is missing or unreadable
+  //    prints "Items as per collection sheet …" instead.
+  let signedFilePath: string | null = null;
+  let documentError: string | null = null;
+  try {
+    const sourceName = await resolveCollectionSource(ctx.tenantId, collection).catch(() => null);
+    const sourcePdf = sourceName ? await readCollectionDocument(ctx.tenantId, sourceName).catch(() => null) : null;
+    const items = await readReceiptItems(sourcePdf);
+
+    const outputName = signedCollectionFilename(sourceName, collection.collectionNo, "COLLECTED");
+    if (!outputName) throw new Error("Could not derive a filename for the receipt");
+
+    const pdf = await buildCollectionReceiptPdf(
+      {
+        collectionNo: collection.collectionNo,
+        type: collection.type,
+        upliftSubtype: collection.upliftSubtype,
+        customerName: collection.stop?.customerName ?? collection.customerName ?? "Unknown",
+        creditsInvoiceNo: collection.originalInvoiceNo,
+        stopInvoiceNos: collection.stop?.invoiceNumber ? [collection.stop.invoiceNumber] : [],
+        notes: collection.notes,
+        driverName: driver?.name ?? null,
+        regNo: collection.tripSheet?.regNo ?? null,
+        signedByName: signerName,
+        collectedAt,
+        items,
+        declaration: await readCollectionDeclaration(ctx.tenantId),
+      },
+      Uint8Array.from(Buffer.from(input.signatureImage.replace(/^data:image\/png;base64,/, ""), "base64"))
+    );
+    const saved = await saveSignedCollection(ctx.tenantId, outputName, pdf);
+    signedFilePath = outputName;
+    await ctx.db.collection.update({
+      where: { id },
+      data: {
+        signedFilePath: outputName,
+        signedFileId: saved.fileId ?? null,
+        // The office's pages are not in the receipt, so the original in
+        // Pending/ is never cleared out on completion: it is the office's.
+        signedIncludesSource: false,
+      },
+    });
+  } catch (err) {
+    console.error(`Failed to write the receipt for collection ${id}:`, err);
+    documentError = "The collection is recorded, but its receipt could not be written to the collections folder.";
+  }
+
+  await logAudit({
+    action: "SIGN",
+    entity: "collection",
+    entityId: id,
+    userName: driver?.name || ctx.name,
+    details: `Collection ${collection.collectionNo} → COLLECTED${documentError ? " — receipt NOT written" : ""}`,
+    tenantId: ctx.tenantId,
+  });
+
+  // 3. The customer's copy, inside this request as before (see the DATA path).
+  const email = await sendCollectionReceiptEmail(ctx.tenantId, id);
+
+  return NextResponse.json({
+    success: true,
+    status: "COLLECTED",
+    signedFilePath,
+    documentError,
+    email: { outcome: email.outcome, recipient: email.recipient ?? null, error: email.error ?? null },
+  });
+}
 
 /**
  * Office corrections: the type a sheet guessed wrong, the invoice a credit

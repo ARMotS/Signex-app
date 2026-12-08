@@ -1,21 +1,21 @@
 /**
  * Credit notes in: from the branch's credits folder (or an upload) into
- * CreditNote rows, linked to the invoice they credit and the collections whose
- * goods they pay for.
+ * CreditNote rows, linked to the invoice they credit — and only to it.
  *
  *   • The accounting software writes each note to the branch's credits folder
  *     (Originals/, or straight into the folder). There is no scheduler, so the
  *     folder is checked while the Credits page is open (throttled per scope)
  *     and on "Check folder".
  *   • Each new PDF is read (lib/credit-note.ts), and the note is matched to its
- *     invoice by the invoice number it prints, then to the collection it names
- *     or, naming none, that invoice's collected collections, on quantities.
+ *     invoice by the invoice number it prints (the registry, normalized). What
+ *     Signex knows about that invoice's delivery and collections is said as
+ *     warnings, never as something the note waits for.
  *   • A second note with a credit number already received is REJECTED and its
  *     file moved to Rejected/. The unique claim on creditNoClaim makes that
  *     hold even when two copies are picked up at the same moment.
  *   • Notes waiting to be signed are re-checked on every look, because what
- *     they are checked against moves: a collection gets collected, another
- *     note is received.
+ *     they are checked against moves: a delivery is signed, a collection is
+ *     collected.
  *
  * Signing (the sign-off page, Signed/) is the next step and lives elsewhere.
  * OneDrive only: a local folder path does not exist on the hosted app.
@@ -24,16 +24,9 @@
 import { after } from "next/server";
 import { Prisma, type CreditNoteStatus } from "@prisma/client";
 import { scopedPrisma } from "./db-scoped";
-import {
-  assessCreditNote,
-  matchCreditLines,
-  readCreditNote,
-  type CollectedLine,
-  type CreditIssue,
-  type LineMatch,
-  type ParsedCreditNote,
-} from "./credit-note";
-import { collectionMatchKeys, sameCollectionNumber } from "./collections";
+import { assessCreditNote, readCreditNote, type CreditIssue, type ParsedCreditNote } from "./credit-note";
+import { readInvoiceAllocations } from "./invoice-allocation";
+import { readDeliveryProof } from "./draft-collections";
 import { readInvoiceNoPattern, readVatRate } from "./config";
 import { normalizeInvoiceNo, normalizedInvoiceNoOrNull } from "./invoice-number";
 import {
@@ -49,6 +42,8 @@ import { logAudit } from "./audit";
 export const CREDITS_RECHECK_MS = 60 * 1000;
 /** PDFs read per look — each is a download and a parse (a scan, a Claude call). */
 const READS_PER_LOOK = 10;
+/** Addressed signed/ lookups one folder look may make for its waiting notes. */
+const WAITING_LOOKUPS = 20;
 
 const LIVE: CreditNoteStatus[] = ["RECEIVED", "NEEDS_REVIEW"];
 
@@ -243,181 +238,63 @@ export async function fileAway(tenantId: string, id: string, file: CreditFile, t
   }
 }
 
-// ─── Checking a note against what was collected ──────────────────────────
+// ─── Checking a note against its invoice ─────────────────────────────────
 
 export interface CreditEvaluation {
   status: CreditNoteStatus;
   issues: CreditIssue[];
-  matches: LineMatch[];
 }
 
 /**
- * Re-link a live note to its invoice's collected collections and check it
- * again. AUTO links follow the invoice; MANUAL ones (the office's) stay; an
- * AUTO link the office took away (EXCLUDED) is never put back.
+ * Check a live note again: its own figures, and what Signex knows about the
+ * invoice it credits — is it in the registry, was its delivery signed, has a
+ * credit return been recorded and signed against it. A note is linked to its
+ * invoice only; collections are looked up for the warnings, never linked.
  *
  * Null for a note that is not live (signed or rejected) or not in this scope.
  */
-export async function reassessCreditNote(tenantId: string, creditNoteId: string): Promise<CreditEvaluation | null> {
+export async function reassessCreditNote(
+  tenantId: string,
+  creditNoteId: string,
+  /**
+   * Delivery facts already read for several notes at once (the folder look);
+   * a key missing from it is read here.
+   */
+  deliveries?: Map<string, InvoiceDeliveryFact>
+): Promise<CreditEvaluation | null> {
   const db = scopedPrisma(tenantId);
   const note = await db.creditNote.findFirst({
     where: { id: creditNoteId },
-    include: { lines: { orderBy: { lineNo: "asc" } }, collections: true },
+    include: { lines: { orderBy: { lineNo: "asc" } } },
   });
   if (!note || !LIVE.includes(note.status)) return null;
   if (note.readError) {
-    return { status: note.status, issues: (note.issues as unknown as CreditIssue[]) ?? [], matches: [] };
+    return { status: note.status, issues: (note.issues as unknown as CreditIssue[]) ?? [] };
   }
 
-  const invoice = note.invoiceNoNormalized
+  const key = note.invoiceNoNormalized;
+  const invoice = key
     ? await db.invoice.findFirst({
-        where: { invoiceNoNormalized: note.invoiceNoNormalized },
+        where: { invoiceNoNormalized: key },
         select: { id: true, invoiceNo: true, customerName: true },
       })
     : null;
-
-  const candidateSelect = {
-    id: true,
-    collectionNo: true,
-    status: true,
-    creditReview: true,
-    creditReviewReason: true,
-    invoiceId: true,
-    invoiceNoNormalized: true,
-  } as const;
-
-  // The collection the note names outranks the invoice's: an invoice can have
-  // several returns against it, and the note says which one it pays for. The
-  // number may recur on a later trip (a rebooked collection), hence a list.
-  const [exactRef, , unpaddedRef] = note.collectionRef ? collectionMatchKeys(note.collectionRef) : [];
-  const refKey = unpaddedRef ?? exactRef;
-  const named = refKey
-    ? (
-        await db.collection.findMany({
-          where: { type: "CREDIT_RETURN", collectionNo: { endsWith: refKey, mode: "insensitive" } },
-          select: candidateSelect,
-        })
-      ).filter((c) => sameCollectionNumber(c.collectionNo, note.collectionRef!))
-    : [];
-
-  const against =
-    named.length > 0
-      ? named
-      : note.invoiceNoNormalized
-      ? await db.collection.findMany({
-          where: {
-            type: "CREDIT_RETURN",
-            OR: [{ invoiceNoNormalized: note.invoiceNoNormalized }, ...(invoice ? [{ invoiceId: invoice.id }] : [])],
-          },
-          select: candidateSelect,
-        })
-      : [];
-
-  const collectionRefState = !note.collectionRef
-    ? undefined
-    : named.length === 0
-    ? ("UNKNOWN" as const)
-    : note.invoiceNoNormalized &&
-      named.every(
-        (c) => c.invoiceNoNormalized && c.invoiceNoNormalized !== note.invoiceNoNormalized && c.invoiceId !== invoice?.id
-      )
-    ? ("OTHER_INVOICE" as const)
-    : ("FOUND" as const);
-
-  // A collection the office rejected for credit is never linked: it stays on
-  // record, but nothing is credited against it.
-  const linkOf = new Map(note.collections.map((l) => [l.collectionId, l]));
-  const wantAuto = against.filter(
-    (c) =>
-      (c.status === "COLLECTED" || c.status === "PARTIAL") &&
-      c.creditReview !== "REJECTED" &&
-      linkOf.get(c.id)?.source !== "EXCLUDED"
-  );
-  const wantIds = new Set(wantAuto.map((c) => c.id));
-  const staleAuto = note.collections.filter((l) => l.source === "AUTO" && !wantIds.has(l.collectionId));
-  const newAuto = wantAuto.filter((c) => !linkOf.has(c.id));
-  if (staleAuto.length > 0 || newAuto.length > 0) {
-    await db.$transaction(async (tx) => {
-      if (staleAuto.length > 0) {
-        await tx.creditNoteCollection.deleteMany({ where: { id: { in: staleAuto.map((l) => l.id) }, source: "AUTO" } });
-      }
-      if (newAuto.length > 0) {
-        await tx.creditNoteCollection.createMany({
-          data: newAuto.map((c) => ({ creditNoteId: note.id, collectionId: c.id, source: "AUTO" })),
-          skipDuplicates: true,
-        });
-      }
-    });
-  }
-
-  const linkedIds = [
-    ...new Set([
-      ...wantAuto.map((c) => c.id),
-      ...note.collections.filter((l) => l.source === "MANUAL").map((l) => l.collectionId),
-    ]),
-  ];
-  const linkedRows = linkedIds.length
+  const collections = key
     ? await db.collection.findMany({
-        where: { id: { in: linkedIds } },
-        select: { id: true, collectionNo: true, lines: true, creditReview: true, creditReviewReason: true },
-        orderBy: { collectedAt: "asc" },
-      })
-    : [];
-  // A MANUAL link to a collection rejected since stops counting too.
-  const linked = linkedRows.filter((c) => c.creditReview !== "REJECTED");
-  const rejected = new Map<string, { collectionNo: string; reason: string | null }>();
-  for (const c of [...against.filter((c) => c.status === "COLLECTED" || c.status === "PARTIAL"), ...linkedRows]) {
-    if (c.creditReview === "REJECTED") rejected.set(c.id, { collectionNo: c.collectionNo, reason: c.creditReviewReason });
-  }
-  const collectedLines: CollectedLine[] = linked.flatMap((c) =>
-    c.lines.map((l) => ({
-      id: l.id,
-      collectionId: c.id,
-      collectionNo: c.collectionNo,
-      itemCode: l.itemCode,
-      shortName: l.shortName,
-      description: l.description,
-      qtyCollected: l.qtyCollected ?? 0,
-      type: l.type,
-    }))
-  );
-
-  // What other notes already pay for out of these collections: signed ones
-  // (what they were frozen at, at signing), then live ones received before
-  // this one. Later notes yield to earlier.
-  const alreadyCredited = new Map<string, number>();
-  const lineIds = collectedLines.map((l) => l.id);
-  if (lineIds.length > 0) {
-    const signed = await db.creditNoteAllocation.findMany({
-      where: { collectionLineId: { in: lineIds }, creditNoteId: { not: note.id }, creditNote: { status: "SIGNED" } },
-      select: { collectionLineId: true, qty: true },
-    });
-    for (const a of signed) {
-      alreadyCredited.set(a.collectionLineId, (alreadyCredited.get(a.collectionLineId) ?? 0) + Number(a.qty));
-    }
-  }
-  const others = linkedIds.length
-    ? await db.creditNote.findMany({
         where: {
-          id: { not: note.id },
-          collections: { some: { collectionId: { in: linkedIds }, source: { in: ["AUTO", "MANUAL"] } } },
-          status: { in: LIVE },
-          createdAt: { lt: note.createdAt },
+          type: "CREDIT_RETURN",
+          OR: [{ invoiceNoNormalized: key }, ...(invoice ? [{ invoiceId: invoice.id }] : [])],
         },
-        include: { lines: { orderBy: { lineNo: "asc" } } },
+        select: { collectionNo: true, status: true },
         orderBy: { createdAt: "asc" },
       })
     : [];
-  for (const other of others) {
-    const m = matchCreditLines(
-      other.lines.map((l) => ({ ...l, qty: Number(l.qty) })),
-      collectedLines,
-      alreadyCredited
-    );
-    for (const a of m.flatMap((x) => x.allocations)) {
-      alreadyCredited.set(a.collectionLineId, (alreadyCredited.get(a.collectionLineId) ?? 0) + a.qty);
-    }
-  }
+  const delivery =
+    invoice && key
+      ? deliveries?.has(key)
+        ? deliveries.get(key)!
+        : ((await invoiceDeliveries(tenantId, [key])).get(key) ?? null)
+      : null;
 
   const parsed: ParsedCreditNote = {
     creditNo: note.creditNo,
@@ -448,17 +325,24 @@ export async function reassessCreditNote(tenantId: string, creditNoteId: string)
     {
       vatRate: await readVatRate(tenantId),
       invoice: invoice ? { invoiceNo: invoice.invoiceNo, customerName: invoice.customerName } : null,
-      collections: linked.map((c) => ({ id: c.id, collectionNo: c.collectionNo, hasLines: c.lines.length > 0 })),
-      pendingCollectionNos: against.filter((c) => c.status === "PENDING").map((c) => c.collectionNo),
-      collectedLines,
-      alreadyCredited,
-      rejectedCollections: [...rejected.values()],
-      // Decided on the Collections tab, before or after the trip closes.
-      unapprovedCollectionNos: linked.filter((c) => !c.creditReview).map((c) => c.collectionNo),
-      collectionRefState,
+      delivery,
+      collections,
     },
     note.readSource === "AI" ? "AI" : "TEXT"
   );
+
+  // The folder look could not tell this invoice's delivery (its lookups ran
+  // out, or one failed): what the note last said about it stands for the
+  // list, rather than flickering away. Signing and opening a note read it
+  // afresh, and an unknown there is no warning, so nothing stale is frozen.
+  if (invoice && key && deliveries?.has(key) && deliveries.get(key) === null) {
+    const before = ((note.issues as unknown as CreditIssue[] | null) ?? []).find((i) => i.code === "INVOICE_NOT_SIGNED");
+    if (before && !result.issues.some((i) => i.code === "INVOICE_NOT_SIGNED")) {
+      // Where assessCreditNote would have put it: before the collection warnings.
+      const at = result.issues.findIndex((i) => i.code === "NO_COLLECTION" || i.code === "COLLECTION_NOT_SIGNED");
+      result.issues.splice(at < 0 ? result.issues.length : at, 0, before);
+    }
+  }
 
   await db.creditNote.updateMany({
     where: { id: note.id, status: { in: LIVE } },
@@ -469,6 +353,41 @@ export async function reassessCreditNote(tenantId: string, creditNoteId: string)
     },
   });
   return result;
+}
+
+/** An invoice's delivery as a credit note's warnings see it; null = could not be told. */
+export type InvoiceDeliveryFact = { signed: boolean; onRun: { driverName: string | null } | null } | null;
+
+/**
+ * Was each invoice's delivery signed: a signed stop, a filed signed copy or a
+ * completed courier sheet (`readDeliveryProof` — the database first, then the
+ * index or addressed lookups, never a folder listing). Or is it still on a
+ * live run, unsigned. Null when it could not be told — a lookup that failed or
+ * was not made — and then no warning: "not signed" is frozen on a note when it
+ * is signed, so it is never said on a guess. One allocation read for all keys.
+ */
+export async function invoiceDeliveries(
+  tenantId: string,
+  keys: string[],
+  opts: { lookups?: number } = {}
+): Promise<Map<string, InvoiceDeliveryFact>> {
+  const wanted = [...new Set(keys.filter(Boolean))];
+  const out = new Map<string, InvoiceDeliveryFact>();
+  if (wanted.length === 0) return out;
+  try {
+    const allocations = await readInvoiceAllocations(tenantId, wanted);
+    const rest: string[] = [];
+    for (const k of wanted) {
+      const run = allocations.get(k)?.run;
+      if (run) out.set(k, { signed: false, onRun: { driverName: run.driverName } });
+      else rest.push(k);
+    }
+    const { proven, unknown } = await readDeliveryProof(tenantId, rest, { lookups: opts.lookups, allocations });
+    for (const k of rest) out.set(k, unknown.has(k) ? null : { signed: proven.has(k), onRun: null });
+  } catch {
+    for (const k of wanted) out.set(k, null);
+  }
+  return out;
 }
 
 // ─── The folder ──────────────────────────────────────────────────────────
@@ -579,11 +498,20 @@ export async function syncCreditsFolder(
   // been collected, or an earlier note received, since it was last looked at.
   const waiting = await db.creditNote.findMany({
     where: { status: { in: LIVE }, readError: null },
-    select: { id: true },
+    select: { id: true, invoiceNoNormalized: true },
     orderBy: { createdAt: "desc" },
     take: 100,
   });
-  for (const w of waiting) await reassessCreditNote(tenantId, w.id);
+  // Their invoices' delivery in one go: one allocation read, the index in one
+  // query, and when it is not ready at most WAITING_LOOKUPS addressed Graph
+  // lookups for the whole look — the rest read as "could not be told" (no
+  // warning) until the note is opened, or a later look finds the index.
+  const deliveries = await invoiceDeliveries(
+    tenantId,
+    waiting.map((w) => w.invoiceNoNormalized).filter((k): k is string => !!k),
+    { lookups: WAITING_LOOKUPS }
+  );
+  for (const w of waiting) await reassessCreditNote(tenantId, w.id, deliveries);
 
   return { outcome: "checked", inFolder: items.length, read, duplicates, waiting: Math.max(0, due.length - READS_PER_LOOK) };
 }
@@ -657,58 +585,4 @@ export async function rereadCreditNote(tenantId: string, creditNoteId: string, b
     buffer,
     { by }
   );
-}
-
-export type LinkResult =
-  | { outcome: "linked" | "unlinked"; evaluation: CreditEvaluation | null }
-  | { outcome: "not_found" | "closed" | "not_collected" | "rejected_collection" };
-
-/**
- * The office links a collection the invoice did not lead to (a collection
- * booked against the wrong invoice, say), or takes away one that does not
- * belong. Only a collection that has come back — COLLECTED or PARTIAL — can be
- * paid for. Either id from another scope is not_found.
- */
-export async function setCreditNoteLink(
-  tenantId: string,
-  creditNoteId: string,
-  collectionId: string,
-  linked: boolean,
-  by: string
-): Promise<LinkResult> {
-  const db = scopedPrisma(tenantId);
-  const [note, collection] = await Promise.all([
-    db.creditNote.findFirst({ where: { id: creditNoteId }, select: { id: true, status: true } }),
-    db.collection.findFirst({ where: { id: collectionId }, select: { id: true, status: true, type: true, collectionNo: true, creditReview: true } }),
-  ]);
-  if (!note || !collection) return { outcome: "not_found" };
-  if (!LIVE.includes(note.status)) return { outcome: "closed" };
-
-  const existing = await db.creditNoteCollection.findFirst({ where: { creditNoteId, collectionId } });
-  if (linked) {
-    if (collection.type !== "CREDIT_RETURN" || (collection.status !== "COLLECTED" && collection.status !== "PARTIAL")) {
-      return { outcome: "not_collected" };
-    }
-    if (collection.creditReview === "REJECTED") return { outcome: "rejected_collection" };
-    if (existing) {
-      await db.creditNoteCollection.update({ where: { id: existing.id }, data: { source: "MANUAL", linkedBy: by } });
-    } else {
-      await db.creditNoteCollection.create({ data: { creditNoteId, collectionId, source: "MANUAL", linkedBy: by } });
-    }
-  } else if (existing) {
-    // An AUTO link is kept as EXCLUDED, or the next check would put it back.
-    if (existing.source === "MANUAL") await db.creditNoteCollection.delete({ where: { id: existing.id } });
-    else await db.creditNoteCollection.update({ where: { id: existing.id }, data: { source: "EXCLUDED", linkedBy: by } });
-  }
-
-  await logAudit({
-    action: "STATUS_CHANGE",
-    entity: "credit_note",
-    entityId: creditNoteId,
-    userName: by,
-    details: JSON.stringify({ event: linked ? "credit_note_linked" : "credit_note_unlinked", collectionId, collectionNo: collection.collectionNo }),
-    tenantId,
-  });
-
-  return { outcome: linked ? "linked" : "unlinked", evaluation: await reassessCreditNote(tenantId, creditNoteId) };
 }

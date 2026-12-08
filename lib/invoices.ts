@@ -606,15 +606,25 @@ export async function checkIfSigned(
   tenantId: string,
   filename: string
 ): Promise<boolean> {
+  try {
+    return await signedCopyExists(tenantId, filename);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * As checkIfSigned, but a lookup that could not be made THROWS instead of
+ * reading as "not signed" — for a caller that must not state "no signed
+ * copy" when it simply could not look (a credit note's warning is frozen
+ * on the note when it is signed).
+ */
+export async function signedCopyExists(tenantId: string, filename: string): Promise<boolean> {
   const onedrive = await getOneDriveInvoiceSource(tenantId);
   if (onedrive) {
-    try {
-      // Previously two full listings: one to find the `signed` subfolder, then
-      // another to enumerate it. Now a single addressed lookup.
-      return (await getSignedInvoiceItemByName(tenantId, filename)) !== null;
-    } catch {
-      return false;
-    }
+    // Previously two full listings: one to find the `signed` subfolder, then
+    // another to enumerate it. Now a single addressed lookup.
+    return (await getSignedInvoiceItemByName(tenantId, filename)) !== null;
   }
 
   const folderPath = await getInvoiceFolderPath(tenantId);

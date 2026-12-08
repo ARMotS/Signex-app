@@ -5,8 +5,8 @@
  * comes from the number printed on the sheet, never from whatever the scan was
  * called (the same reasoning as an invoice upload). It goes to Pending/ and:
  *
- *   • attaches to any pending collection on a live trip with that number, and
- *     is read at once;
+ *   • attaches to any pending collection on a live trip with that number (the
+ *     driver views it at the door; Signex does not read it into lines);
  *   • otherwise waits, and is found when that number arrives on a trip sheet.
  *
  * It never creates a collection: those arrive on a trip sheet with a driver and
@@ -17,14 +17,13 @@ import { logAudit } from "./audit";
 import { scopedPrisma } from "./db-scoped";
 import { collectionMatchKeys, sameCollectionNumber, sanitizeCollectionFilename, saveCollectionDocument } from "./collections";
 import { readCollectionSheet } from "./collection-sheet";
-import { loadCollectionSheet } from "./collection-sheet-sync";
 
 export type SheetUploadResult =
   | {
       outcome: "saved";
       filename: string;
       collectionNo: string;
-      attached: { id: string; collectionNo: string; customerName: string; read: boolean }[];
+      attached: { id: string; collectionNo: string; customerName: string }[];
       /** The number came from the file's name: nothing could be read off the sheet. */
       fromFilename: boolean;
     }
@@ -97,12 +96,10 @@ export async function uploadCollectionSheet(
       data: { sourceFilePath: filename, sourceFileId: saved.fileId ?? null },
     });
     if (res.count === 0) continue;
-    const read = await loadCollectionSheet(tenantId, c.id, { by: input.by ?? undefined }).catch(() => null);
     attached.push({
       id: c.id,
       collectionNo: c.collectionNo,
       customerName: c.stop?.customerName ?? c.customerName ?? "Unknown",
-      read: read?.outcome === "read",
     });
   }
 

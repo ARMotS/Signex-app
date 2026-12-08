@@ -1,15 +1,15 @@
 /**
- * The credit register: one row per signed credit note, tracing it back
- * through what it paid for to the collection and the invoice — the
+ * The credit register: one row per signed credit note, with the invoice it
+ * credits and the credit returns recorded against that invoice — the
  * invoice → collection → credit note chain, as a spreadsheet accounts can
  * reconcile from. Written into a backup beside the signed credit notes.
  *
- * Built from the database (scoped), never from the PDFs: the sign-off froze
- * what each note paid for (CreditNoteAllocation), and that is the record.
+ * Built from the database (scoped), never from the PDFs. A note is linked to
+ * its invoice only; the collections are the invoice's, for reference.
  */
 
 import { scopedPrisma } from "./db-scoped";
-import type { CreditIssue } from "./credit-note";
+import { collectionsAsAtSigning, type CreditIssue } from "./credit-note";
 
 export interface CreditRegisterRow {
   creditNo: string;
@@ -39,7 +39,7 @@ const COLUMNS: [keyof CreditRegisterRow, string][] = [
   ["invoiceDate", "Invoice date"],
   ["customer", "Customer"],
   ["accountNo", "Account"],
-  ["collections", "Collections"],
+  ["collections", "Collections on invoice"],
   ["collectedOn", "Collected on"],
   ["itemsCredited", "Items credited"],
   ["subtotal", "Sub total"],
@@ -76,43 +76,77 @@ const money = (d: unknown) => (d === null || d === undefined ? "" : Number(d).to
 /** Register rows for the signed credit notes filed under these names, in this scope only. */
 export async function creditRegisterRows(tenantId: string, signedFilenames: string[]): Promise<CreditRegisterRow[]> {
   if (signedFilenames.length === 0) return [];
-  const notes = await scopedPrisma(tenantId).creditNote.findMany({
+  const db = scopedPrisma(tenantId);
+  const notes = await db.creditNote.findMany({
     where: { status: "SIGNED", signedFilename: { in: signedFilenames } },
     include: {
       invoice: { select: { invoiceDate: true } },
-      allocations: { orderBy: { lineNo: "asc" } },
       lines: { orderBy: { lineNo: "asc" } },
-      collections: {
-        where: { source: { in: ["AUTO", "MANUAL"] } },
-        include: { collection: { select: { collectionNo: true, collectedAt: true } } },
-      },
     },
     orderBy: [{ creditDate: "asc" }, { creditNo: "asc" }],
   });
 
-  return notes.map((n) => ({
-    creditNo: n.creditNo ?? "",
-    creditDate: day(n.creditDate),
-    invoiceNo: n.invoiceNo ?? "",
-    invoiceDate: day(n.invoice?.invoiceDate),
-    customer: n.deliverToName ?? n.billToName ?? "",
-    accountNo: n.accountNo ?? "",
-    collections: n.collections.map((l) => l.collection.collectionNo).join("; "),
-    collectedOn: n.collections.map((l) => day(l.collection.collectedAt)).filter(Boolean).join("; "),
-    itemsCredited: n.allocations
-      .map((a) => {
-        const line = n.lines.find((l) => l.lineNo === a.lineNo);
-        return `${Number(a.qty)} x ${a.itemCode ?? line?.productCode ?? line?.description ?? "item"} (collection ${a.collectionNo})`;
-      })
-      .join("; "),
-    subtotal: money(n.subtotal),
-    vat: money(n.vatAmount),
-    total: money(n.total),
-    signedBy: n.signedByName ?? "",
-    signedByLogin: n.signedByLogin ?? "",
-    signedAt: n.signedAt?.toISOString() ?? "",
-    acceptedIssues: ((n.acknowledgedIssues as unknown as CreditIssue[] | null) ?? []).map((i) => i.message).join(" | "),
-    reason: n.acknowledgement ?? "",
-    signedFile: n.signedFilename ?? "",
-  }));
+  // The credit returns against these notes' invoices — one query — each
+  // note then showing them as they stood when it was signed (as its signed
+  // copy does), never a return that came back since.
+  const invoiceIds = [...new Set(notes.map((n) => n.invoiceId).filter((v): v is string => !!v))];
+  const keys = [...new Set(notes.map((n) => n.invoiceNoNormalized).filter((v): v is string => !!v))];
+  const collections =
+    invoiceIds.length || keys.length
+      ? await db.collection.findMany({
+          where: {
+            type: "CREDIT_RETURN",
+            OR: [
+              ...(invoiceIds.length ? [{ invoiceId: { in: invoiceIds } }] : []),
+              ...(keys.length ? [{ invoiceNoNormalized: { in: keys } }] : []),
+            ],
+          },
+          select: {
+            id: true,
+            collectionNo: true,
+            status: true,
+            collectedAt: true,
+            createdAt: true,
+            updatedAt: true,
+            invoiceId: true,
+            invoiceNoNormalized: true,
+          },
+          orderBy: [{ collectedAt: "asc" }, { createdAt: "asc" }],
+        })
+      : [];
+  const againstNote = (n: (typeof notes)[number]) =>
+    collectionsAsAtSigning(
+      collections.filter(
+        (c) =>
+          (!!n.invoiceId && c.invoiceId === n.invoiceId) ||
+          (!!n.invoiceNoNormalized && c.invoiceNoNormalized === n.invoiceNoNormalized)
+      ),
+      n.signedAt ?? new Date()
+    ).filter((c) => c.status === "COLLECTED" || c.status === "PARTIAL");
+
+  return notes.map((n) => {
+    const cols = againstNote(n);
+    return {
+      creditNo: n.creditNo ?? "",
+      creditDate: day(n.creditDate),
+      invoiceNo: n.invoiceNo ?? "",
+      invoiceDate: day(n.invoice?.invoiceDate),
+      customer: n.deliverToName ?? n.billToName ?? "",
+      accountNo: n.accountNo ?? "",
+      collections: cols.map((c) => c.collectionNo).join("; "),
+      collectedOn: cols.map((c) => day(c.collectedAt)).filter(Boolean).join("; "),
+      itemsCredited: n.lines
+        .map((l) => `${Number(l.qty)} x ${l.productCode ?? l.description}`)
+        .join("; "),
+      subtotal: money(n.subtotal),
+      vat: money(n.vatAmount),
+      total: money(n.total),
+      signedBy: n.signedByName ?? "",
+      signedByLogin: n.signedByLogin ?? "",
+      signedAt: n.signedAt?.toISOString() ?? "",
+      acceptedIssues: ((n.acknowledgedIssues as unknown as CreditIssue[] | null) ?? []).map((i) => i.message).join(" | "),
+      reason: n.acknowledgement ?? "",
+      signedFile: n.signedFilename ?? "",
+    };
+  });
 }

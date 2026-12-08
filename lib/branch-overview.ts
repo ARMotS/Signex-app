@@ -79,6 +79,7 @@ export interface BranchSummary {
   emailsToFix: number;
   courierAttention: number;
   collectionsPending: number;
+  /** Always 0: credit returns are no longer approved in Signex. Kept for pages on the previous bundle. */
   awaitingApproval: number;
   creditNotesToReview: number;
   creditNotesToSign: number;
@@ -87,7 +88,7 @@ export interface BranchSummary {
 export async function branchSummary(branch: BranchRef, day: { start: Date; end: Date }, now = new Date()): Promise<BranchSummary> {
   const db = scopedPrisma(branch.tenantId);
   const today = { gte: day.start, lt: day.end };
-  const [signedLive, closed, remaining, activeSheets, onRoad, emails, pending, approval, review, toSign, courier] =
+  const [signedLive, closed, remaining, activeSheets, onRoad, emails, pending, review, toSign, courier] =
     await Promise.all([
       db.stop.count({ where: { status: "SIGNED", signedAt: today } }),
       db.completedTripSheet.aggregate({ where: { completedAt: today }, _sum: { signedStops: true }, _count: { _all: true } }),
@@ -100,15 +101,6 @@ export async function branchSummary(branch: BranchRef, day: { start: Date; end: 
       }),
       db.stop.count({ where: outstandingEmailWhere(now) }),
       db.collection.count({ where: { status: "PENDING", tripSheetId: { not: null } } }),
-      // awaitingCreditReview (lib/collection-confirm.ts), as a query.
-      db.collection.count({
-        where: {
-          type: "CREDIT_RETURN",
-          originalInvoiceNo: { not: null },
-          status: { in: ["COLLECTED", "PARTIAL"] },
-          creditReview: null,
-        },
-      }),
       db.creditNote.count({ where: { status: "NEEDS_REVIEW" } }),
       db.creditNote.count({ where: { status: "RECEIVED" } }),
       courierOverview(branch.tenantId, day.start),
@@ -125,7 +117,7 @@ export async function branchSummary(branch: BranchRef, day: { start: Date; end: 
     emailsToFix: emails,
     courierAttention: courier.attention,
     collectionsPending: pending,
-    awaitingApproval: approval,
+    awaitingApproval: 0,
     creditNotesToReview: review,
     creditNotesToSign: toSign,
   };

@@ -452,7 +452,10 @@ export async function resolveCollectionSource(
   const listing = await listCollectionFolder(tenantId);
   if (listing.error) return null;
 
-  const doc = matchCollectionDocument(buildCollectionLookup(listing.documents), collection.collectionNo);
+  const doc = matchCollectionDocument(
+    buildCollectionLookup(await withoutSettledSheets(tenantId, listing.documents)),
+    collection.collectionNo
+  );
   if (!doc) return null;
 
   // Conditional on still being unmatched, so a concurrent office edit wins.
@@ -461,6 +464,30 @@ export async function resolveCollectionSource(
     data: { sourceFilePath: doc.filename, sourceFileId: doc.itemId ?? null },
   });
   return doc.filename;
+}
+
+/**
+ * The folder's documents less any sheet a COLLECTED collection already used:
+ * a sheet left in Pending/ after its collection was done must never be picked
+ * up by a later collection of the same number (numbers may recur per scope).
+ * A NOT_AVAILABLE / PARTIAL one may be rebooked against its sheet, so those
+ * do not count.
+ */
+export async function withoutSettledSheets(
+  tenantId: string,
+  documents: CollectionDocument[]
+): Promise<CollectionDocument[]> {
+  if (documents.length === 0) return documents;
+  const used = await scopedPrisma(tenantId).collection.findMany({
+    where: {
+      status: "COLLECTED",
+      sourceFilePath: { in: documents.map((d) => d.filename), mode: "insensitive" },
+    },
+    select: { sourceFilePath: true },
+  });
+  if (used.length === 0) return documents;
+  const settled = new Set(used.map((u) => u.sourceFilePath!.toLowerCase()));
+  return documents.filter((d) => !settled.has(d.filename.toLowerCase()));
 }
 
 /** Look one collection number up in a lookup built above. */
@@ -694,8 +721,10 @@ export async function removeSettledOriginals(
  * Signed/, which nothing ever deletes from.
  *
  * Refused while a collection depends on it: anything still on a live trip (a
- * driver may be reading it), or a signed one whose receipt could not embed the
- * original, which makes this file the only copy of what was listed.
+ * driver may be reading it), or one signed before 2026-12-07 whose receipt
+ * could not embed the original, which makes this file the only copy of what
+ * was listed. An Excel collection signed with a Collection Receipt
+ * (sheetSource RECEIPT) does not depend on it once its trip is done.
  */
 export async function deleteCollectionDocument(
   tenantId: string,
@@ -710,7 +739,12 @@ export async function deleteCollectionDocument(
       sourceFilePath: { equals: filename, mode: "insensitive" },
       OR: [
         { tripSheetId: { not: null } },
-        { status: { in: ["COLLECTED", "PARTIAL"] }, signedIncludesSource: false },
+        {
+          status: { in: ["COLLECTED", "PARTIAL"] },
+          signedIncludesSource: false,
+          // Null-safe "not a Collection Receipt": `not` alone skips nulls.
+          OR: [{ sheetSource: null }, { sheetSource: { not: "RECEIPT" } }],
+        },
       ],
     },
     select: { collectionNo: true },

@@ -191,3 +191,11 @@ describe("toCsv", () => {
     expect(toCsv(["A", "B"], [["=1+1", 'x,"y"']])).toBe('﻿A,B\r\n\'=1+1,"x,""y"""\r\n');
   });
 });
+
+describe("statuses that no longer exist", () => {
+  it("are dropped from a saved filter or an old link, so the list is not silently empty", () => {
+    const state = parseFilterState(new URLSearchParams("status=AWAITING_APPROVAL,COLLECTED,PARTIALLY_CREDITED"));
+    expect(state.status).toEqual(["COLLECTED"]);
+    expect(parseFilterState(new URLSearchParams("status=CREDIT_REJECTED")).status).toEqual([]);
+  });
+});

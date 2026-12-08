@@ -5317,11 +5317,6 @@ suite("cross-ADMIN isolation", () => {
           signedFilePath: opts.signedFilePath === undefined ? `${opts.collectionNo}_signed.pdf` : opts.signedFilePath,
           signedIncludesSource: opts.signedIncludesSource ?? false,
           sourceFilePath: opts.sourceFilePath ?? null,
-          // The office has approved it for credit — a CR that came back holds
-          // its trip open until it does.
-          creditReview: "APPROVED",
-          creditReviewedBy: "Admin",
-          creditReviewedAt: new Date(),
         },
       });
 
@@ -5572,14 +5567,15 @@ suite("cross-ADMIN isolation", () => {
         expect(res.status).toBe(201);
         const body = await res.json();
         expect(body).toMatchObject({ outcome: "saved", filename: "77001.pdf", fromFilename: false });
-        expect(body.attached.map((a: any) => [a.id, a.read])).toEqual([[mine.id, true]]);
+        expect(body.attached.map((a: any) => a.id)).toEqual([mine.id]);
 
         // Stored under the printed number, through ADMIN 1's connection only.
         const stored = graphCalls.filter((c) => c.url.includes("77001.pdf"));
         expect(stored.length).toBeGreaterThan(0);
         expect(graphCalls.every((c) => c.token === "access-token-A" || c.token === null)).toBe(true);
-        expect(await db().collection.findUniqueOrThrow({ where: { id: mine.id } })).toMatchObject({ sourceFilePath: "77001.pdf", sheetStatus: expect.any(String) });
-        expect(await db().collectionLine.count({ where: { collectionId: mine.id } })).toBe(3);
+        expect(await db().collection.findUniqueOrThrow({ where: { id: mine.id } })).toMatchObject({ sourceFilePath: "77001.pdf" });
+        // Attached for the driver to view — never read into lines.
+        expect(await db().collectionLine.count({ where: { collectionId: mine.id } })).toBe(0);
 
         // ADMIN 2's collection with the same number is another scope's business.
         expect(await db().collection.findUniqueOrThrow({ where: { id: theirs.id } })).toMatchObject({ sourceFilePath: null });
@@ -5649,7 +5645,7 @@ suite("cross-ADMIN isolation", () => {
       });
     });
 
-    it("an attached sheet is stored through the caller's own connection and read into the caller's scope", async () => {
+    it("an attached sheet is stored through the caller's own connection, in the caller's scope, and not read into lines", async () => {
       const collection = await liveCollection(f.a);
       const { POST } = await import("@/app/api/collections/[id]/sheet/route");
       useSession(adminSession(f.a));
@@ -5658,7 +5654,7 @@ suite("cross-ADMIN isolation", () => {
         POST(formReq(`/api/collections/${collection.id}/sheet`, await sheetForm()), params({ id: collection.id }))
       );
       expect(res.status).toBe(200);
-      expect(await res.json()).toMatchObject({ outcome: "read", status: "READY", lines: 3 });
+      expect(await res.json()).toMatchObject({ success: true, filename: "1797.pdf" });
 
       const pendingCalls = graphCalls.filter((c) => c.url.includes("Pending"));
       expect(pendingCalls.length).toBeGreaterThan(0);
@@ -5666,43 +5662,29 @@ suite("cross-ADMIN isolation", () => {
         expect(call.token).toBe("access-token-A");
         expect(call.url).toContain("collections-folder-A");
       }
-
-      const lines = await db().collectionLine.findMany({ where: { collectionId: collection.id }, orderBy: { lineNo: "asc" } });
-      expect(lines.map((l) => [l.tenantId, l.description, l.qtyListed, l.type])).toEqual([
-        [f.a.tenantId, "0.75MM 7COR CABLE P/30MR", 1, "CREDIT_RETURN"],
-        [f.a.tenantId, "12V HYBRID REG (MONARK)", 1, "CREDIT_RETURN"],
-        [f.a.tenantId, "12V 5PIN 30A BOSCH RELAY", 2, "CREDIT_RETURN"],
-      ]);
-      expect(await db().collectionLine.count({ where: { tenantId: f.b.tenantId } })).toBe(0);
+      expect(await db().collection.findUniqueOrThrow({ where: { id: collection.id } })).toMatchObject({ sourceFilePath: "1797.pdf" });
+      expect(await db().collectionLine.count({ where: { collectionId: collection.id } })).toBe(0);
     });
 
-    it("ADMIN 2 cannot attach, re-read or approve ADMIN 1's sheet — 404, nothing written", async () => {
+    it("ADMIN 2 cannot attach a sheet to ADMIN 1's collection — 404, nothing written", async () => {
       const collection = await liveCollection(f.a, "1798");
-      const { POST, PUT } = await import("@/app/api/collections/[id]/sheet/route");
+      const { POST } = await import("@/app/api/collections/[id]/sheet/route");
       useSession(adminSession(f.b));
 
       const attach = await withSheetOnGraph(async () =>
         POST(formReq(`/api/collections/${collection.id}/sheet`, await sheetForm()), params({ id: collection.id }))
       );
       expect(attach.status).toBe(404);
-      for (const action of ["reread", "approve"]) {
-        const res = await PUT(
-          req(`/api/collections/${collection.id}/sheet`, { method: "PUT", body: { action } }),
-          params({ id: collection.id })
-        );
-        expect(res.status).toBe(404);
-      }
       expect(graphCalls.some((c) => c.url.includes("Pending"))).toBe(false);
-      expect(await db().collectionLine.count({ where: { collectionId: collection.id } })).toBe(0);
+      expect(await db().collection.findUniqueOrThrow({ where: { id: collection.id } })).toMatchObject({ sourceFilePath: null });
     });
 
     it("is closed to drivers", async () => {
       const collection = await liveCollection(f.a, "1799");
-      const { PUT } = await import("@/app/api/collections/[id]/sheet/route");
+      const { POST } = await import("@/app/api/collections/[id]/sheet/route");
       useSession(driverSession(f.a));
-      const res = await PUT(
-        req(`/api/collections/${collection.id}/sheet`, { method: "PUT", body: { action: "reread" } }),
-        params({ id: collection.id })
+      const res = await withSheetOnGraph(async () =>
+        POST(formReq(`/api/collections/${collection.id}/sheet`, await sheetForm()), params({ id: collection.id }))
       );
       expect(res.status).toBe(403);
     });
@@ -5744,10 +5726,287 @@ suite("cross-ADMIN isolation", () => {
       ).rejects.toThrow();
     });
 
-    // ── Confirm-by-exception at the door ──
-    /** A live collection with the office's three lines already read. */
+    // ── An Excel collection: the row's invoice, view the sheet, sign ──
+    // A 1×1 PNG: a real image, so the receipt can embed it.
+    const SIGNATURE =
+      "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+    const put = async (id: string, body: object) => {
+      const { PUT } = await import("@/app/api/collections/[id]/route");
+      return PUT(req(`/api/collections/${id}`, { method: "PUT", body }), params({ id }));
+    };
+
+    /**
+     * Graph for the signing: Pending/ serves `sheet` (the office's PDF, or
+     * bytes that are no PDF, or nothing), and the receipt uploaded to Signed/
+     * is kept so its text can be read.
+     */
+    async function signingOnGraph<T>(sheet: Buffer | "missing", run: () => Promise<T>) {
+      const receipts: Buffer[] = [];
+      const fetchMock = vi.mocked(fetch);
+      const original = fetchMock.getMockImplementation()!;
+      fetchMock.mockImplementation(async (url: any, init: any) => {
+        const u = String(url);
+        const auth: string | undefined = init?.headers?.Authorization;
+        if (u.includes("Pending") || u.includes("Signed")) {
+          graphCalls.push({ url: `${init?.method ?? "GET"} ${u}`, token: auth ? auth.replace("Bearer ", "") : null });
+        }
+        // Collections/Signed, found by path: the receipt is uploaded into it.
+        if ((init?.method ?? "GET") === "GET" && /:\/Signed(\?|$)/i.test(u)) {
+          return new Response(JSON.stringify({ id: "Signed-folder", name: "Signed", folder: { childCount: 0 } }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (init?.method === "PUT" && u.includes("Signed-folder")) {
+          receipts.push(Buffer.from(init.body as Uint8Array));
+          return new Response(JSON.stringify({ id: "signed-receipt", name: "receipt.pdf" }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (u.includes("Pending") && u.includes(":/content")) {
+          return sheet === "missing"
+            ? new Response("{}", { status: 404 })
+            : new Response(new Uint8Array(sheet), { status: 200, headers: { "Content-Type": "application/pdf" } });
+        }
+        return original(url, init);
+      });
+      try {
+        const result = await run();
+        return { result, receipts };
+      } finally {
+        fetchMock.mockImplementation(original);
+      }
+    }
+    const receiptText = async (pdf: Buffer) => {
+      const { extractPageItems } = await import("@/lib/invoice-header");
+      return (await extractPageItems(pdf, 10)).map((p) => p.map((i) => i.str).join(" ")).join("\n");
+    };
+
+    it("a sheet saved after deploy is noticed by the office poll: which file only, never read, the caller's scope only", async () => {
+      const mine = await liveCollection(f.a, "1888");
+      const theirs = await liveCollection(f.b, "1888");
+      const { attachWaitingCollectionSheets } = await import("@/lib/collection-sheet-lookup");
+      const calls: string[] = [];
+      const fetchMock = vi.mocked(fetch);
+      const original = fetchMock.getMockImplementation()!;
+      fetchMock.mockImplementation(async (url: any, init: any) => {
+        const u = String(url);
+        calls.push(`${init?.method ?? "GET"} ${u} ${init?.headers?.Authorization ?? ""}`);
+        if (u.includes("/items/collections-folder-A/children")) {
+          return new Response(JSON.stringify({ value: [{ id: "sheet-1888", name: "CRCOL-1888.pdf", file: {} }] }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return original(url, init);
+      });
+      try {
+        expect(await attachWaitingCollectionSheets(f.a.tenantId)).toBe(1);
+      } finally {
+        fetchMock.mockImplementation(original);
+      }
+      expect(await db().collection.findUniqueOrThrow({ where: { id: mine.id } })).toMatchObject({
+        sourceFilePath: "CRCOL-1888.pdf",
+        sourceFileId: "sheet-1888",
+      });
+      // The other scope's collection of the same number is untouched.
+      expect((await db().collection.findUniqueOrThrow({ where: { id: theirs.id } })).sourceFilePath).toBeNull();
+      // Matched by name: nothing downloaded, and only A's folder with A's token.
+      expect(calls.some((c) => c.includes("/content"))).toBe(false);
+      expect(calls.every((c) => !c.includes("collections-folder-B") && !c.includes("access-token-B"))).toBe(true);
+      // Nothing left without its sheet that the folder could answer: no write.
+      expect(await attachWaitingCollectionSheets(f.a.tenantId)).toBe(0);
+
+      // Once 1888 is collected, a later trip reusing the number never gets
+      // last time's sheet.
+      await db().collection.update({ where: { id: mine.id }, data: { status: "COLLECTED", collectedAt: new Date() } });
+      const later = await liveCollection(f.a, "1888");
+      fetchMock.mockImplementation(async (url: any, init: any) => {
+        if (String(url).includes("/items/collections-folder-A/children")) {
+          return new Response(JSON.stringify({ value: [{ id: "sheet-1888", name: "CRCOL-1888.pdf", file: {} }] }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return original(url, init);
+      });
+      try {
+        await attachWaitingCollectionSheets(f.a.tenantId);
+      } finally {
+        fetchMock.mockImplementation(original);
+      }
+      expect((await db().collection.findUniqueOrThrow({ where: { id: later.id } })).sourceFilePath).toBeNull();
+    });
+
+    it("an Excel row records its collection against that row's invoice, in the caller's scope only", async () => {
+      const collection = await liveCollection(f.a, "1960");
+      expect(collection).toMatchObject({ collectionSource: "PDF", originalInvoiceNo: "130522", invoiceNoNormalized: "130522" });
+      const invoice = await db().invoice.findUniqueOrThrow({ where: { id: collection.invoiceId! } });
+      expect(invoice).toMatchObject({ tenantId: f.a.tenantId, invoiceNoNormalized: "130522" });
+      // Another scope's collections never point at it, whatever their numbers.
+      expect(await db().collection.count({ where: { tenantId: f.b.tenantId, invoiceId: invoice.id } })).toBe(0);
+    });
+
+    it("a custom collection with no invoice is recorded with none", async () => {
+      const { saveTripSheet } = await import("@/lib/trip-data");
+      const trip = await saveTripSheet(f.a.tenantId, {
+        driverId: f.a.driver.id,
+        driverName: f.a.driver.name,
+        regNo: "REG-S",
+        uploadedBy: f.a.admin.id,
+        sourceFilename: "SX-CUSTOM.csv",
+        stops: [
+          {
+            stopNumber: 1,
+            invoiceNumber: "",
+            customerName: "VISA AUTO ELECTRICAL",
+            address: "",
+            nop: 0,
+            status: "PENDING",
+            collections: [
+              {
+                id: "preview-id",
+                collectionNo: "SX-CUSTOM-C1",
+                type: "NON_CREDIT_UPLIFT",
+                upliftSubtype: "EQUIPMENT_OR_CRATES",
+                collectionSource: "DATA",
+                originalInvoiceNo: null,
+                status: "PENDING",
+                expectedQty: 2,
+                lines: [{ lineNo: 1, description: "Plastic crate", qtyListed: 2, type: "NON_CREDIT_UPLIFT" }],
+              } as any,
+            ],
+          },
+        ],
+      });
+      const row = await db().collection.findFirstOrThrow({ where: { tripSheetId: trip.id } });
+      expect(row).toMatchObject({
+        tenantId: f.a.tenantId,
+        collectionSource: "DATA",
+        originalInvoiceNo: null,
+        invoiceNoNormalized: null,
+        invoiceId: null,
+      });
+    });
+
+    it("signs an Excel collection with no counts: COLLECTED, a Collection Receipt with COLLECTNO and the sheet's items, filed with the caller's connection", async () => {
+      const { collectionSheetPdf } = await import("./helpers/collection-sheet-fixture");
+      const collection = await liveCollection(f.a, "1961");
+      await db().collection.update({ where: { id: collection.id }, data: { sourceFilePath: "1961.pdf" } });
+      useSession(driverSession(f.a));
+
+      const { result: res, receipts } = await signingOnGraph(await collectionSheetPdf(), () =>
+        put(collection.id, { signedByName: "J Smith", signatureImage: SIGNATURE })
+      );
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({ documentError: null });
+
+      const row = await db().collection.findUniqueOrThrow({ where: { id: collection.id } });
+      expect(row).toMatchObject({ status: "COLLECTED", signedByName: "J Smith", hasVariance: false });
+      expect(row.signedFilePath).toBeTruthy();
+      // Nothing was stored off the sheet.
+      expect(await db().collectionLine.count({ where: { collectionId: collection.id } })).toBe(0);
+
+      expect(receipts).toHaveLength(1);
+      const text = await receiptText(receipts[0]);
+      expect(text).toContain("Collection Receipt");
+      expect(text).toContain("1961");
+      expect(text).toContain("130522");
+      expect(text).toContain("VISA AUTO ELECTRICAL");
+      expect(text).toContain("REG-S");
+      expect(text).toContain("12V HYBRID REG (MONARK)");
+
+      const signedCalls = graphCalls.filter((c) => c.url.includes("Signed"));
+      expect(signedCalls.length).toBeGreaterThan(0);
+      expect(signedCalls.every((c) => c.token === "access-token-A")).toBe(true);
+    });
+
+    it("signing clears what a sheet read before the release left, and frees the sheet once the run is done", async () => {
+      const collection = await liveCollection(f.a, "1963");
+      await db().collection.update({
+        where: { id: collection.id },
+        data: { sourceFilePath: "1963.pdf", hasVariance: true, failReason: "SHORT" },
+      });
+      // Lines read off the sheet by the previous release.
+      await db().collectionLine.create({
+        data: { tenantId: f.a.tenantId, collectionId: collection.id, lineNo: 1, description: "OLD LINE", qtyListed: 4, type: "CREDIT_RETURN" },
+      });
+      useSession(driverSession(f.a));
+      const { result: res } = await signingOnGraph("missing", () =>
+        put(collection.id, { signedByName: "J Smith", signatureImage: SIGNATURE })
+      );
+      expect(res.status).toBe(200);
+      const row = await db().collection.findUniqueOrThrow({ where: { id: collection.id } });
+      expect(row).toMatchObject({ status: "COLLECTED", hasVariance: false, failReason: null, sheetSource: "RECEIPT", signedIncludesSource: false });
+      expect(await db().collectionLine.count({ where: { collectionId: collection.id } })).toBe(0);
+
+      const { deleteCollectionDocument } = await import("@/lib/collections");
+      // Still on a live run: the driver may be reading it.
+      expect(await deleteCollectionDocument(f.a.tenantId, "1963.pdf")).toMatchObject({ outcome: "in_use" });
+      // Run done (archived): the receipt is the record, the sheet the office's.
+      await db().collection.update({ where: { id: collection.id }, data: { tripSheetId: null, stopId: null } });
+      expect(await deleteCollectionDocument(f.a.tenantId, "1963.pdf")).not.toMatchObject({ outcome: "in_use" });
+
+      // One signed before the release whose receipt could not embed the sheet
+      // still depends on it.
+      const old = await liveCollection(f.a, "1964");
+      await db().collection.update({
+        where: { id: old.id },
+        data: { sourceFilePath: "1964.pdf", status: "COLLECTED", signedIncludesSource: false, tripSheetId: null, stopId: null },
+      });
+      expect(await deleteCollectionDocument(f.a.tenantId, "1964.pdf")).toMatchObject({ outcome: "in_use" });
+    });
+
+    it("signs when the sheet is missing: the receipt says 'Items as per collection sheet'", async () => {
+      const collection = await liveCollection(f.a, "1962");
+      useSession(driverSession(f.a));
+
+      const { result: res, receipts } = await signingOnGraph("missing", () =>
+        put(collection.id, { signedByName: "J Smith", signatureImage: SIGNATURE })
+      );
+      expect(res.status).toBe(200);
+      expect((await db().collection.findUniqueOrThrow({ where: { id: collection.id } })).status).toBe("COLLECTED");
+      expect(await receiptText(receipts[0])).toContain("Items as per collection sheet 1962");
+    });
+
+    it("signs when the sheet cannot be read: the receipt falls back the same way", async () => {
+      const collection = await liveCollection(f.a, "1963");
+      await db().collection.update({ where: { id: collection.id }, data: { sourceFilePath: "1963.pdf" } });
+      useSession(driverSession(f.a));
+
+      const { result: res, receipts } = await signingOnGraph(Buffer.from("not a pdf at all"), () =>
+        put(collection.id, { signedByName: "J Smith", signatureImage: SIGNATURE })
+      );
+      expect(res.status).toBe(200);
+      expect((await db().collection.findUniqueOrThrow({ where: { id: collection.id } })).status).toBe("COLLECTED");
+      expect(await receiptText(receipts[0])).toContain("Items as per collection sheet 1963");
+    });
+
+    it("an Excel collection has no failed path at the door: no signature is 400 and nothing changes", async () => {
+      const collection = await liveCollection(f.a, "1964");
+      useSession(driverSession(f.a));
+      expect((await put(collection.id, { mode: "FAILED", failReason: "CUSTOMER_REFUSED" })).status).toBe(400);
+      expect((await put(collection.id, { status: "REFUSED", exceptionReason: "Customer refused" })).status).toBe(400);
+      expect((await db().collection.findUniqueOrThrow({ where: { id: collection.id } })).status).toBe("PENDING");
+    });
+
+    it("ADMIN 2 signing ADMIN 1's Excel collection gets 404 and changes nothing", async () => {
+      const collection = await liveCollection(f.a, "1965");
+      useSession(adminSession(f.b));
+      const { result: res, receipts } = await signingOnGraph("missing", () =>
+        put(collection.id, { signedByName: "X", signatureImage: SIGNATURE })
+      );
+      expect(res.status).toBe(404);
+      expect(receipts).toHaveLength(0);
+      expect((await db().collection.findUniqueOrThrow({ where: { id: collection.id } })).status).toBe("PENDING");
+    });
+
+    // ── Confirm-by-exception: builder (DATA) collections only ──
+    /** A live DATA collection with three booked lines. */
     async function collectionWithLines(fx: typeof f.a, collectionNo: string) {
       const collection = await liveCollection(fx, collectionNo);
+      await db().collection.update({ where: { id: collection.id }, data: { collectionSource: "DATA" } });
       await db().collectionLine.createMany({
         data: [
           { tenantId: fx.tenantId, collectionId: collection.id, lineNo: 1, itemCode: "CABLE 7COR", description: "0.75MM 7COR CABLE", qtyListed: 1 },
@@ -5757,13 +6016,6 @@ suite("cross-ADMIN isolation", () => {
       });
       return collection;
     }
-    // A 1×1 PNG: a real image, so the receipt can embed it.
-    const SIGNATURE =
-      "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
-    const put = async (id: string, body: object) => {
-      const { PUT } = await import("@/app/api/collections/[id]/route");
-      return PUT(req(`/api/collections/${id}`, { method: "PUT", body }), params({ id }));
-    };
 
     it("Not as listed records the counts, the reasons and the extras on the driver's own collection", async () => {
       const collection = await collectionWithLines(f.a, "1900");
@@ -5813,9 +6065,10 @@ suite("cross-ADMIN isolation", () => {
       ).toBe(0);
     });
 
-    it("refuses an impossible count, and a mode on a collection with no sheet lines", async () => {
+    it("refuses an impossible count, and a mode on a collection with no lines", async () => {
       const withLines = await collectionWithLines(f.a, "1903");
       const withoutLines = await liveCollection(f.a, "1904");
+      await db().collection.update({ where: { id: withoutLines.id }, data: { collectionSource: "DATA" } });
       useSession(driverSession(f.a));
 
       const tooMany = await put(withLines.id, {
@@ -5894,8 +6147,8 @@ suite("cross-ADMIN isolation", () => {
       expect(await db().collection.findUnique({ where: { id: collection.id } })).not.toBeNull();
     });
 
-    it("still accepts the direct outcome from a phone running the previous screen", async () => {
-      const collection = await collectionWithLines(f.a, "1905");
+    it("a phone on the previous screen still records an Excel collection as signed", async () => {
+      const collection = await liveCollection(f.a, "1905");
       useSession(driverSession(f.a));
       const res = await put(collection.id, {
         status: "COLLECTED",
@@ -5964,21 +6217,17 @@ suite("cross-ADMIN isolation", () => {
           collectedQty: 1,
           collectedAt: new Date(),
           driverId: fx.driver.id,
-          // Approved for credit by the office, as it would be before a note is signed.
-          creditReview: "APPROVED",
-          creditReviewedBy: fx.admin.name,
-          creditReviewedAt: new Date(),
         },
       });
       return collection;
     }
 
-    const notePdf = async (opts: { creditNo?: string } = {}) => {
+    const notePdf = async (opts: { creditNo?: string; invoiceNo?: string | null } = {}) => {
       const { creditNotePdf } = await import("./helpers/credit-note-fixture");
       return creditNotePdf(opts);
     };
 
-    const ingest = async (fx: typeof f.a, itemId: string, opts: { creditNo?: string } = {}) => {
+    const ingest = async (fx: typeof f.a, itemId: string, opts: { creditNo?: string; invoiceNo?: string | null } = {}) => {
       const { ingestCreditNote } = await import("@/lib/credit-intake");
       return ingestCreditNote(
         fx.tenantId,
@@ -5996,12 +6245,15 @@ suite("cross-ADMIN isolation", () => {
       }
     });
 
-    it("matches a note to the caller's own invoice and collection, never another scope's", async () => {
-      const mine = await collectedAgainst384281(f.a, "CN-1");
-      const theirs = await collectedAgainst384281(f.b, "CN-1");
+    it("matches a note to the caller's own invoice only — never to a collection, never another scope's", async () => {
+      await collectedAgainst384281(f.a, "CN-1");
+      await collectedAgainst384281(f.b, "CN-1");
 
       const result = await ingest(f.a, "item-a-407712");
-      expect(result).toMatchObject({ outcome: "read", status: "RECEIVED", issues: [] });
+      // The invoice is registered (a stub) but its delivery was never signed:
+      // a warning only, so the note is ready to sign.
+      expect(result).toMatchObject({ outcome: "read", status: "RECEIVED" });
+      expect((result as { issues: { code: string }[] }).issues.map((i) => i.code)).toEqual(["INVOICE_NOT_SIGNED"]);
 
       const note = await db().creditNote.findFirstOrThrow({
         where: { sourceItemId: "item-a-407712" },
@@ -6009,10 +6261,10 @@ suite("cross-ADMIN isolation", () => {
       });
       expect(note.tenantId).toBe(f.a.tenantId);
       expect(note.invoice?.tenantId).toBe(f.a.tenantId);
-      expect(note.collections.map((l) => [l.collectionId, l.source])).toEqual([[mine.id, "AUTO"]]);
+      expect(note.collections).toEqual([]);
       expect(note.lines).toHaveLength(1);
       expect(note.lines[0].tenantId).toBe(f.a.tenantId);
-      expect(await db().creditNoteCollection.count({ where: { collectionId: theirs.id } })).toBe(0);
+      expect(await db().creditNoteCollection.count()).toBe(0);
       expect(await db().creditNote.count({ where: { tenantId: f.b.tenantId } })).toBe(0);
     });
 
@@ -6054,11 +6306,10 @@ suite("cross-ADMIN isolation", () => {
       expect((await GET(req("/api/credit-notes?view=page"))).status).toBe(403);
     });
 
-    it("ADMIN 2 reading, re-reading, linking or opening ADMIN 1's note gets 404 and changes nothing", async () => {
+    it("ADMIN 2 reading, re-reading or opening ADMIN 1's note gets 404 and changes nothing", async () => {
       const route = await import("@/app/api/credit-notes/[id]/route");
       const doc = await import("@/app/api/credit-notes/[id]/document/route");
       const note = await db().creditNote.findFirstOrThrow({ where: { sourceItemId: "item-a-407712" } });
-      const theirCollection = await collectedAgainst384281(f.b, "CN-2");
 
       useSession(adminSession(f.b));
       const id = note.id;
@@ -6066,67 +6317,30 @@ suite("cross-ADMIN isolation", () => {
       expect(
         (await route.PUT(req(`/api/credit-notes/${id}`, { method: "PUT", body: { action: "reread" } }), params({ id }))).status
       ).toBe(404);
-      expect(
-        (
-          await route.PUT(
-            req(`/api/credit-notes/${id}`, { method: "PUT", body: { action: "link", collectionId: theirCollection.id } }),
-            params({ id })
-          )
-        ).status
-      ).toBe(404);
       expect((await doc.GET(req(`/api/credit-notes/${id}/document`), params({ id }))).status).toBe(404);
-
-      expect(await db().creditNoteCollection.count({ where: { creditNoteId: id, collectionId: theirCollection.id } })).toBe(0);
       expect(graphCalls.some((c) => c.token === "access-token-B")).toBe(false);
     });
 
-    it("ADMIN 1 cannot link another scope's collection to their own note", async () => {
-      const { PUT } = await import("@/app/api/credit-notes/[id]/route");
+    it("a note shows the caller's own collections against its invoice, for information — never another scope's", async () => {
+      const { GET, PUT } = await import("@/app/api/credit-notes/[id]/route");
       const note = await db().creditNote.findFirstOrThrow({ where: { sourceItemId: "item-a-407712" } });
-      const theirCollection = await collectedAgainst384281(f.b, "CN-3");
-
-      useSession(adminSession(f.a));
-      const res = await PUT(
-        req(`/api/credit-notes/${note.id}`, { method: "PUT", body: { action: "link", collectionId: theirCollection.id } }),
-        params({ id: note.id })
-      );
-      expect(res.status).toBe(404);
-      expect(await db().creditNoteCollection.count({ where: { collectionId: theirCollection.id } })).toBe(0);
-    });
-
-    it("an AUTO link the office takes away stays away; a pending collection is not linkable", async () => {
-      const { PUT, GET } = await import("@/app/api/credit-notes/[id]/route");
-      const note = await db().creditNote.findFirstOrThrow({
-        where: { sourceItemId: "item-a-407712" },
-        include: { collections: true },
-      });
-      const collectionId = note.collections[0].collectionId;
+      await collectedAgainst384281(f.b, "CN-2");
       useSession(adminSession(f.a));
 
-      const unlinked = await PUT(
-        req(`/api/credit-notes/${note.id}`, { method: "PUT", body: { action: "unlink", collectionId } }),
-        params({ id: note.id })
-      );
-      expect(unlinked.status).toBe(200);
-      // Opening the note re-checks it — and must not put the link back.
-      await GET(req(`/api/credit-notes/${note.id}`), params({ id: note.id }));
-      const link = await db().creditNoteCollection.findFirstOrThrow({ where: { creditNoteId: note.id, collectionId } });
-      expect(link.source).toBe("EXCLUDED");
-      expect((await db().creditNote.findUniqueOrThrow({ where: { id: note.id } })).status).toBe("NEEDS_REVIEW");
+      const body = await (await GET(req(`/api/credit-notes/${note.id}`), params({ id: note.id }))).json();
+      expect(body.creditNote.invoiceCollections.map((c: { collectionNo: string }) => c.collectionNo)).toEqual(["CN-1"]);
+      const mine = await db().collection.findMany({ where: { collectionNo: "CN-1" }, select: { id: true, tenantId: true } });
+      expect(body.creditNote.invoiceCollections[0].id).toBe(mine.find((c) => c.tenantId === f.a.tenantId)!.id);
 
-      const pending = await db().collection.findFirstOrThrow({ where: { tenantId: f.a.tenantId, status: "PENDING" } });
-      const refused = await PUT(
-        req(`/api/credit-notes/${note.id}`, { method: "PUT", body: { action: "link", collectionId: pending.id } }),
-        params({ id: note.id })
-      );
-      expect(refused.status).toBe(409);
-
-      // Put back for the tests after.
-      await PUT(
-        req(`/api/credit-notes/${note.id}`, { method: "PUT", body: { action: "link", collectionId } }),
-        params({ id: note.id })
-      );
-      expect((await db().creditNote.findUniqueOrThrow({ where: { id: note.id } })).status).toBe("RECEIVED");
+      // Nothing to link any more: the old actions are refused and write nothing.
+      for (const action of ["link", "unlink"]) {
+        const res = await PUT(
+          req(`/api/credit-notes/${note.id}`, { method: "PUT", body: { action, collectionId: mine[0].id } }),
+          params({ id: note.id })
+        );
+        expect(res.status).toBe(400);
+      }
+      expect(await db().creditNoteCollection.count()).toBe(0);
     });
 
     it("a folder check lists and downloads with the caller's own connection only", async () => {
@@ -6208,10 +6422,9 @@ suite("cross-ADMIN isolation", () => {
       useSession(driverSession(f.a));
       expect((await sign(note.id, { signedByName: "Driver", signatureImage: SIGNATURE_PNG })).status).toBe(403);
       expect((await db().creditNote.findUniqueOrThrow({ where: { id: note.id } })).status).toBe("RECEIVED");
-      expect(await db().creditNoteAllocation.count({ where: { creditNoteId: note.id } })).toBe(0);
     });
 
-    it("signs under the caller's login, files with the caller's connection, and freezes what it paid for", async () => {
+    it("signs under the caller's login, files with the caller's connection, and records the invoice warnings", async () => {
       const note = await db().creditNote.findFirstOrThrow({ where: { sourceItemId: "item-a-407712" } });
       // The customer is a contact in both scopes; only the caller's own is emailed.
       await db().contact.createMany({
@@ -6228,7 +6441,7 @@ suite("cross-ADMIN isolation", () => {
       expect(res.status).toBe(200);
       expect(await res.json()).toMatchObject({ outcome: "signed", filed: true, filingError: null });
 
-      const signed = await db().creditNote.findUniqueOrThrow({ where: { id: note.id }, include: { allocations: true } });
+      const signed = await db().creditNote.findUniqueOrThrow({ where: { id: note.id } });
       expect(signed).toMatchObject({
         status: "SIGNED",
         signedByName: "Thabo Mokoena",
@@ -6239,8 +6452,10 @@ suite("cross-ADMIN isolation", () => {
         originalRemoved: true,
         signature: null,
       });
-      expect(signed.allocations).toHaveLength(1);
-      expect(signed.allocations[0]).toMatchObject({ tenantId: f.a.tenantId, collectionNo: "CN-1" });
+      // Signed past a warning with no reason, and the warning frozen with it.
+      expect(signed.acknowledgement).toBeNull();
+      expect((signed.acknowledgedIssues as { code: string }[]).map((i) => i.code)).toEqual(["INVOICE_NOT_SIGNED"]);
+      expect(await db().creditNoteAllocation.count({ where: { creditNoteId: note.id } })).toBe(0);
 
       const tokens = new Set(graphCalls.map((c) => c.token).filter(Boolean));
       expect([...tokens]).toEqual(["access-token-A"]);
@@ -6272,24 +6487,176 @@ suite("cross-ADMIN isolation", () => {
       expect(creditEmails.map((e) => e.to)).toEqual(["helderberg-a@example.test", "helderberg-a@example.test"]);
     });
 
-    it("a second note for goods already credited needs a reason before it can be signed", async () => {
-      await ingest(f.a, "item-a-407900", { creditNo: "407900" });
-      const second = await db().creditNote.findFirstOrThrow({ where: { sourceItemId: "item-a-407900" } });
-      expect(second.status).toBe("NEEDS_REVIEW");
-      expect(JSON.stringify(second.issues)).toContain("MORE_THAN_COLLECTED");
+    /** A live run in `fx`'s scope delivering `invoiceNo`, unsigned. */
+    async function onLiveRun(fx: typeof f.a, invoiceNo: string) {
+      const { saveTripSheet } = await import("@/lib/trip-data");
+      return saveTripSheet(fx.tenantId, {
+        driverId: fx.driver.id,
+        driverName: fx.driver.name,
+        regNo: "REG-CN",
+        uploadedBy: fx.admin.id,
+        sourceFilename: `delivery-${invoiceNo}.csv`,
+        stops: [
+          { stopNumber: 1, invoiceNumber: invoiceNo, customerName: "HELDERBERG MOTOR SPARES", address: "", nop: 1, status: "PENDING" },
+        ],
+      });
+    }
+    const codesOf = async (itemId: string) =>
+      ((await db().creditNote.findFirstOrThrow({ where: { sourceItemId: itemId } })).issues as { code: string }[]).map((i) => i.code);
+
+    it("signs against an invoice that never had a collection: warned and recorded, never blocked", async () => {
+      // The caller's invoice, delivered and signed; another scope's collection
+      // against the same number must not count for the caller.
+      await onLiveRun(f.a, "384500");
+      await db().stop.updateMany({ where: { tenantId: f.a.tenantId, invoiceNumber: "384500" }, data: { status: "SIGNED", signedAt: new Date() } });
+      const { saveTripSheet } = await import("@/lib/trip-data");
+      const other = await saveTripSheet(f.b.tenantId, {
+        driverId: f.b.driver.id,
+        driverName: f.b.driver.name,
+        regNo: "REG-B",
+        uploadedBy: f.b.admin.id,
+        sourceFilename: "other-384500.csv",
+        stops: [
+          {
+            stopNumber: 1,
+            invoiceNumber: "",
+            customerName: "HELDERBERG MOTOR SPARES",
+            address: "",
+            nop: 0,
+            status: "PENDING",
+            collections: [{ id: "preview-id", collectionNo: "CN-B-500", type: "CREDIT_RETURN", originalInvoiceNo: "384500", status: "PENDING", expectedQty: 1 }],
+          },
+        ],
+      });
+      await db().collection.updateMany({ where: { tripSheetId: other.id }, data: { status: "COLLECTED", collectedAt: new Date() } });
+
+      await ingest(f.a, "item-a-407901", { creditNo: "407901", invoiceNo: "384500" });
+      expect(await codesOf("item-a-407901")).toEqual(["NO_COLLECTION"]);
+      const note = await db().creditNote.findFirstOrThrow({ where: { sourceItemId: "item-a-407901" } });
+      expect(note.status).toBe("RECEIVED");
 
       useSession(adminSession(f.a));
-      const refused = await sign(second.id, { signedByName: "Thabo Mokoena", signatureImage: SIGNATURE_PNG });
-      expect(refused.status).toBe(400);
-      expect((await refused.json()).issues.length).toBeGreaterThan(0);
+      const res = await withCreditGraph(() => sign(note.id, { signedByName: "Thabo Mokoena", signatureImage: SIGNATURE_PNG }));
+      expect(res.status).toBe(200);
+      const row = await db().creditNote.findUniqueOrThrow({ where: { id: note.id } });
+      expect(row.status).toBe("SIGNED");
+      expect((row.acknowledgedIssues as { code: string }[]).map((i) => i.code)).toEqual(["NO_COLLECTION"]);
+    });
+
+    it("signs against an invoice still on a live run: names the run, records it, never blocks", async () => {
+      await onLiveRun(f.a, "384600");
+      await ingest(f.a, "item-a-407902", { creditNo: "407902", invoiceNo: "384600" });
+      const note = await db().creditNote.findFirstOrThrow({ where: { sourceItemId: "item-a-407902" } });
+      expect(note.status).toBe("RECEIVED");
+      expect(await codesOf("item-a-407902")).toEqual(["INVOICE_NOT_SIGNED", "NO_COLLECTION"]);
+      expect(JSON.stringify(note.issues)).toContain(f.a.driver.name);
+
+      // The list row carries the warnings.
+      const { GET } = await import("@/app/api/credit-notes/route");
+      useSession(adminSession(f.a));
+      const list = await (await GET(req("/api/credit-notes?view=page&q=407902"))).json();
+      expect(list.creditNotes[0].chainWarnings.map((w: { code: string }) => w.code)).toEqual(["INVOICE_NOT_SIGNED", "NO_COLLECTION"]);
+
+      // A screen that loaded before the run went out showed only "no collection":
+      // refused, nothing signed, the warnings as they are now returned.
+      const shown = (note.issues as { code: string; message: string }[]).map((i) => i.message);
+      const stale = await withCreditGraph(() =>
+        sign(note.id, { signedByName: "Thabo Mokoena", signatureImage: SIGNATURE_PNG, shownWarnings: shown.slice(1) })
+      );
+      expect(stale.status).toBe(409);
+      const staleBody = await stale.json();
+      expect(staleBody.code).toBe("WARNINGS_CHANGED");
+      expect(staleBody.issues.map((i: { code: string }) => i.code)).toEqual(["INVOICE_NOT_SIGNED", "NO_COLLECTION"]);
+      expect((await db().creditNote.findUniqueOrThrow({ where: { id: note.id } })).status).toBe("RECEIVED");
 
       const res = await withCreditGraph(() =>
-        sign(second.id, { signedByName: "Thabo Mokoena", signatureImage: SIGNATURE_PNG, acknowledgement: "Second unit came back with the rep" })
+        sign(note.id, { signedByName: "Thabo Mokoena", signatureImage: SIGNATURE_PNG, shownWarnings: shown })
       );
       expect(res.status).toBe(200);
-      const row = await db().creditNote.findUniqueOrThrow({ where: { id: second.id } });
-      expect(row.acknowledgement).toBe("Second unit came back with the rep");
-      expect(JSON.stringify(row.acknowledgedIssues)).toContain("MORE_THAN_COLLECTED");
+      const row = await db().creditNote.findUniqueOrThrow({ where: { id: note.id } });
+      expect((row.acknowledgedIssues as { code: string }[]).map((i) => i.code)).toEqual(["INVOICE_NOT_SIGNED", "NO_COLLECTION"]);
+
+      // Another scope's run of the same number says nothing about B's own notes.
+      await ingest(f.b, "item-b-407902", { creditNo: "407902", invoiceNo: "384600" });
+      expect(await codesOf("item-b-407902")).toEqual(["INVOICE_UNKNOWN", "NO_COLLECTION"]);
+    });
+
+    it("signs against an invoice Signex has never seen: a warning, no invoice linked", async () => {
+      await ingest(f.a, "item-a-407903", { creditNo: "407903", invoiceNo: "999123" });
+      const note = await db().creditNote.findFirstOrThrow({ where: { sourceItemId: "item-a-407903" } });
+      expect(note).toMatchObject({ status: "RECEIVED", invoiceId: null });
+      expect(await codesOf("item-a-407903")).toEqual(["INVOICE_UNKNOWN", "NO_COLLECTION"]);
+
+      useSession(adminSession(f.a));
+      const res = await withCreditGraph(() => sign(note.id, { signedByName: "Thabo Mokoena", signatureImage: SIGNATURE_PNG }));
+      expect(res.status).toBe(200);
+      expect((await db().creditNote.findUniqueOrThrow({ where: { id: note.id } })).status).toBe("SIGNED");
+    });
+
+    it("never says an invoice is not signed when its signed copy could not be looked up", async () => {
+      const { reassessCreditNote } = await import("@/lib/credit-intake");
+      // A delivered invoice whose trip has been completed: the only proof is its
+      // signed copy in signed/, looked up by name (the index is not ready).
+      await db().invoice.create({
+        data: { tenantId: f.a.tenantId, invoiceNo: "IV-384700", invoiceNoNormalized: "384700", pdfFilename: "IV-384700.pdf" },
+      });
+      const account = await db().cloudAccount.findFirstOrThrow({ where: { tenantId: f.a.tenantId } });
+      await db().cloudAccount.update({ where: { id: account.id }, data: { invoiceIndexReadyAt: null } });
+
+      let answer: "fail" | "none" | "filed" = "fail";
+      const lookups: string[] = [];
+      const onSignedCopy = async <T,>(run: () => Promise<T>): Promise<T> => {
+        const fetchMock = vi.mocked(fetch);
+        const original = fetchMock.getMockImplementation()!;
+        fetchMock.mockImplementation(async (url: any, init: any) => {
+          const u = decodeURIComponent(String(url));
+          if ((init?.method ?? "GET") === "GET" && /:\/signed\/IV-384700\.pdf/i.test(u)) {
+            lookups.push(`${u} ${init?.headers?.Authorization ?? ""}`);
+            if (answer === "fail") return new Response("upstream", { status: 500 });
+            if (answer === "none") return new Response("{}", { status: 404 });
+            return new Response(JSON.stringify({ id: "signed-384700", name: "IV-384700.pdf", file: {} }), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          return original(url, init);
+        });
+        try {
+          return await run();
+        } finally {
+          fetchMock.mockImplementation(original);
+        }
+      };
+
+      try {
+        // The lookup fails: no warning, rather than "not signed" on a guess.
+        await onSignedCopy(() => ingest(f.a, "item-a-407904", { creditNo: "407904", invoiceNo: "384700" }));
+        expect(await codesOf("item-a-407904")).toEqual(["NO_COLLECTION"]);
+        expect(lookups.length).toBeGreaterThan(0);
+        expect(lookups.every((l) => l.includes("access-token-A"))).toBe(true);
+        const note = await db().creditNote.findFirstOrThrow({ where: { sourceItemId: "item-a-407904" } });
+
+        // No signed copy, for certain: the warning.
+        answer = "none";
+        await onSignedCopy(() => reassessCreditNote(f.a.tenantId, note.id));
+        expect(await codesOf("item-a-407904")).toEqual(["INVOICE_NOT_SIGNED", "NO_COLLECTION"]);
+
+        // The folder look could not tell: the list keeps what the note said.
+        await reassessCreditNote(f.a.tenantId, note.id, new Map([["384700", null]]));
+        expect(await codesOf("item-a-407904")).toEqual(["INVOICE_NOT_SIGNED", "NO_COLLECTION"]);
+
+        // Opening it reads afresh: a failed lookup drops the warning again.
+        answer = "fail";
+        await onSignedCopy(() => reassessCreditNote(f.a.tenantId, note.id));
+        expect(await codesOf("item-a-407904")).toEqual(["NO_COLLECTION"]);
+
+        // Filed: proven, no warning.
+        answer = "filed";
+        await onSignedCopy(() => reassessCreditNote(f.a.tenantId, note.id));
+        expect(await codesOf("item-a-407904")).toEqual(["NO_COLLECTION"]);
+      } finally {
+        await db().cloudAccount.update({ where: { id: account.id }, data: { invoiceIndexReadyAt: account.invoiceIndexReadyAt } });
+      }
     });
 
     it("rejecting is the owner's alone, needs a reason, and frees the credit number", async () => {
@@ -6455,7 +6822,7 @@ suite("cross-ADMIN isolation", () => {
   });
 
   // ── The office's decision on a credit return ─────────────────────────
-  describe("approving or rejecting a credit collection", () => {
+  describe("a collection once the driver has signed: done, no decision", () => {
     /** A one-stop run whose CR collection the driver has just brought back. */
     async function collectedCR(fx: typeof f.a, collectionNo: string, originalInvoiceNo: string | null = "555001") {
       const { saveTripSheet } = await import("@/lib/trip-data");
@@ -6487,68 +6854,35 @@ suite("cross-ADMIN isolation", () => {
       return { trip, collection };
     }
 
-    const review = async (id: string, body: object) => {
-      const { PUT } = await import("@/app/api/collections/[id]/review/route");
-      return PUT(req(`/api/collections/${id}/review`, { method: "PUT", body }), params({ id }));
-    };
-
-    it("the trip completes without the decision, which is then made on the Collections tab", async () => {
+    it("the trip completes and the collection is Completed at once — nothing waits on the office", async () => {
       const { trip, collection } = await collectedCR(f.a, "RV-1");
-      const { completeTripSheet, listCollections, getCompletedTripSheets } = await import("@/lib/trip-data");
-
-      // The driver's work is done: an undecided credit return does not hold the trip.
-      expect((await completeTripSheet(f.a.tenantId, trip.id, "Admin")).success).toBe(true);
-
-      // Still awaiting on the Collections tab, addressed by its row.
       const { GET } = await import("@/app/api/collections/route");
       useSession(adminSession(f.a));
-      const waiting = await (await GET(req("/api/collections?view=page&status=AWAITING_APPROVAL"))).json();
-      expect(waiting.collections.map((c: any) => c.rowId)).toContain(collection.id);
-      expect(waiting.counts.awaitingApproval).toBe(waiting.total);
+      const rows = async (tab: string) =>
+        (await (await GET(req(`/api/collections?view=page&q=RV-1&tab=${tab}`))).json()).collections.map((c: any) => c.rowId);
 
-      // Decided after the trip closed — and changeable.
-      expect((await review(collection.id, { decision: "REJECT", reason: "Goods damaged" })).status).toBe(200);
-      expect((await review(collection.id, { decision: "APPROVE" })).status).toBe(200);
-      expect(await db().collection.findUniqueOrThrow({ where: { id: collection.id } })).toMatchObject({
-        creditReview: "APPROVED",
-        creditReviewedBy: f.a.admin.name,
-      });
+      expect(await rows("active")).toEqual([]);
+      expect(await rows("completed")).toEqual([collection.id]);
+      const { completeTripSheet } = await import("@/lib/trip-data");
+      expect((await completeTripSheet(f.a.tenantId, trip.id, "Admin")).success).toBe(true);
+      expect(await rows("completed")).toEqual([collection.id]);
 
-      // Readers of the archive take the decision from the row, not the snapshot.
-      const [record] = (await listCollections(f.a.tenantId)).filter((r) => r.rowId === collection.id);
-      expect(record).toMatchObject({ archived: true, creditReview: "APPROVED" });
-      const [completed] = await getCompletedTripSheets(f.a.tenantId);
-      expect(completed.collections.find((c) => c.collectionId === collection.id)?.creditReview).toBe("APPROVED");
-      const none = await (await GET(req("/api/collections?view=page&status=AWAITING_APPROVAL"))).json();
-      expect(none.collections.map((c: any) => c.rowId)).not.toContain(collection.id);
-      expect(none.total).toBe(waiting.total - 1);
-
-      // Another scope cannot decide it, closed trip or not.
+      // The counts no longer carry an approval queue; another scope sees nothing.
+      const body = await (await GET(req("/api/collections?view=page&q=RV-1"))).json();
+      expect(body.counts.awaitingApproval).toBeUndefined();
       useSession(adminSession(f.b));
-      expect((await review(collection.id, { decision: "REJECT", reason: "Not ours" })).status).toBe(404);
+      expect(await rows("completed")).toEqual([]);
     });
 
-    it("the charge box goes with the decision: optional, one known value, and kept unless changed", async () => {
-      const { collection } = await collectedCR(f.a, "RV-CHARGE");
-      useSession(adminSession(f.a));
-      const charge = async () => (await db().collection.findUniqueOrThrow({ where: { id: collection.id } })).creditCharge;
-
-      expect((await review(collection.id, { decision: "APPROVE", charge: "FREE" })).status).toBe(400);
-      expect(await db().collection.findUniqueOrThrow({ where: { id: collection.id } })).toMatchObject({ creditReview: null, creditCharge: null });
-
-      expect((await review(collection.id, { decision: "APPROVE" })).status).toBe(200);
-      expect(await charge()).toBeNull();
-      expect((await review(collection.id, { decision: "APPROVE", charge: "CUSTOMER_20" })).status).toBe(200);
-      expect(await charge()).toBe("CUSTOMER_20");
-      // A tab on the previous bundle sends no charge, and must not wipe it.
-      expect((await review(collection.id, { decision: "REJECT", reason: "Not our stock" })).status).toBe(200);
-      expect(await charge()).toBe("CUSTOMER_20");
-      expect((await review(collection.id, { decision: "REJECT", reason: "Not our stock", charge: null })).status).toBe(200);
-      expect(await charge()).toBeNull();
-
-      useSession(adminSession(f.b));
-      expect((await review(collection.id, { decision: "APPROVE", charge: "CHARGED" })).status).toBe(404);
-      expect(await charge()).toBeNull();
+    it("the Collections badge counts only what is still to collect on a live run, per scope", async () => {
+      const { navBadges } = await import("@/lib/nav-badges");
+      const { trip } = await collectedCR(f.a, "RV-BADGE");
+      const before = await navBadges(f.a.tenantId);
+      await db().collection.updateMany({ where: { tripSheetId: trip.id }, data: { status: "PENDING", collectedAt: null } });
+      expect((await navBadges(f.a.tenantId)).collections).toBe(before.collections + 1);
+      const inB = await navBadges(f.b.tenantId);
+      await db().collection.updateMany({ where: { tripSheetId: trip.id }, data: { status: "COLLECTED", collectedAt: new Date() } });
+      expect((await navBadges(f.b.tenantId)).collections).toBe(inB.collections);
     });
 
     it("the list carries each line's reason, live and archived, in the caller's scope only", async () => {
@@ -6588,155 +6922,6 @@ suite("cross-ADMIN isolation", () => {
       expect(await find()).toEqual([]);
     });
 
-    it("a collection moves from Active to Completed when it is decided, and back if undone", async () => {
-      const { collection: yes } = await collectedCR(f.a, "RV-TAB-A");
-      const { collection: no } = await collectedCR(f.a, "RV-TAB-B");
-      useSession(adminSession(f.a));
-      const { GET } = await import("@/app/api/collections/route");
-      const rows = async (tab: string) =>
-        (await (await GET(req(`/api/collections?view=page&q=RV-TAB&tab=${tab}`))).json()).collections.map((c: any) => c.rowId).sort();
-
-      expect(await rows("active")).toEqual([yes.id, no.id].sort());
-      expect(await rows("completed")).toEqual([]);
-
-      expect((await review(yes.id, { decision: "APPROVE" })).status).toBe(200);
-      expect((await review(no.id, { decision: "REJECT", reason: "Not our stock" })).status).toBe(200);
-      expect(await rows("active")).toEqual([]);
-      expect(await rows("completed")).toEqual([yes.id, no.id].sort());
-      // Without a tab, every row: what a tab on the previous bundle asks for.
-      const every = await (await GET(req("/api/collections?view=page&q=RV-TAB"))).json();
-      expect(every.total).toBe(2);
-
-      const approved = await (await GET(req("/api/collections?view=page&q=RV-TAB&status=CREDIT_APPROVED"))).json();
-      expect(approved.collections.map((c: any) => c.rowId)).toEqual([yes.id]);
-      // The same counts on every tab: the open tab does not narrow them.
-      expect(approved.counts.tabs).toMatchObject({ all: 2, active: 0, completed: 2, awaiting: 0, approved: 1, rejected: 1 });
-      const rejected = await (await GET(req("/api/collections?view=page&q=RV-TAB&status=CREDIT_REJECTED"))).json();
-      expect(rejected.collections.map((c: any) => c.rowId)).toEqual([no.id]);
-    });
-
-    it("rejecting needs a reason, also lets the trip close, and the decision can change while live", async () => {
-      const { trip, collection } = await collectedCR(f.a, "RV-2");
-      useSession(adminSession(f.a));
-
-      expect((await review(collection.id, { decision: "REJECT", reason: " " })).status).toBe(400);
-      expect((await review(collection.id, { decision: "REJECT", reason: "Goods damaged by the customer" })).status).toBe(200);
-      expect((await review(collection.id, { decision: "APPROVE" })).status).toBe(200);
-      expect((await review(collection.id, { decision: "REJECT", reason: "Wrong item returned" })).status).toBe(200);
-      expect(await db().collection.findUniqueOrThrow({ where: { id: collection.id } })).toMatchObject({
-        creditReview: "REJECTED",
-        creditReviewReason: "Wrong item returned",
-      });
-
-      const { completeTripSheet } = await import("@/lib/trip-data");
-      expect((await completeTripSheet(f.a.tenantId, trip.id, "Admin")).success).toBe(true);
-    });
-
-    it("ADMIN 2 deciding on ADMIN 1's collection gets 404, a driver 403, and nothing changes", async () => {
-      const { collection } = await collectedCR(f.a, "RV-3");
-
-      useSession(adminSession(f.b));
-      expect((await review(collection.id, { decision: "APPROVE" })).status).toBe(404);
-      useSession(driverSession(f.a));
-      expect((await review(collection.id, { decision: "APPROVE" })).status).toBe(403);
-
-      expect((await db().collection.findUniqueOrThrow({ where: { id: collection.id } })).creditReview).toBeNull();
-    });
-
-    it("a collection with nothing to credit needs no decision and refuses one", async () => {
-      const { trip, collection } = await collectedCR(f.a, "RV-4", null); // CO: no invoice behind it
-      useSession(adminSession(f.a));
-      expect((await review(collection.id, { decision: "APPROVE" })).status).toBe(409);
-
-      const { completeTripSheet } = await import("@/lib/trip-data");
-      expect((await completeTripSheet(f.a.tenantId, trip.id, "Admin")).success).toBe(true);
-    });
-
-    it("rejecting a collection takes it off the credit note that was paying for it", async () => {
-      const { collection } = await collectedCR(f.a, "RV-5", "384299");
-      await db().collectionLine.create({
-        data: {
-          tenantId: f.a.tenantId,
-          collectionId: collection.id,
-          lineNo: 1,
-          itemCode: "618ABG",
-          description: "BATT BM-618B41LB1 41AH 360CCA",
-          qtyListed: 1,
-          qtyCollected: 1,
-        },
-      });
-      const { ingestCreditNote } = await import("@/lib/credit-intake");
-      const { creditNotePdf } = await import("./helpers/credit-note-fixture");
-      await ingestCreditNote(
-        f.a.tenantId,
-        { itemId: "item-rv5", filename: "CR-407950.pdf", subfolder: "Originals", lastModified: new Date().toISOString() },
-        await creditNotePdf({ creditNo: "407950", invoiceNo: "384299" })
-      );
-      const note = await db().creditNote.findFirstOrThrow({ where: { sourceItemId: "item-rv5" }, include: { collections: true } });
-      expect(note.collections.map((l) => l.collectionId)).toEqual([collection.id]);
-
-      useSession(adminSession(f.a));
-      expect((await review(collection.id, { decision: "REJECT", reason: "Not our stock" })).status).toBe(200);
-
-      const after = await db().creditNote.findUniqueOrThrow({ where: { id: note.id }, include: { collections: true } });
-      expect(after.collections).toHaveLength(0);
-      expect(after.status).toBe("NEEDS_REVIEW");
-      expect(JSON.stringify(after.issues)).toContain("COLLECTION_REJECTED");
-
-      // A note for a rejected collection is never signed, whatever reason is given.
-      const { signCreditNote } = await import("@/lib/credit-signoff");
-      const signature = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
-      const refused = await signCreditNote(
-        f.a.tenantId,
-        note.id,
-        { signedByName: "Thabo Mokoena", signatureImage: signature, acknowledgement: "Signing anyway, agreed with accounts" },
-        { name: "Admin", userId: f.a.admin.id }
-      );
-      expect(refused.outcome).toBe("invalid");
-    });
-
-    it("approving needs no charge box, tells the office what became of the note, and undoes a rejection at once", async () => {
-      const { collection } = await collectedCR(f.a, "RV-8", "384320");
-      await db().collectionLine.create({
-        data: {
-          tenantId: f.a.tenantId,
-          collectionId: collection.id,
-          lineNo: 1,
-          itemCode: "618ABG",
-          description: "BATT BM-618B41LB1 41AH 360CCA",
-          qtyListed: 1,
-          qtyCollected: 1,
-        },
-      });
-      const { ingestCreditNote } = await import("@/lib/credit-intake");
-      const { creditNotePdf } = await import("./helpers/credit-note-fixture");
-      await ingestCreditNote(
-        f.a.tenantId,
-        { itemId: "item-rv8", filename: "CR-407960.pdf", subfolder: "Originals", lastModified: new Date().toISOString() },
-        await creditNotePdf({ creditNo: "407960", invoiceNo: "384320" })
-      );
-      const noteRow = () => db().creditNote.findFirstOrThrow({ where: { sourceItemId: "item-rv8" }, include: { collections: true } });
-      const before = await noteRow();
-      expect(JSON.stringify(before.issues)).toContain("COLLECTION_NOT_APPROVED");
-
-      useSession(adminSession(f.a));
-      const approved = await review(collection.id, { decision: "APPROVE", charge: null });
-      expect(approved.status).toBe(200);
-      expect((await approved.json()).creditNotes).toEqual([{ id: before.id, creditNo: "407960", signable: true }]);
-      expect(JSON.stringify((await noteRow()).issues)).not.toContain("COLLECTION_NOT_APPROVED");
-
-      const rejected = await review(collection.id, { decision: "REJECT", reason: "Not our stock" });
-      expect((await rejected.json()).creditNotes).toEqual([{ id: before.id, creditNo: "407960", signable: false }]);
-      expect((await noteRow()).collections).toHaveLength(0);
-
-      // Rejecting dropped the link, so approving must find the note another way.
-      const again = await review(collection.id, { decision: "APPROVE" });
-      expect((await again.json()).creditNotes).toEqual([{ id: before.id, creditNo: "407960", signable: true }]);
-      const after = await noteRow();
-      expect(after.collections.map((l) => l.collectionId)).toEqual([collection.id]);
-      expect(JSON.stringify(after.issues)).not.toContain("COLLECTION_REJECTED");
-    });
-
     it("the signed receipt's flag reaches the list, the trip card and the archive", async () => {
       const { trip, collection } = await collectedCR(f.a, "RV-9", "384321");
       await db().collection.update({
@@ -6754,84 +6939,6 @@ suite("cross-ADMIN isolation", () => {
       expect(archived?.signedIncludesSource).toBe(true);
     });
 
-    it("a note naming its collection links that one, not the invoice's other return, and never another scope's", async () => {
-      const named = (await collectedCR(f.a, "23328", "639568")).collection;
-      const sibling = (await collectedCR(f.a, "23329", "639568")).collection;
-      const theirs = (await collectedCR(f.b, "23328", "639568")).collection;
-      const { ingestCreditNote } = await import("@/lib/credit-intake");
-      const { creditNotePdf } = await import("./helpers/credit-note-fixture");
-      const read = async (creditNo: string, reference: string) => {
-        await ingestCreditNote(
-          f.a.tenantId,
-          { itemId: `item-${creditNo}`, filename: `CR-${creditNo}.pdf`, subfolder: "Originals", lastModified: new Date().toISOString() },
-          await creditNotePdf({ creditNo, invoiceNo: null, reference })
-        );
-        return db().creditNote.findFirstOrThrow({ where: { sourceItemId: `item-${creditNo}` }, include: { collections: true } });
-      };
-
-      const found = await read("408001", "RFC INV 639568 CRC-23328");
-      expect(found).toMatchObject({ invoiceNo: "639568", invoiceNoNormalized: "639568", collectionRef: "CRC-23328" });
-      expect(found.collections.map((l) => l.collectionId)).toEqual([named.id]);
-      expect(await db().creditNoteCollection.count({ where: { collectionId: { in: [sibling.id, theirs.id] } } })).toBe(0);
-
-      // A number Signex does not hold: the invoice still leads to its returns, and the office is told.
-      const unknown = await read("408002", "RFC INV 639568 CRC-99999");
-      expect(unknown.collections.map((l) => l.collectionId).sort()).toEqual([named.id, sibling.id].sort());
-      expect(unknown.status).toBe("NEEDS_REVIEW");
-      expect(JSON.stringify(unknown.issues)).toContain("COLLECTION_REF_UNKNOWN");
-
-      const elsewhere = await read("408003", "RFC INV 111222 CRC-23328");
-      expect(elsewhere.status).toBe("NEEDS_REVIEW");
-      expect(JSON.stringify(elsewhere.issues)).toContain("COLLECTION_REF_OTHER_INVOICE");
-
-      // A decision reaches the note that names that very number, never one
-      // whose number merely ends the same way (CRC-23328 is not collection 3328).
-      const lookalike = (await collectedCR(f.a, "3328", "639991")).collection;
-      useSession(adminSession(f.a));
-      expect((await (await review(lookalike.id, { decision: "APPROVE" })).json()).creditNotes).toEqual([]);
-      const reached = (await (await review(named.id, { decision: "APPROVE" })).json()).creditNotes;
-      expect(reached.map((n: { creditNo: string }) => n.creditNo).sort()).toEqual(expect.arrayContaining(["408001", "408003"]));
-    });
-
-    it("a credit note is not ready to sign until its collection is approved, and is the moment it is", async () => {
-      const { collection } = await collectedCR(f.a, "RV-6", "384300");
-      await db().collectionLine.create({
-        data: {
-          tenantId: f.a.tenantId,
-          collectionId: collection.id,
-          lineNo: 1,
-          itemCode: "618ABG",
-          description: "BATT BM-618B41LB1 41AH 360CCA",
-          qtyListed: 1,
-          qtyCollected: 1,
-        },
-      });
-      const { ingestCreditNote } = await import("@/lib/credit-intake");
-      const { creditNotePdf } = await import("./helpers/credit-note-fixture");
-      await ingestCreditNote(
-        f.a.tenantId,
-        { itemId: "item-rv6", filename: "CR-407951.pdf", subfolder: "Originals", lastModified: new Date().toISOString() },
-        await creditNotePdf({ creditNo: "407951", invoiceNo: "384300" })
-      );
-      const note = await db().creditNote.findFirstOrThrow({ where: { sourceItemId: "item-rv6" } });
-      expect(note.status).toBe("NEEDS_REVIEW");
-      expect(JSON.stringify(note.issues)).toContain("COLLECTION_NOT_APPROVED");
-
-      // No reason signs past it.
-      const { signCreditNote } = await import("@/lib/credit-signoff");
-      const signature = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
-      const input = { signedByName: "Thabo Mokoena", signatureImage: signature, acknowledgement: "Approved verbally by the dispatcher" };
-      expect((await signCreditNote(f.a.tenantId, note.id, input, { name: "Admin", userId: f.a.admin.id })).outcome).toBe("invalid");
-      expect((await db().creditNote.findUniqueOrThrow({ where: { id: note.id } })).status).toBe("NEEDS_REVIEW");
-
-      // Approving the collection makes the note ready to sign at once.
-      useSession(adminSession(f.a));
-      expect((await review(collection.id, { decision: "APPROVE" })).status).toBe(200);
-      const ready = await db().creditNote.findUniqueOrThrow({ where: { id: note.id } });
-      expect(ready.status).toBe("RECEIVED");
-      expect(JSON.stringify(ready.issues)).not.toContain("COLLECTION_NOT_APPROVED");
-      expect((await signCreditNote(f.a.tenantId, note.id, input, { name: "Admin", userId: f.a.admin.id })).outcome).toBe("signed");
-    });
   });
   // ── The invoice chain ────────────────────────────────────────────────
   describe("the invoice chain", () => {
@@ -6929,6 +7036,93 @@ suite("cross-ADMIN isolation", () => {
 
       useSession(driverSession(f.a));
       expect((await GET(req("/api/exceptions"))).status).toBe(403);
+    });
+
+    it("a credit return is credited by a signed note on its invoice — the caller's own note only", async () => {
+      const { saveTripSheet } = await import("@/lib/trip-data");
+      const trip = await saveTripSheet(f.a.tenantId, {
+        driverId: f.a.driver.id,
+        driverName: f.a.driver.name,
+        regNo: "REG-EX",
+        uploadedBy: f.a.admin.id,
+        sourceFilename: "exceptions-uncredited.csv",
+        stops: [
+          {
+            stopNumber: 1,
+            invoiceNumber: "",
+            customerName: "EXCEPTION MOTORS",
+            address: "",
+            nop: 0,
+            status: "PENDING",
+            collections: [{ id: "preview-id", collectionNo: "EX-OLD", type: "CREDIT_RETURN", originalInvoiceNo: "888002", status: "PENDING", expectedQty: 1 }],
+          },
+        ],
+      });
+      await db().collection.updateMany({
+        where: { tripSheetId: trip.id },
+        data: { status: "COLLECTED", collectedAt: new Date(Date.now() - 30 * 86_400_000), driverId: f.a.driver.id },
+      });
+      const signedNote = (tenantId: string, itemId: string) =>
+        db().creditNote.create({
+          data: {
+            tenantId,
+            creditNo: "488002",
+            creditNoNormalized: "488002",
+            invoiceNo: "888002",
+            invoiceNoNormalized: "888002",
+            status: "SIGNED",
+            signedAt: new Date(),
+            sourceItemId: itemId,
+            sourceFilename: "CR-488002.pdf",
+            sourceFolder: "Signed",
+          },
+        });
+
+      const { GET } = await import("@/app/api/exceptions/route");
+      const uncredited = async () => {
+        const body = await (await GET(req("/api/exceptions"))).json();
+        return body.lists.find((l: { key: string }) => l.key === "uncredited").rows.map((r: { number: string }) => r.number);
+      };
+      useSession(adminSession(f.a));
+
+      // Another scope's signed note on the same number credits nothing here.
+      await signedNote(f.b.tenantId, "ex-note-b");
+      expect(await uncredited()).toContain("EX-OLD");
+      await signedNote(f.a.tenantId, "ex-note-a");
+      expect(await uncredited()).not.toContain("EX-OLD");
+
+      // A second return on the same invoice, back after that note was signed,
+      // is still waiting for a credit.
+      const second = await saveTripSheet(f.a.tenantId, {
+        driverId: f.a.driver.id,
+        driverName: f.a.driver.name,
+        regNo: "REG-EX",
+        uploadedBy: f.a.admin.id,
+        sourceFilename: "exceptions-uncredited-2.csv",
+        stops: [
+          {
+            stopNumber: 1,
+            invoiceNumber: "",
+            customerName: "EXCEPTION MOTORS",
+            address: "",
+            nop: 0,
+            status: "PENDING",
+            collections: [{ id: "preview-id", collectionNo: "EX-LATER", type: "CREDIT_RETURN", originalInvoiceNo: "888002", status: "PENDING", expectedQty: 1 }],
+          },
+        ],
+      });
+      // Came back 10 days ago, after the cutoff; the note was signed before it.
+      await db().creditNote.updateMany({
+        where: { tenantId: f.a.tenantId, sourceItemId: "ex-note-a" },
+        data: { signedAt: new Date(Date.now() - 20 * 86_400_000) },
+      });
+      await db().collection.updateMany({
+        where: { tripSheetId: second.id },
+        data: { status: "COLLECTED", collectedAt: new Date(Date.now() - 10 * 86_400_000), driverId: f.a.driver.id },
+      });
+      const after = await uncredited();
+      expect(after).toContain("EX-LATER");
+      expect(after).not.toContain("EX-OLD");
     });
   });
   // ── The audit log ───────────────────────────────────────────────────
@@ -7934,6 +8128,81 @@ suite("cross-ADMIN isolation", () => {
       const theirs = await db().creditNote.findFirstOrThrow({ where: { tenantId: f.b.tenantId, creditNo: "990001" } });
       expect(JSON.stringify(body)).not.toContain(theirs.id);
       await db().creditNote.deleteMany({ where: { creditNo: { in: ["990001", "990002"] } } });
+    });
+
+    it("credits: invoices credited but not in Signex are this scope's own, live, and grouped per invoice", async () => {
+      const note = (fx: typeof f.a, no: string, invoiceNo: string, status: "RECEIVED" | "SIGNED" | "REJECTED" = "RECEIVED") =>
+        db().creditNote.create({
+          data: {
+            tenantId: fx.tenantId,
+            creditNo: no,
+            creditNoNormalized: no,
+            creditNoClaim: status === "REJECTED" ? null : no,
+            invoiceNo,
+            invoiceNoNormalized: invoiceNo.replace(/\D/g, ""),
+            creditDate: new Date("2024-06-0" + no.slice(-1) + "T00:00:00Z"),
+            deliverToName: "Missing Co",
+            status,
+            sourceItemId: `missing-${fx.tenantId}-${no}`,
+            sourceFilename: `CR-${no}.pdf`,
+            sourceFolder: "Originals",
+          },
+        });
+      const { GET } = await import("@/app/api/credit-notes/route");
+      useSession(adminSession(f.a));
+      // The tab's count is the whole scope's; earlier tests leave notes in it.
+      const before = (await (await GET(req("/api/credit-notes?view=page"))).json()).missingInvoices;
+
+      // 770101: credited twice (one note signed), on record nowhere in A.
+      await note(f.a, "880001", "IV-770101");
+      await note(f.a, "880002", "770101", "SIGNED");
+      // 770102: on record in B only — another scope's invoice never counts.
+      await note(f.a, "880003", "770102");
+      await db().invoice.create({ data: { tenantId: f.b.tenantId, invoiceNo: "770102", invoiceNoNormalized: "770102", pdfFilename: "770102.pdf" } });
+      // 770103: only a stub in A (a collection named it, no PDF) — still missing.
+      await note(f.a, "880004", "770103");
+      await db().invoice.create({ data: { tenantId: f.a.tenantId, invoiceNo: "770103", invoiceNoNormalized: "770103", isStub: true } });
+      // 770104: on record in A — not missing.
+      await note(f.a, "880005", "770104");
+      await db().invoice.create({ data: { tenantId: f.a.tenantId, invoiceNo: "770104", invoiceNoNormalized: "770104", pdfFilename: "770104.pdf" } });
+      // 770105: only a rejected note — credits nothing.
+      await note(f.a, "880006", "770105", "REJECTED");
+      // B's own note for 770101 is B's business.
+      await note(f.b, "880001", "770101");
+
+      const range = "from=2024-06-01&to=2024-06-30&tzOffset=-120";
+      const all = await (await GET(req(`/api/credit-notes?view=page&${range}`))).json();
+      const flagged = (body: { creditNotes: { creditNo: string; invoiceMissing: boolean }[] }) =>
+        body.creditNotes.filter((n) => n.invoiceMissing).map((n) => n.creditNo).sort();
+      expect(flagged(all)).toEqual(["880001", "880002", "880003", "880004"]);
+      expect(all.missingInvoices).toEqual({ notes: before.notes + 4, invoices: before.invoices + 3 });
+      expect(all.missingInvoiceList).toBeUndefined();
+
+      const tab = await (await GET(req(`/api/credit-notes?view=page&status=INVOICE_MISSING&${range}`))).json();
+      expect(tab.total).toBe(4);
+      expect(tab.missingInvoiceTotal).toBe(3);
+      const first = tab.missingInvoiceList.find((m: { invoiceNoNormalized: string }) => m.invoiceNoNormalized === "770101");
+      expect(first.notes.map((n: { creditNo: string }) => n.creditNo)).toEqual(["880001", "880002"]);
+      expect(first.invoiceNo).toBe("IV-770101");
+
+      const csv = await (await GET(req(`/api/credit-notes?view=page&status=INVOICE_MISSING&format=csv&group=invoice&${range}`))).text();
+      expect(csv.split("\n")[0]).toContain("Invoice No");
+      expect(csv).toContain("880001 880002");
+      expect(csv).not.toContain("770104");
+
+      const theirs = await db().creditNote.findFirstOrThrow({ where: { tenantId: f.b.tenantId, creditNo: "880001" } });
+      expect(JSON.stringify(tab)).not.toContain(theirs.id);
+
+      // Bringing the invoice in clears it on the next read, no re-check needed.
+      await db().invoice.update({
+        where: { tenantId_invoiceNoNormalized: { tenantId: f.a.tenantId, invoiceNoNormalized: "770103" } },
+        data: { isStub: false, pdfFilename: "770103.pdf" },
+      });
+      const after = await (await GET(req(`/api/credit-notes?view=page&${range}`))).json();
+      expect(flagged(after)).toEqual(["880001", "880002", "880003"]);
+
+      await db().creditNote.deleteMany({ where: { creditNo: { startsWith: "88000" } } });
+      await db().invoice.deleteMany({ where: { invoiceNoNormalized: { in: ["770102", "770103", "770104"] } } });
     });
 
     it("collections: says when a ceiling cut the read short", async () => {
@@ -9625,11 +9894,13 @@ suite("cross-ADMIN isolation", () => {
           expect((await readInvoiceBookings(f.b.tenantId, ["8852"])).get("8852")).toEqual([]);
 
           // A DATA collection is never given an office sheet.
-          const { PUT: sheet } = await import("@/app/api/collections/[id]/sheet/route");
+          const { POST: sheet } = await import("@/app/api/collections/[id]/sheet/route");
           useSession(adminSession(f.a));
-          const reread = await sheet(req(`/api/collections/${cr.id}/sheet`, { method: "PUT", body: { action: "reread" } }), params({ id: cr.id }));
-          expect(reread.status).toBe(409);
-          expect((await reread.json()).code).toBe("DATA_COLLECTION");
+          const form = new FormData();
+          form.append("file", pdfFile("sheet.pdf"));
+          const attach = await sheet(formReq(`/api/collections/${cr.id}/sheet`, form), params({ id: cr.id }));
+          expect(attach.status).toBe(409);
+          expect((await attach.json()).code).toBe("DATA_COLLECTION");
         } finally {
           if (tripId) {
             await db().collection.deleteMany({ where: { tripSheetId: tripId } });

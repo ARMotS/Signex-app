@@ -72,8 +72,6 @@ export const GET = withAuth(async (
       collectedQty: c.collectedQty,
       hasVariance: c.hasVariance,
       exceptionReason: c.exceptionReason,
-      creditReview: c.creditReview,
-      creditReviewReason: c.creditReviewReason,
       live: !!c.tripSheetId,
       signedFilePath: c.signedFilePath,
       sourceFilePath: c.sourceFilePath,
@@ -91,10 +89,12 @@ export const GET = withAuth(async (
       signedAt: iso(n.signedAt),
       signedByName: n.signedByName,
       signedFilename: n.signedFilename,
-      collectionIds: n.collections.map((l) => l.collectionId),
-      allocations: n.allocations.map((a) => ({ collectionId: a.collectionId, collectionNo: a.collectionNo, itemCode: a.itemCode, qty: Number(a.qty) })),
+      // Pages on the previous bundle read these; a note is linked to its
+      // invoice only now.
+      collectionIds: [],
+      allocations: [],
     })),
-    balance: chain.balance,
+    balance: [],
   });
 });
 

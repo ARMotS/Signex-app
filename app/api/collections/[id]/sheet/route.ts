@@ -2,26 +2,20 @@ import { NextRequest, NextResponse } from "next/server";
 import { getScope, requireOffice } from "@/lib/tenant";
 import { withAuth } from "@/lib/api-handler";
 import { logAudit } from "@/lib/audit";
-import {
-  resolveCollectionSource,
-  saveCollectionDocument,
-  sanitizeCollectionFilename,
-} from "@/lib/collections";
+import { saveCollectionDocument, sanitizeCollectionFilename } from "@/lib/collections";
 import { looksLikePdf, MAX_INVOICE_UPLOAD_BYTES } from "@/lib/invoices";
-import { loadCollectionSheet, type SheetLoadResult } from "@/lib/collection-sheet-sync";
 
 /**
  * The office's collection sheet for one collection.
  *
  *   POST (multipart: file, overwrite?) — "Attach collection sheet": store the
- *        PDF in Collections/Pending under the collection number, then read it.
- *   PUT  { action: "reread" }  — read the recorded sheet again.
- *   PUT  { action: "approve" } — the office has checked a NEEDS_REVIEW sheet.
+ *        PDF in Collections/Pending under the collection number, so the
+ *        driver can view it at the door. It is not read into lines: the
+ *        office checks its sheets by hand.
  *
- * ADMIN only: the sheet decides what a driver is sent to bring back. A
- * collection id from another scope is 404 through the scoped client; a closed
- * one (outcome recorded, or trip archived) is 409 — what was collected against
- * its lines is settled.
+ * ADMIN only: the sheet is what a driver is sent to bring back. A collection
+ * id from another scope is 404 through the scoped client; a closed one
+ * (signed, or trip archived) is 409.
  */
 
 async function loadOpen(ctx: Awaited<ReturnType<typeof getScope>>, id: string) {
@@ -32,7 +26,6 @@ async function loadOpen(ctx: Awaited<ReturnType<typeof getScope>>, id: string) {
       collectionNo: true,
       status: true,
       tripSheetId: true,
-      sheetStatus: true,
       sourceFilePath: true,
       collectionSource: true,
     },
@@ -62,20 +55,6 @@ async function loadOpen(ctx: Awaited<ReturnType<typeof getScope>>, id: string) {
   return { collection };
 }
 
-function respond(result: SheetLoadResult) {
-  switch (result.outcome) {
-    case "read":
-      return NextResponse.json({ success: true, ...result });
-    case "not_found":
-      return NextResponse.json({ error: "Collection not found" }, { status: 404 });
-    case "closed":
-      return NextResponse.json({ error: "This collection is closed; its sheet can no longer be changed." }, { status: 409 });
-    case "missing":
-      return NextResponse.json({ error: "No collection sheet is on file for this collection yet." }, { status: 404 });
-    case "error":
-      return NextResponse.json({ error: `The sheet could not be read: ${result.error}` }, { status: 422 });
-  }
-}
 
 export const POST = withAuth(async (
   request: NextRequest,
@@ -126,50 +105,16 @@ export const POST = withAuth(async (
     data: { sourceFilePath: filename, sourceFileId: saved.fileId ?? null },
   });
 
-  return respond(await loadCollectionSheet(ctx.tenantId, id, { by: ctx.name }));
+  await logAudit({
+    action: "UPLOAD",
+    entity: "collection",
+    entityId: id,
+    userName: ctx.name,
+    details: `Collection sheet ${filename} attached to ${open.collection.collectionNo}`,
+    metadata: { filename },
+    tenantId: ctx.tenantId,
+  });
+
+  return NextResponse.json({ success: true, filename });
 });
 
-export const PUT = withAuth(async (
-  request: NextRequest,
-  { params }: { params: Promise<{ id: string }> }
-) => {
-  const ctx = await getScope();
-  requireOffice(ctx);
-  const { id } = await params;
-
-  const open = await loadOpen(ctx, id);
-  if (open.error) return open.error;
-
-  const body = await request.json().catch(() => ({}));
-
-  if (body.action === "reread") {
-    // A collection still marked "No sheet" may have none recorded yet: look
-    // it up in the folder first, as the automatic re-check would.
-    if (!open.collection.sourceFilePath) {
-      await resolveCollectionSource(ctx.tenantId, open.collection);
-    }
-    return respond(await loadCollectionSheet(ctx.tenantId, id, { by: ctx.name }));
-  }
-
-  if (body.action === "approve") {
-    if (open.collection.sheetStatus !== "NEEDS_REVIEW") {
-      return NextResponse.json({ error: "Only a sheet that needs review can be approved" }, { status: 409 });
-    }
-    // The issues stay on the row: approving says "checked", not "nothing was wrong".
-    await ctx.db.collection.updateMany({
-      where: { id, sheetStatus: "NEEDS_REVIEW", status: "PENDING" },
-      data: { sheetStatus: "READY", sheetReviewedBy: ctx.name, sheetReviewedAt: new Date() },
-    });
-    await logAudit({
-      action: "STATUS_CHANGE",
-      entity: "collection",
-      entityId: id,
-      userName: ctx.name,
-      details: `Collection sheet for ${open.collection.collectionNo} approved after review`,
-      tenantId: ctx.tenantId,
-    });
-    return NextResponse.json({ success: true, status: "READY" });
-  }
-
-  return NextResponse.json({ error: 'action must be "reread" or "approve"' }, { status: 400 });
-});

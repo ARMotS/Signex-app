@@ -8,20 +8,22 @@
  *
  * Collections outlive their trips (detached at completion), so every list
  * below covers live AND closed-out collections without reading the archive.
+ *
+ * A credit note is linked to the invoice it credits, never to a collection, so
+ * "credited" is decided by invoice: a credit return counts as credited once a
+ * signed note names its invoice.
  */
 
 import { scopedPrisma } from "./db-scoped";
+import { returnCredited } from "./invoice-chain";
 import { readUncreditedAlertDays } from "./config";
 
 export type ExceptionKey =
   | "uncredited"
-  | "awaiting_approval"
   | "note_no_collection"
-  | "note_unmatched_or_manual"
+  | "note_unknown_invoice"
   | "stub_invoice"
-  | "credit_variance"
   | "not_as_listed"
-  | "sheet_problem"
   | "failed_collection"
   | "notes_to_sign";
 
@@ -73,35 +75,23 @@ export async function loadExceptions(
     status: true,
     originalInvoiceNo: true,
     invoiceId: true,
+    invoiceNoNormalized: true,
     customerName: true,
     collectedAt: true,
     createdAt: true,
     hasVariance: true,
     exceptionReason: true,
     failReason: true,
-    sheetStatus: true,
     tripSheetId: true,
-    creditReview: true,
     stop: { select: { customerName: true } },
   } as const;
 
   const [collections, notes, stubInvoices] = await Promise.all([
     db.collection.findMany({
       where: {
-        OR: [
-          { status: { in: ["COLLECTED", "PARTIAL", "NOT_AVAILABLE"] } },
-          { hasVariance: true },
-          { status: "PENDING", tripSheetId: { not: null }, sheetStatus: { in: ["MISSING", "NEEDS_REVIEW"] } },
-        ],
+        OR: [{ status: { in: ["COLLECTED", "PARTIAL", "NOT_AVAILABLE"] } }, { hasVariance: true }],
       },
-      select: {
-        ...collectionSelect,
-        lines: { select: { id: true, qtyCollected: true, type: true } },
-        creditNoteLinks: {
-          where: { source: { in: ["AUTO", "MANUAL"] } },
-          select: { creditNote: { select: { status: true } } },
-        },
-      },
+      select: collectionSelect,
       orderBy: { createdAt: "desc" },
       take: 2000,
     }),
@@ -112,13 +102,13 @@ export async function loadExceptions(
         creditNo: true,
         invoiceNo: true,
         invoiceId: true,
+        invoiceNoNormalized: true,
         status: true,
         deliverToName: true,
         billToName: true,
         creditDate: true,
         createdAt: true,
         issues: true,
-        collections: { select: { source: true } },
       },
       orderBy: { createdAt: "desc" },
       take: 2000,
@@ -126,17 +116,35 @@ export async function loadExceptions(
     db.invoice.findMany({ where: { isStub: true }, select: { id: true } }),
   ]);
 
-  // What signed credit notes paid for, per collection line — one query.
-  const lineIds = collections.flatMap((c) => c.lines.map((l) => l.id));
-  const allocations = lineIds.length
-    ? await db.creditNoteAllocation.findMany({
-        where: { collectionLineId: { in: lineIds }, creditNote: { status: "SIGNED" } },
-        select: { collectionLineId: true, qty: true },
-      })
-    : [];
-  const creditedByLine = new Map<string, number>();
-  for (const a of allocations) {
-    creditedByLine.set(a.collectionLineId, (creditedByLine.get(a.collectionLineId) ?? 0) + Number(a.qty));
+  // Invoices a signed credit note names, by registry row and by number — for
+  // these collections only, read apart from `notes` (capped at the newest
+  // 2000): an older signed note must still count as having credited.
+  const crIds = [...new Set(collections.map((c) => c.invoiceId).filter((id): id is string => !!id))];
+  const crKeys = [...new Set(collections.map((c) => c.invoiceNoNormalized).filter((k): k is string => !!k))];
+  const signedNotes =
+    crIds.length || crKeys.length
+      ? await db.creditNote.findMany({
+          where: {
+            status: "SIGNED",
+            OR: [
+              ...(crIds.length ? [{ invoiceId: { in: crIds } }] : []),
+              ...(crKeys.length ? [{ invoiceNoNormalized: { in: crKeys } }] : []),
+            ],
+          },
+          select: { invoiceId: true, invoiceNoNormalized: true, signedAt: true },
+        })
+      : [];
+  // The latest signing on each invoice, by registry row and by number.
+  const latestById = new Map<string, Date>();
+  const latestByKey = new Map<string, Date>();
+  const later = (map: Map<string, Date>, k: string | null, at: Date | null) => {
+    if (!k || !at) return;
+    const was = map.get(k);
+    if (!was || at > was) map.set(k, at);
+  };
+  for (const n of signedNotes) {
+    later(latestById, n.invoiceId, n.signedAt);
+    later(latestByKey, n.invoiceNoNormalized, n.signedAt);
   }
   const stubIds = new Set(stubInvoices.map((i) => i.id));
 
@@ -158,11 +166,14 @@ export async function loadExceptions(
   });
   const isCR = (c: C) => c.type === "CREDIT_RETURN" && !!c.originalInvoiceNo;
   const came = (c: C) => c.status === "COLLECTED" || c.status === "PARTIAL";
-  const signedNote = (c: C) => c.creditNoteLinks.some((l) => l.creditNote.status === "SIGNED");
-  const collectedItems = (c: C) =>
-    c.lines.filter((l) => l.type === "CREDIT_RETURN").reduce((n, l) => n + (l.qtyCollected ?? 0), 0);
-  const creditedItems = (c: C) =>
-    c.lines.filter((l) => l.type === "CREDIT_RETURN").reduce((n, l) => n + (creditedByLine.get(l.id) ?? 0), 0);
+  // Covered by a note signed after it came back (returnCredited): a second
+  // return on an invoice credited before it is still waiting.
+  const credited = (c: C) => {
+    const a = c.invoiceId ? latestById.get(c.invoiceId) : undefined;
+    const b = c.invoiceNoNormalized ? latestByKey.get(c.invoiceNoNormalized) : undefined;
+    const last = a && b ? (a > b ? a : b) : (a ?? b ?? null);
+    return returnCredited(c.collectedAt, last);
+  };
   const scoped = collections.filter((c) => inRange(c.collectedAt ?? c.createdAt));
 
   type N = (typeof notes)[number];
@@ -178,7 +189,7 @@ export async function loadExceptions(
     status: n.status,
   });
   const scopedNotes = notes.filter((n) => inRange(n.creditDate ?? n.createdAt));
-  const linked = (n: N) => n.collections.some((l) => l.source === "AUTO" || l.source === "MANUAL");
+  const codesOf = (n: N) => new Set(((n.issues as unknown as { code: string }[] | null) ?? []).map((i) => i.code));
 
   const list = (key: ExceptionKey, title: string, description: string, rows: ExceptionRow[]): ExceptionList => ({
     key,
@@ -194,38 +205,24 @@ export async function loadExceptions(
     list(
       "uncredited",
       `Collected, not credited after ${uncreditedDays} days`,
-      "Credit returns that came back and were approved (or not yet decided), with no signed credit note.",
+      "Credit returns that came back, with no signed credit note against their invoice.",
       scoped
-        .filter((c) => isCR(c) && came(c) && c.creditReview !== "REJECTED" && !signedNote(c) && c.collectedAt && c.collectedAt < cutoff)
+        .filter((c) => isCR(c) && came(c) && !credited(c) && c.collectedAt && c.collectedAt < cutoff)
         .map((c) => collectionRow(c, `${days(c.collectedAt)} days since collection`))
-    ),
-    list(
-      "awaiting_approval",
-      "Credit returns awaiting approval",
-      "Came back; accounts makes the credit note only once each is approved.",
-      scoped
-        .filter((c) => isCR(c) && came(c) && !c.creditReview)
-        .map((c) =>
-          collectionRow(
-            c,
-            "Approve or reject it on the Collections tab",
-            `/collections?status=AWAITING_APPROVAL&q=${encodeURIComponent(c.collectionNo)}`
-          )
-        )
     ),
     list(
       "note_no_collection",
       "Credit notes with no collection",
-      "Nothing that came back is linked to these credit notes.",
-      scopedNotes.filter((n) => !linked(n)).map((n) => noteRow(n, n.status === "SIGNED" ? "Signed with no collection" : "No collection linked"))
+      "No credit return has been recorded against the invoice these notes credit.",
+      scopedNotes
+        .filter((n) => codesOf(n).has("NO_COLLECTION"))
+        .map((n) => noteRow(n, n.status === "SIGNED" ? "Signed with no collection on the invoice" : "No collection on the invoice"))
     ),
     list(
-      "note_unmatched_or_manual",
-      "Credit notes: invoice not found, or collection linked by hand",
-      "For audit — the automatic match did not decide these.",
-      scopedNotes
-        .filter((n) => !n.invoiceId || n.collections.some((l) => l.source === "MANUAL"))
-        .map((n) => noteRow(n, !n.invoiceId ? "Invoice not on record" : "Collection linked by hand"))
+      "note_unknown_invoice",
+      "Credit notes: invoice not on record",
+      "The invoice these notes credit is not in Signex's invoice register.",
+      scopedNotes.filter((n) => !n.invoiceId).map((n) => noteRow(n, n.invoiceNo ? `Invoice ${n.invoiceNo} not on record` : "Invoice number not read"))
     ),
     list(
       "stub_invoice",
@@ -234,26 +231,10 @@ export async function loadExceptions(
       scoped.filter((c) => c.invoiceId && stubIds.has(c.invoiceId)).map((c) => collectionRow(c, "Invoice PDF never received"))
     ),
     list(
-      "credit_variance",
-      "Credited ≠ collected",
-      "Signed credit notes paid for a different quantity than came back.",
-      scoped
-        .filter((c) => isCR(c) && came(c) && c.lines.length > 0 && signedNote(c) && creditedItems(c) !== collectedItems(c))
-        .map((c) => collectionRow(c, `Collected ${collectedItems(c)} · credited ${creditedItems(c)}`))
-    ),
-    list(
       "not_as_listed",
       "Collections not as listed",
-      "The driver recorded something different from the office's sheet.",
+      "The driver recorded something different from the lines booked in Signex.",
       scoped.filter((c) => c.hasVariance).map((c) => collectionRow(c, c.exceptionReason ?? "Not as listed"))
-    ),
-    list(
-      "sheet_problem",
-      "Collection sheets missing or needing review",
-      "On runs still out; the driver collects against what the sheet says.",
-      scoped
-        .filter((c) => c.status === "PENDING" && !!c.tripSheetId && (c.sheetStatus === "MISSING" || c.sheetStatus === "NEEDS_REVIEW"))
-        .map((c) => collectionRow(c, c.sheetStatus === "MISSING" ? "No sheet found" : "Sheet needs review"))
     ),
     list(
       "failed_collection",
@@ -267,18 +248,7 @@ export async function loadExceptions(
       "Read and checked; waiting for the dispatcher's sign-off.",
       scopedNotes
         .filter((n) => n.status === "RECEIVED" || n.status === "NEEDS_REVIEW")
-        .map((n) => {
-          // Not ready to sign until the collection it pays for is approved.
-          const codes = new Set(((n.issues as unknown as { code: string }[] | null) ?? []).map((i) => i.code));
-          const detail = codes.has("COLLECTION_REJECTED")
-            ? "Collection rejected for credit — reject the note"
-            : codes.has("COLLECTION_NOT_APPROVED")
-            ? "Waiting for the collection to be approved"
-            : n.status === "NEEDS_REVIEW"
-            ? "Needs review before signing"
-            : "Ready to sign";
-          return noteRow(n, detail);
-        })
+        .map((n) => noteRow(n, n.status === "NEEDS_REVIEW" ? "Needs review before signing" : "Ready to sign"))
     ),
   ];
 

@@ -5,7 +5,8 @@ import { signCreditNote } from "@/lib/credit-signoff";
 
 /**
  * POST /api/credit-notes/[id]/sign
- * Body: { signedByName, signatureImage (PNG data URL), acknowledgement? }
+ * Body: { signedByName, signatureImage (PNG data URL), acknowledgement?,
+ *         shownWarnings? (the invoice warnings the screen listed) }
  *
  * The dispatcher signs the note off under their own office login — that is
  * the authority; there is no second approver and no permission flag (the
@@ -28,7 +29,12 @@ export const POST = withAuth(async (
   const result = await signCreditNote(
     ctx.tenantId,
     id,
-    { signedByName: body.signedByName, signatureImage: body.signatureImage, acknowledgement: body.acknowledgement },
+    {
+      signedByName: body.signedByName,
+      signatureImage: body.signatureImage,
+      acknowledgement: body.acknowledgement,
+      shownWarnings: body.shownWarnings,
+    },
     { name: ctx.name, userId: ctx.userId }
   );
 
@@ -39,6 +45,15 @@ export const POST = withAuth(async (
       return NextResponse.json({ error: "This credit note has already been signed or rejected." }, { status: 409 });
     case "invalid":
       return NextResponse.json({ error: result.error, issues: result.issues }, { status: 400 });
+    case "warnings_changed":
+      return NextResponse.json(
+        {
+          code: "WARNINGS_CHANGED",
+          error: "What is known about the invoice has changed since this page loaded. Check the warnings and sign again.",
+          issues: result.issues,
+        },
+        { status: 409 }
+      );
     default:
       return NextResponse.json({ success: true, ...result });
   }

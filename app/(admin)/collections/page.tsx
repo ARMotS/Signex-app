@@ -4,22 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import Link from "next/link";
 import { DocChip, StatusBadge, collectionKind, collectionTone } from "@/components/ui/Chips";
-import {
-  CREDIT_CHARGE_LABEL,
-  awaitingCreditReview,
-  creditReviewRequired,
-  officeSheetDiscarded,
-  type CreditCharge,
-  type ReasonLine,
-} from "@/lib/collection-confirm";
-import CreditReviewControl, {
-  ButtonSpinner,
-  ChargeBoxes,
-  CreditBadge,
-  RejectCreditDialog,
-  submitCreditDecision,
-  type DecisionNote,
-} from "@/components/admin/CreditReviewControl";
+import { officeSheetDiscarded, type ReasonLine } from "@/lib/collection-confirm";
 import RecordFilterBar, { Highlight, type FilterBarConfig } from "@/components/admin/RecordFilterBar";
 import CollectionSheetUpload from "@/components/admin/CollectionSheetUpload";
 import { usePagedRecords, useRecordFilters } from "@/hooks/useRecordFilters";
@@ -66,18 +51,10 @@ interface CollectionRecord {
   /** Items on the office's sheet / items back — null when no sheet was read. */
   itemsListed?: number | null;
   itemsCollected?: number | null;
-  /** The office's decision on a CR that came back; null when none (yet). */
-  creditReview?: "APPROVED" | "REJECTED" | null;
-  creditReviewReason?: string | null;
-  creditReviewedBy?: string | null;
-  /** The sheet's handling-charge box ticked with the decision. */
-  creditCharge?: CreditCharge | null;
   /** Sheet lines with something to explain: the office's reason, what differed. */
   reasonLines?: ReasonLine[];
   /** Other collections on the same invoice — a credit could be doubled. */
   othersOnInvoice?: number;
-  /** The Collection row behind it (archived entries too) — what an approval acts on. */
-  rowId?: string | null;
   /** The invoice registry row it is credited against — its chain page. */
   invoiceId?: string | null;
   tripSheetId: string;
@@ -93,10 +70,8 @@ interface Counts {
   creditReturns: number;
   uplifts: number;
   exceptions: number;
-  /** Across the whole scope — a to-do count, not the filtered view. */
-  awaitingApproval?: number;
   /** What the other filters let through, whichever tab is open. */
-  tabs?: { all: number; active: number; completed: number; awaiting: number; approved: number; rejected: number };
+  tabs?: { all: number; active: number; completed: number };
   itemsCollected?: number;
   receiptNotEmailed?: number;
 }
@@ -125,13 +100,8 @@ const SUBTYPE_LABEL: Record<string, string> = {
 
 /** What each tab can be narrowed to, as Trip Sheets' tabs have their own filters. Tags are the route's accessors. */
 const TAB_STATUSES = {
-  active: [
-    { value: "PENDING", label: "Pending" },
-    { value: "AWAITING_APPROVAL", label: "Awaiting approval" },
-  ],
+  active: [{ value: "PENDING", label: "Pending" }],
   completed: [
-    { value: "CREDIT_APPROVED", label: "Approved for credit" },
-    { value: "CREDIT_REJECTED", label: "Rejected for credit" },
     { value: "COLLECTED", label: "Collected" },
     { value: "PARTIAL", label: "Partial" },
     { value: "NOT_AVAILABLE", label: "Not available" },
@@ -140,7 +110,7 @@ const TAB_STATUSES = {
 };
 
 /** Tailwind must see the whole class, so the columns live in one place. */
-const COLUMNS = "xl:grid-cols-[1.25rem_9rem_minmax(0,1.1fr)_4.5rem_minmax(0,1.4fr)_10.5rem_6rem]";
+const COLUMNS = "xl:grid-cols-[9rem_minmax(0,1.1fr)_4.5rem_minmax(0,1.4fr)_10.5rem_6rem]";
 
 /** Lines of reason on the row; the rest are one click away in the details. */
 const REASONS_SHOWN = 3;
@@ -371,14 +341,6 @@ export default function CollectionsPage() {
   const [sendingId, setSendingId] = useState<string | null>(null);
   const [sendNote, setSendNote] = useState<{ id: string; text: string; ok: boolean } | null>(null);
   const [openKey, setOpenKey] = useState<string | null>(null);
-  const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [bulkCharge, setBulkCharge] = useState<CreditCharge | null>(null);
-  const [bulkProgress, setBulkProgress] = useState<{ at: number; of: number } | null>(null);
-  const bulkBusy = bulkProgress !== null;
-  const [bulkDeciding, setBulkDeciding] = useState<"APPROVE" | "REJECT" | null>(null);
-  const [decisionMessage, setDecisionMessage] = useState<(DecisionNote & { ok: boolean }) | null>(null);
-  const [bulkRejecting, setBulkRejecting] = useState(false);
-  const [bulkReason, setBulkReason] = useState("");
   const [folderKey, setFolderKey] = useState(0);
   const [removing, setRemoving] = useState<CollectionRecord | null>(null);
   const [removeReason, setRemoveReason] = useState("");
@@ -413,7 +375,6 @@ export default function CollectionsPage() {
 
   // Each tab has its own statuses, so one chosen on the other tab goes with it.
   const pickTab = (next: "active" | "completed", status: string[] = []) => {
-    setSelected(new Set());
     setFilters({ ...filters, tab: next, status });
   };
 
@@ -449,57 +410,6 @@ export default function CollectionsPage() {
     setRemoveError(null);
     setRemoveReason("");
     setRemoving(r);
-  };
-
-  const selectable = records.filter((r) => r.rowId && awaitingCreditReview(r));
-  const chosen = selectable.filter((r) => selected.has(r.rowId!));
-  const allChosen = selectable.length > 0 && chosen.length === selectable.length;
-  const toggle = (id: string) =>
-    setSelected((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-
-  // One at a time through the same route as a single decision, so each keeps
-  // its own conditional update and audit entry; one failing stops none of the rest.
-  const decideChosen = async (decision: "APPROVE" | "REJECT") => {
-    setBulkDeciding(decision);
-    setDecisionMessage(null);
-    const failures: string[] = [];
-    let done = 0;
-    const signable = new Set<string>();
-    for (const [i, r] of chosen.entries()) {
-      setBulkProgress({ at: i + 1, of: chosen.length });
-      const result = await submitCreditDecision(r.rowId!, decision, bulkReason, bulkCharge);
-      if (!result.ok) {
-        failures.push(`${r.collectionNo}: ${result.error}`);
-        continue;
-      }
-      done += 1;
-      for (const n of result.creditNotes) if (n.signable) signable.add(n.id);
-    }
-    setBulkProgress(null);
-    setBulkDeciding(null);
-    setBulkRejecting(false);
-    setBulkReason("");
-    setBulkCharge(null);
-    setSelected(new Set());
-    const verb = decision === "APPROVE" ? "Approved" : "Rejected";
-    const ready = decision === "APPROVE" && signable.size > 0 ? ` ${signable.size} credit note${signable.size === 1 ? "" : "s"} can now be signed.` : "";
-    setDecisionMessage(
-      failures.length
-        ? { ok: false, text: `${verb} ${done}.${ready} Not done: ${failures.join("; ")}` }
-        : { ok: true, text: `${verb} ${done} for credit.${ready}` }
-    );
-    list.reload();
-  };
-
-  // One decision has gone through: say what it did, and move the row.
-  const afterDecision = (note: DecisionNote) => {
-    setDecisionMessage({ ok: true, ...note });
-    list.reload();
   };
 
   // The manual send — for a receipt that did not go out on its own, or another
@@ -538,13 +448,8 @@ export default function CollectionsPage() {
 
   const summary = counts
     ? [
-        {
-          label: "Credits awaiting approval",
-          value: counts.awaitingApproval ?? 0,
-          tone: "text-[color:var(--tone-amber-fg)]",
-          onClick: () => pickTab("active", ["AWAITING_APPROVAL"]),
-        },
-        { label: "Approved", value: counts.tabs?.approved ?? 0, tone: "text-[color:var(--tone-green-fg)]", onClick: () => pickTab("completed", ["CREDIT_APPROVED"]) },
+        { label: "Still to collect", value: counts.tabs?.active ?? 0, tone: "text-[color:var(--tone-amber-fg)]", onClick: () => pickTab("active") },
+        { label: "Completed", value: counts.tabs?.completed ?? 0, tone: "text-[color:var(--tone-green-fg)]", onClick: () => pickTab("completed") },
         { label: "Items collected", value: counts.itemsCollected ?? 0, tone: "text-ink-black" },
         { label: "Receipt not emailed", value: counts.receiptNotEmailed ?? 0, tone: "text-[color:var(--tone-amber-fg)]" },
       ]
@@ -611,47 +516,6 @@ export default function CollectionsPage() {
           exportHref={list.csvHref}
         />
 
-      {/* ── Several at once ─────────────────────────────────── */}
-      {chosen.length > 0 && (
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-2 bg-ink-black text-white">
-          <span className="text-xs font-medium">{chosen.length} selected</span>
-          <ChargeBoxes value={bulkCharge} onChange={setBulkCharge} disabled={bulkBusy} />
-          <button type="button" onClick={() => decideChosen("APPROVE")} disabled={bulkBusy} aria-busy={bulkDeciding === "APPROVE"} className={`act act-primary ${bulkDeciding === "APPROVE" ? "!opacity-100" : ""}`}>
-            {bulkDeciding === "APPROVE" && <ButtonSpinner />}
-            {bulkDeciding === "APPROVE" && bulkProgress ? `Approving ${bulkProgress.at} of ${bulkProgress.of}…` : "Approve credits"}
-          </button>
-          <button type="button" onClick={() => setBulkRejecting(true)} disabled={bulkBusy} className="act !text-ink-black">
-            Reject…
-          </button>
-          <button type="button" onClick={() => setSelected(new Set())} disabled={bulkBusy} className="ml-auto text-xs text-white/70 hover:text-white">
-            Clear
-          </button>
-        </div>
-      )}
-      {decisionMessage && (
-        <p role="status" className={`animate-fade-in px-4 py-2 border-b border-ink-border text-xs font-mono ${decisionMessage.ok ? "text-ink-green" : "text-ink-red"}`}>
-          {decisionMessage.text}
-          {decisionMessage.creditNoteId && (
-            <Link href={`/credits?note=${decisionMessage.creditNoteId}`} className="ml-2 underline text-ink-black">
-              Open credit note
-            </Link>
-          )}
-        </p>
-      )}
-      {bulkRejecting && (
-        <RejectCreditDialog
-          title={`Reject ${chosen.length} collection${chosen.length === 1 ? "" : "s"} for credit`}
-          reason={bulkReason}
-          onReason={setBulkReason}
-          charge={bulkCharge}
-          onCharge={setBulkCharge}
-          busy={bulkBusy}
-          error={null}
-          onCancel={() => setBulkRejecting(false)}
-          onConfirm={() => decideChosen("REJECT")}
-        />
-      )}
-
       {/* ── Table ───────────────────────────────────────────── */}
       {list.loading && records.length === 0 ? (
         <div className="p-12 text-center">
@@ -676,17 +540,6 @@ export default function CollectionsPage() {
           {/* Columns where they fit beside the sidebar; stacked below that, so a
               square monitor never scrolls the page sideways. */}
           <div className={`hidden xl:grid ${COLUMNS} gap-3 items-center px-4 py-2 text-[11px] font-mono text-ink-muted uppercase tracking-wide bg-ink-surface/50 border-b border-ink-border`}>
-            <div>
-              {selectable.length > 0 && (
-                <input
-                  type="checkbox"
-                  aria-label="Select all awaiting approval on this page"
-                  checked={allChosen}
-                  onChange={() => setSelected(allChosen ? new Set() : new Set(selectable.map((r) => r.rowId!)))}
-                  className="w-3.5 h-3.5 rounded border-ink-border accent-[#00C07F]"
-                />
-              )}
-            </div>
             <div>Collection</div>
             <div>Customer</div>
             <div>Items</div>
@@ -707,10 +560,7 @@ export default function CollectionsPage() {
                   key={recordKey(r)}
                   r={r}
                   query={filters.q}
-                  checked={!!r.rowId && selected.has(r.rowId)}
-                  onToggle={toggle}
                   onOpen={() => setOpenKey(recordKey(r))}
-                  onChanged={afterDecision}
                   onDelete={() => askRemove(r)}
                 />
               ))}
@@ -767,7 +617,6 @@ export default function CollectionsPage() {
         <CollectionDetail
           r={opened}
           onClose={() => setOpenKey(null)}
-          onChanged={afterDecision}
           onDelete={() => askRemove(opened)}
           onSend={sendReceipt}
           sending={sendingId === opened.id}
@@ -802,7 +651,7 @@ function itemsText(r: CollectionRecord): string | null {
 /**
  * The Reason, most useful first: what happened at the door, the lines that
  * differed (with what the office typed for them), the other lines' typed reasons
- * (once when they all say the same), and why it was rejected. So nobody has to
+ * (once when they all say the same). So nobody has to
  * open the signed receipt to find out.
  */
 function reasonEntries(r: CollectionRecord): { text: string; tone: "plain" | "amber" | "red" }[] {
@@ -818,9 +667,6 @@ function reasonEntries(r: CollectionRecord): { text: string; tone: "plain" | "am
   const same = typed.length > 0 && typed.every((l) => l.sheetReason === typed[0].sheetReason);
   if (same) out.push({ text: typed[0].sheetReason!, tone: "plain" });
   else for (const l of typed) out.push({ text: `${l.item}: ${l.sheetReason}`, tone: "plain" });
-  if (r.creditReview === "REJECTED" && r.creditReviewReason) {
-    out.push({ text: `Rejected: ${r.creditReviewReason}`, tone: "red" });
-  }
   return out;
 }
 
@@ -829,41 +675,23 @@ const TONE_CLASS = { plain: "text-ink-black", amber: "text-[color:var(--tone-amb
 function CollectionRow({
   r,
   query,
-  checked,
-  onToggle,
   onOpen,
-  onChanged,
   onDelete,
 }: {
   r: CollectionRecord;
   query: string;
-  checked: boolean;
-  onToggle: (rowId: string) => void;
   onOpen: () => void;
-  onChanged: (note: DecisionNote) => void;
   onDelete: () => void;
 }) {
-  const awaiting = !!r.rowId && awaitingCreditReview(r);
   const reasons = reasonEntries(r);
   const items = itemsText(r);
   const others = r.othersOnInvoice ?? 0;
 
   return (
     <div className="px-4 py-3 border-b border-ink-border last:border-0 hover:bg-ink-surface/30 transition-colors">
-      <div className={`grid grid-cols-[1.25rem_minmax(0,1fr)] sm:grid-cols-[1.25rem_minmax(0,1fr)_auto] gap-x-3 gap-y-1.5 ${COLUMNS} xl:gap-y-2 xl:items-start`}>
-        <div className="row-span-6 sm:row-span-4 xl:row-span-1 pt-1">
-          {awaiting && (
-            <input
-              type="checkbox"
-              aria-label={`Select collection ${r.collectionNo}`}
-              checked={checked}
-              onChange={() => onToggle(r.rowId!)}
-              className="w-3.5 h-3.5 rounded border-ink-border accent-[#00C07F]"
-            />
-          )}
-        </div>
+      <div className={`grid grid-cols-[minmax(0,1fr)] sm:grid-cols-[minmax(0,1fr)_auto] gap-x-3 gap-y-1.5 ${COLUMNS} xl:gap-y-2 xl:items-start`}>
 
-        <div className="min-w-0 sm:col-start-2 sm:row-start-1 xl:col-start-auto xl:row-start-auto">
+        <div className="min-w-0 sm:col-start-1 sm:row-start-1 xl:col-start-auto xl:row-start-auto">
           <div className="flex items-center gap-1.5 flex-wrap">
             <button type="button" onClick={onOpen} aria-label={`Open collection ${r.collectionNo}`}>
               <DocChip kind={collectionKind(r)} number={r.collectionNo} tone={collectionTone(r.status)} />
@@ -885,7 +713,7 @@ function CollectionRow({
           {r.upliftSubtype && <p className="text-[11px] text-ink-muted mt-1">{SUBTYPE_LABEL[r.upliftSubtype] ?? r.upliftSubtype}</p>}
         </div>
 
-        <button type="button" onClick={onOpen} className="min-w-0 text-left group sm:col-start-2 sm:row-start-2 xl:col-start-auto xl:row-start-auto">
+        <button type="button" onClick={onOpen} className="min-w-0 text-left group sm:col-start-1 sm:row-start-2 xl:col-start-auto xl:row-start-auto">
           <span className="block text-[13px] text-ink-black group-hover:underline"><Highlight text={r.customerName} query={query} /></span>
           <span className="block text-[11px] font-mono text-ink-muted">
             {r.driverName ?? "No driver"}
@@ -898,12 +726,12 @@ function CollectionRow({
           </span>
         </button>
 
-        <div className={`text-[13px] font-mono text-ink-black min-w-0 sm:col-start-2 sm:row-start-3 xl:col-start-auto xl:row-start-auto ${items || r.hasVariance ? "" : "hidden xl:block"}`}>
+        <div className={`text-[13px] font-mono text-ink-black min-w-0 sm:col-start-1 sm:row-start-3 xl:col-start-auto xl:row-start-auto ${items || r.hasVariance ? "" : "hidden xl:block"}`}>
           {items ? <span><span className="xl:hidden text-[11px] text-ink-muted">Items </span>{items}</span> : <span className="hidden xl:inline text-ink-muted">—</span>}
           {r.hasVariance && <span className="inline xl:block ml-2 xl:ml-0 text-[11px] text-[color:var(--tone-amber-fg)]">not as listed</span>}
         </div>
 
-        <div className={`min-w-0 text-[12px] leading-snug sm:col-start-2 sm:col-span-2 sm:row-start-4 xl:col-start-auto xl:col-span-1 xl:row-start-auto ${reasons.length ? "" : "hidden xl:block"}`}>
+        <div className={`min-w-0 text-[12px] leading-snug sm:col-start-1 sm:col-span-2 sm:row-start-4 xl:col-start-auto xl:col-span-1 xl:row-start-auto ${reasons.length ? "" : "hidden xl:block"}`}>
           {reasons.length === 0 ? (
             <span className="hidden xl:inline text-ink-muted">—</span>
           ) : (
@@ -923,21 +751,13 @@ function CollectionRow({
           )}
         </div>
 
-        <div className="min-w-0 flex flex-col items-start gap-1 sm:col-start-3 sm:row-start-1 sm:items-end xl:col-start-auto xl:row-start-auto xl:items-start">
-          {creditReviewRequired(r) ? (
-            <CreditBadge review={r.creditReview} reason={r.creditReviewReason} by={r.creditReviewedBy} />
-          ) : (
-            <StatusBadge tone={collectionTone(r.status)} dot>
-              {STATUS_LABEL[r.status] ?? r.status}
-            </StatusBadge>
-          )}
-          {creditReviewRequired(r) && r.status === "PARTIAL" && (
-            <StatusBadge tone={collectionTone(r.status)}>{STATUS_LABEL[r.status]}</StatusBadge>
-          )}
-          {r.creditCharge && <span className="text-[11px] text-ink-muted">{CREDIT_CHARGE_LABEL[r.creditCharge]}</span>}
+        <div className="min-w-0 flex flex-col items-start gap-1 sm:col-start-2 sm:row-start-1 sm:items-end xl:col-start-auto xl:row-start-auto xl:items-start">
+          <StatusBadge tone={collectionTone(r.status)} dot>
+            {STATUS_LABEL[r.status] ?? r.status}
+          </StatusBadge>
         </div>
 
-        <div className="flex flex-wrap gap-1.5 sm:col-start-3 sm:row-start-2 sm:row-span-2 sm:justify-end sm:items-start xl:col-start-auto xl:row-start-auto xl:row-span-1">
+        <div className="flex flex-wrap gap-1.5 sm:col-start-2 sm:row-start-2 sm:row-span-2 sm:justify-end sm:items-start xl:col-start-auto xl:row-start-auto xl:row-span-1">
           <button type="button" onClick={onOpen} className="act" aria-label={`Details of collection ${r.collectionNo}`}>
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
               <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
@@ -952,36 +772,14 @@ function CollectionRow({
           )}
         </div>
       </div>
-
-      {/* The office's decision on a credit return that came back — made here,
-          before or after its trip closes. Accounts makes the credit note once
-          it is approved. */}
-      {awaiting && (
-        <div className="mt-2 flex items-center gap-x-3 gap-y-2 flex-wrap rounded-md bg-ink-surface/60 px-2 py-1.5">
-          <span className="text-[11px] font-mono text-ink-muted">Credit</span>
-          <CreditReviewControl
-            hideBadge
-            collection={{
-              id: r.rowId!,
-              collectionNo: r.collectionNo,
-              creditReview: r.creditReview ?? null,
-              creditReviewReason: r.creditReviewReason ?? null,
-              creditReviewedBy: r.creditReviewedBy ?? null,
-              creditCharge: r.creditCharge ?? null,
-            }}
-            onChanged={onChanged}
-          />
-        </div>
-      )}
     </div>
   );
 }
 
-/** One collection: why, the chain, its documents, the receipt and the decision. */
+/** One collection: why, the chain, its documents and the receipt. */
 function CollectionDetail({
   r,
   onClose,
-  onChanged,
   onDelete,
   onSend,
   sending,
@@ -989,7 +787,6 @@ function CollectionDetail({
 }: {
   r: CollectionRecord;
   onClose: () => void;
-  onChanged: (note: DecisionNote) => void;
   onDelete: () => void;
   onSend: (id: string) => void;
   sending: boolean;
@@ -1007,7 +804,6 @@ function CollectionDetail({
   const reasonLines = r.reasonLines ?? [];
   const others = r.othersOnInvoice ?? 0;
   const items = itemsText(r);
-  const reviewable = creditReviewRequired(r);
   const heading = "text-[11px] font-mono text-ink-muted uppercase tracking-wide mb-2";
 
   // On the page body: a transformed ancestor would pin it to the card instead.
@@ -1035,7 +831,7 @@ function CollectionDetail({
 
         {others > 0 && r.originalInvoiceNo && (
           <p className="rounded border border-[color:var(--tone-amber-fg)]/25 bg-ink-amber-dim px-3 py-2 text-xs text-[color:var(--tone-amber-fg)]">
-            {others === 1 ? "Another collection is" : `${others} other collections are`} logged against INV {r.originalInvoiceNo}. Check before approving so the credit isn&apos;t doubled.
+            {others === 1 ? "Another collection is" : `${others} other collections are`} logged against INV {r.originalInvoiceNo}.
           </p>
         )}
 
@@ -1054,10 +850,7 @@ function CollectionDetail({
               ))}
             </ul>
           ) : (
-            !r.exceptionReason && <p className="text-xs text-ink-muted">No reason on the sheet, and nothing differed.</p>
-          )}
-          {r.creditReview === "REJECTED" && r.creditReviewReason && (
-            <p className="text-sm text-[color:var(--tone-red-fg)] mt-2 break-words">Rejected: {r.creditReviewReason}</p>
+            !r.exceptionReason && <p className="text-xs text-ink-muted">No reason recorded.</p>
           )}
         </section>
 
@@ -1082,15 +875,6 @@ function CollectionDetail({
                   : ""}
               </p>
             </li>
-            {reviewable && (
-              <li>
-                <CreditBadge review={r.creditReview} reason={r.creditReviewReason} by={r.creditReviewedBy} />
-                <p className="text-xs text-ink-muted mt-1">
-                  {r.creditReviewedBy ? `By ${r.creditReviewedBy}` : "Accounts makes the credit note once this is approved"}
-                  {r.creditCharge ? ` · ${CREDIT_CHARGE_LABEL[r.creditCharge]}` : ""}
-                </p>
-              </li>
-            )}
           </ol>
         </section>
 
@@ -1166,26 +950,6 @@ function CollectionDetail({
           </section>
         )}
 
-        {/* A decision with no row to act on (very old archive). */}
-        {reviewable && r.rowId && (
-          <section>
-            <h3 className={heading}>Credit decision</h3>
-            <div className="flex items-center gap-2 flex-wrap">
-              <CreditReviewControl
-                hideBadge
-                collection={{
-                  id: r.rowId,
-                  collectionNo: r.collectionNo,
-                  creditReview: r.creditReview ?? null,
-                  creditReviewReason: r.creditReviewReason ?? null,
-                  creditReviewedBy: r.creditReviewedBy ?? null,
-                  creditCharge: r.creditCharge ?? null,
-                }}
-                onChanged={onChanged}
-              />
-            </div>
-          </section>
-        )}
 
         {canDelete(r) && (
           <section>

@@ -14,7 +14,7 @@
  * Resolved at send time, so an address added later is the one used. The
  * customer's name is taken, strongest first, from the invoice the note
  * credits (the trip sheet's CUSTOMER, which is what contacts are named
- * after), the collections it pays for, then the names printed on the note
+ * after), then the names printed on the note
  * and the invoice PDF — "Deliver to" before "Invoice to", because on a cash
  * sale "Invoice to" is the cash account. Each is matched to a contact by
  * exact company name (companyKey: case and punctuation ignored, never fuzzy —
@@ -137,19 +137,35 @@ export async function sendCreditNoteEmail(
         signedFilename: true,
         emailStatus: true,
         emailRecipient: true,
+        invoiceId: true,
+        invoiceNoNormalized: true,
         invoice: { select: { customerName: true, deliverToName: true, billToName: true } },
-        collections: {
-          where: { source: { in: ["AUTO", "MANUAL"] } },
-          select: { collection: { select: { collectionNo: true, customerName: true } } },
-        },
       },
     });
     if (!note) return { outcome: "not_found" };
     if (note.status !== "SIGNED" || !note.signedAt || !note.signedFileId || !note.creditNo) return { outcome: "not_ready" };
 
+    // The customer the credit returns against this invoice were collected
+    // from (the trip sheet's CUSTOMER) — a lookup for an address, not a link:
+    // it is what reaches the customer when the invoice row names nobody.
+    const returns =
+      note.invoiceId || note.invoiceNoNormalized
+        ? await db.collection.findMany({
+            where: {
+              type: "CREDIT_RETURN",
+              OR: [
+                ...(note.invoiceId ? [{ invoiceId: note.invoiceId }] : []),
+                ...(note.invoiceNoNormalized ? [{ invoiceNoNormalized: note.invoiceNoNormalized }] : []),
+              ],
+            },
+            select: { customerName: true, stop: { select: { customerName: true } } },
+            orderBy: { createdAt: "desc" },
+            take: 10,
+          })
+        : [];
     const names = recipientNames({
       invoiceCustomer: note.invoice?.customerName,
-      collectionCustomers: note.collections.map((l) => l.collection.customerName),
+      collectionCustomers: returns.map((c) => c.stop?.customerName ?? c.customerName),
       noteDeliverTo: note.deliverToName,
       invoiceDeliverTo: note.invoice?.deliverToName,
       noteBillTo: note.billToName,
@@ -202,11 +218,9 @@ export async function sendCreditNoteEmail(
       return { outcome: "failed", recipient: recipient.email, error };
     }
     const attach = pdf.length <= MAX_ATTACHMENT_BYTES;
-    const collectionNos = note.collections.length
-      ? note.collections.map((l) => l.collection.collectionNo)
-      : note.collectionRef
-        ? [note.collectionRef]
-        : [];
+    // A note is linked to its invoice only; a collection is named when the
+    // note itself prints one.
+    const collectionNos = note.collectionRef ? [note.collectionRef] : [];
 
     const result = await sendCreditNoteSigned({
       customerEmail: recipient.email,

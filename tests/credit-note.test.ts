@@ -2,16 +2,14 @@ import { describe, it, expect } from "vitest";
 import { extractPageItems } from "@/lib/invoice-header";
 import {
   assessCreditNote,
-  signBlocker,
   checkCreditFigures,
-  matchCreditLines,
   parseAmount,
   readCreditNoteFromPages,
   readReferences,
-  type CollectedLine,
   type CreditContext,
   type ParsedCreditNote,
 } from "@/lib/credit-note";
+import { CHAIN_WARNING_CODES, isChainWarning, issuesNeedingReason } from "@/lib/credit-warnings";
 import { creditNotePdf, CR_407712_LINES, type CreditFixtureLine } from "./helpers/credit-note-fixture";
 
 const read = async (pdf: Buffer) => readCreditNoteFromPages(await extractPageItems(pdf, 10));
@@ -271,134 +269,82 @@ describe("checkCreditFigures", () => {
   });
 });
 
-// ─── Matching ────────────────────────────────────────────────────────────
-
-const collected = (over: Partial<CollectedLine> = {}): CollectedLine => ({
-  id: "cl-1",
-  collectionId: "c-1",
-  collectionNo: "1797",
-  itemCode: "618ABG",
-  shortName: "BATTERY",
-  description: "BATT BM-618B41LB1 41AH 360CCA",
-  qtyCollected: 1,
-  type: "CREDIT_RETURN",
-  ...over,
-});
-
-const creditLine = (over: Partial<{ lineNo: number; productCode: string | null; shortName: string | null; description: string; qty: number }> = {}) => ({
-  lineNo: 1,
-  productCode: "618ABG",
-  shortName: "BATTERY",
-  description: "BATT BM-618B41LB1 41AH 360CCA",
-  qty: 1,
-  ...over,
-});
-
-describe("matchCreditLines", () => {
-  it("matches by product code", () => {
-    const [m] = matchCreditLines([creditLine()], [collected()]);
-    expect(m).toMatchObject({ status: "MATCHED", uncoveredQty: 0, allocations: [{ collectionLineId: "cl-1", collectionNo: "1797", qty: 1 }] });
-  });
-
-  it("falls back to the description when the codes differ", () => {
-    const [m] = matchCreditLines([creditLine({ productCode: "X-1" })], [collected({ itemCode: "OTHER" })]);
-    expect(m.status).toBe("MATCHED");
-  });
-
-  it("credits more than came back → OVER; something never collected → NOT_COLLECTED", () => {
-    const [over, none] = matchCreditLines(
-      [creditLine({ qty: 3 }), creditLine({ lineNo: 2, productCode: "RELAY", description: "12V 5PIN RELAY" })],
-      [collected({ qtyCollected: 2 })]
-    );
-    expect(over).toMatchObject({ status: "OVER", uncoveredQty: 1 });
-    expect(none).toMatchObject({ status: "NOT_COLLECTED", allocations: [] });
-  });
-
-  it("never credits one return twice: already credited elsewhere, or by an earlier line", () => {
-    expect(matchCreditLines([creditLine()], [collected()], new Map([["cl-1", 1]]))[0].status).toBe("OVER");
-    const [first, second] = matchCreditLines([creditLine(), creditLine({ lineNo: 2 })], [collected()]);
-    expect(first.status).toBe("MATCHED");
-    expect(second.status).toBe("OVER");
-  });
-
-  it("spreads one credit line over the same item on two collections", () => {
-    const [m] = matchCreditLines(
-      [creditLine({ qty: 3 })],
-      [collected({ qtyCollected: 1 }), collected({ id: "cl-2", collectionId: "c-2", collectionNo: "1800", qtyCollected: 2 })]
-    );
-    expect(m.status).toBe("MATCHED");
-    expect(m.allocations.map((a) => [a.collectionNo, a.qty])).toEqual([["1797", 1], ["1800", 2]]);
-  });
-
-  it("never credits an uplift", () => {
-    expect(matchCreditLines([creditLine()], [collected({ type: "NON_CREDIT_UPLIFT" })])[0].status).toBe("NOT_COLLECTED");
-  });
-});
-
-// ─── Assessment ──────────────────────────────────────────────────────────
+// ─── Assessment: by invoice only ────────────────────────────────────────
 
 const context = (over: Partial<CreditContext> = {}): CreditContext => ({
   vatRate: 0.15,
   invoice: { invoiceNo: "384281", customerName: "HELDERBERG MOTOR SPARES" },
-  collections: [{ id: "c-1", collectionNo: "1797", hasLines: true }],
-  pendingCollectionNos: [],
-  collectedLines: [collected()],
-  alreadyCredited: new Map(),
+  delivery: { signed: true, onRun: null },
+  collections: [{ collectionNo: "1797", status: "COLLECTED" }],
   ...over,
 });
 
 describe("assessCreditNote", () => {
-  it("a note matching what came back is RECEIVED with nothing to look at", () => {
-    const result = assessCreditNote(parsed(), context(), "TEXT");
-    expect(result).toMatchObject({ status: "RECEIVED", issues: [] });
-    expect(result.matches[0].status).toBe("MATCHED");
+  it("a note against a delivered invoice with a signed collection is RECEIVED with nothing to look at", () => {
+    expect(assessCreditNote(parsed(), context(), "TEXT")).toEqual({ status: "RECEIVED", issues: [] });
   });
 
-  it("an invoice Signex has never seen needs review", () => {
-    const result = assessCreditNote(parsed(), context({ invoice: null, collections: [], collectedLines: [] }), "TEXT");
+  it("an invoice that never had a collection is a warning, never a review", () => {
+    const result = assessCreditNote(parsed(), context({ collections: [] }), "TEXT");
+    expect(result.status).toBe("RECEIVED");
+    expect(codes(result.issues)).toEqual(["NO_COLLECTION"]);
+    expect(result.issues[0].level).toBe("warning");
+  });
+
+  it("an unsigned invoice is a warning — and says which run still holds it", () => {
+    const unsigned = assessCreditNote(parsed(), context({ delivery: { signed: false, onRun: null } }), "TEXT");
+    expect(unsigned.status).toBe("RECEIVED");
+    expect(codes(unsigned.issues)).toEqual(["INVOICE_NOT_SIGNED"]);
+    const onRun = assessCreditNote(parsed(), context({ delivery: { signed: false, onRun: { driverName: "Sam Driver" } } }), "TEXT");
+    expect(codes(onRun.issues)).toEqual(["INVOICE_NOT_SIGNED"]);
+    expect(onRun.issues[0].message).toContain("Sam Driver");
+  });
+
+  it("no delivery warning when the delivery could not be told", () => {
+    expect(assessCreditNote(parsed(), context({ delivery: null }), "TEXT").issues).toEqual([]);
+  });
+
+  it("a collection against the invoice not signed yet is a warning, one per collection", () => {
+    const result = assessCreditNote(
+      parsed(),
+      context({
+        collections: [
+          { collectionNo: "1797", status: "PENDING" },
+          { collectionNo: "1798", status: "REFUSED" },
+          { collectionNo: "1799", status: "PARTIAL" },
+        ],
+      }),
+      "TEXT"
+    );
+    expect(result.status).toBe("RECEIVED");
+    expect(codes(result.issues)).toEqual(["COLLECTION_NOT_SIGNED", "COLLECTION_NOT_SIGNED"]);
+    expect(result.issues.map((i) => i.message).join(" ")).toMatch(/1797.*1798/);
+  });
+
+  it("an invoice not in the registry is a warning; the delivery check is skipped, the collection one is not", () => {
+    const result = assessCreditNote(parsed(), context({ invoice: null, delivery: null, collections: [] }), "TEXT");
+    expect(result.status).toBe("RECEIVED");
+    expect(codes(result.issues)).toEqual(["INVOICE_UNKNOWN", "NO_COLLECTION"]);
+  });
+
+  it("several warnings apply at once, none of them blocking", () => {
+    const result = assessCreditNote(
+      parsed(),
+      context({ delivery: { signed: false, onRun: null }, collections: [{ collectionNo: "1797", status: "PENDING" }] }),
+      "TEXT"
+    );
+    expect(result.status).toBe("RECEIVED");
+    expect(codes(result.issues)).toEqual(["INVOICE_NOT_SIGNED", "COLLECTION_NOT_SIGNED"]);
+  });
+
+  it("an unread invoice number still needs review", () => {
+    const result = assessCreditNote(parsed({ invoiceNo: null }), context(), "TEXT");
     expect(result.status).toBe("NEEDS_REVIEW");
-    expect(codes(result.issues)).toEqual(["INVOICE_UNKNOWN"]);
+    expect(codes(result.issues)).toEqual(["INVOICE_NO_UNREAD"]);
   });
 
-  it("a named collection Signex can find adds nothing to look at", () => {
-    const result = assessCreditNote(parsed({ collectionRef: "CRC-1797" }), context({ collectionRefState: "FOUND" }), "TEXT");
-    expect(result).toMatchObject({ status: "RECEIVED", issues: [] });
-  });
-
-  it("a named collection that is unknown, or against another invoice, needs review", () => {
-    const unknown = assessCreditNote(parsed({ collectionRef: "CRC-9" }), context({ collectionRefState: "UNKNOWN" }), "TEXT");
-    expect(unknown.status).toBe("NEEDS_REVIEW");
-    expect(codes(unknown.issues)).toEqual(["COLLECTION_REF_UNKNOWN"]);
-    const other = assessCreditNote(parsed({ collectionRef: "CRC-9" }), context({ collectionRefState: "OTHER_INVOICE" }), "TEXT");
-    expect(other.status).toBe("NEEDS_REVIEW");
-    expect(codes(other.issues)).toEqual(["COLLECTION_REF_OTHER_INVOICE"]);
-  });
-
-  it("says when the collection has not been collected yet, or there is none", () => {
-    const pending = assessCreditNote(parsed(), context({ collections: [], collectedLines: [], pendingCollectionNos: ["1797"] }), "TEXT");
-    expect(codes(pending.issues)).toEqual(["COLLECTION_PENDING"]);
-    const none = assessCreditNote(parsed(), context({ collections: [], collectedLines: [] }), "TEXT");
-    expect(codes(none.issues)).toEqual(["NO_COLLECTION"]);
-  });
-
-  it("crediting more than came back, or something not collected, needs review", () => {
-    const over = assessCreditNote(parsed(), context({ collectedLines: [collected({ qtyCollected: 0 })] }), "TEXT");
-    expect(codes(over.issues)).toContain("MORE_THAN_COLLECTED");
-    const other = assessCreditNote(parsed(), context({ collectedLines: [collected({ itemCode: "RELAY", shortName: "RELAY", description: "12V RELAY" })] }), "TEXT");
-    expect(codes(other.issues)).toEqual(expect.arrayContaining(["NOT_COLLECTED", "NOT_ALL_CREDITED"]));
-    expect(other.status).toBe("NEEDS_REVIEW");
-  });
-
-  it("a partial credit is a warning, not a review", () => {
-    const result = assessCreditNote(parsed(), context({ collectedLines: [collected({ qtyCollected: 2 })] }), "TEXT");
-    expect(result.status).toBe("RECEIVED");
-    expect(codes(result.issues)).toEqual(["NOT_ALL_CREDITED"]);
-  });
-
-  it("a collection recorded without sheet lines is a warning, and its quantities are not judged", () => {
-    const result = assessCreditNote(parsed(), context({ collections: [{ id: "c-1", collectionNo: "1797", hasLines: false }], collectedLines: [] }), "TEXT");
-    expect(result.status).toBe("RECEIVED");
-    expect(codes(result.issues)).toEqual(["NO_SHEET_LINES"]);
+  it("a printed collection reference no longer decides anything", () => {
+    expect(assessCreditNote(parsed({ collectionRef: "CRC-9" }), context(), "TEXT")).toEqual({ status: "RECEIVED", issues: [] });
   });
 
   it("warns on another customer's name, and on a scan", () => {
@@ -412,36 +358,39 @@ describe("assessCreditNote", () => {
   });
 });
 
+describe("the invoice warnings (lib/credit-warnings.ts)", () => {
+  it("are exactly the four chain warnings", () => {
+    expect([...CHAIN_WARNING_CODES].sort()).toEqual(["COLLECTION_NOT_SIGNED", "INVOICE_NOT_SIGNED", "INVOICE_UNKNOWN", "NO_COLLECTION"]);
+  });
+
+  it("never need a reason to sign; the note's own issues do", () => {
+    const result = assessCreditNote(
+      parsed({ deliverToName: "SOMEONE ELSE", billToName: "SOMEONE ELSE" }),
+      context({ invoice: { invoiceNo: "384281", customerName: "HELDERBERG MOTOR SPARES" }, collections: [] }),
+      "TEXT"
+    );
+    expect(codes(result.issues)).toEqual(["CUSTOMER_MISMATCH", "NO_COLLECTION"]);
+    expect(codes(issuesNeedingReason(result.issues))).toEqual(["CUSTOMER_MISMATCH"]);
+    expect(isChainWarning({ code: "NO_COLLECTION" })).toBe(true);
+    expect(isChainWarning({ code: "TOTAL_MISMATCH" })).toBe(false);
+  });
+});
+
 describe("the fixture", () => {
   it("is the one-line note", () => expect(CR_407712_LINES).toHaveLength(1));
 });
 
-describe("the office's decision on the collection", () => {
-  it("a note against a collection the office rejected needs review, and says why", () => {
-    const result = assessCreditNote(
-      parsed(),
-      context({ collections: [], collectedLines: [], rejectedCollections: [{ collectionNo: "1797", reason: "Goods damaged by the customer" }] }),
-      "TEXT"
-    );
-    expect(result.status).toBe("NEEDS_REVIEW");
-    expect(codes(result.issues)).toEqual(["COLLECTION_REJECTED"]);
-    expect(result.issues[0].message).toContain("Goods damaged by the customer");
-  });
-
-  it("a note is not ready to sign until the collection it pays for is approved", () => {
-    const result = assessCreditNote(parsed(), context({ unapprovedCollectionNos: ["1797"] }), "TEXT");
-    expect(result.status).toBe("NEEDS_REVIEW");
-    expect(codes(result.issues)).toEqual(["COLLECTION_NOT_APPROVED"]);
-    expect(signBlocker(result.issues)?.code).toBe("COLLECTION_NOT_APPROVED");
-  });
-
-  it("a rejected collection blocks signing too; other issues do not", () => {
-    const rejected = assessCreditNote(
-      parsed(),
-      context({ collections: [], collectedLines: [], rejectedCollections: [{ collectionNo: "1797", reason: null }] }),
-      "TEXT"
-    );
-    expect(signBlocker(rejected.issues)?.code).toBe("COLLECTION_REJECTED");
-    expect(signBlocker([{ code: "CUSTOMER_MISMATCH", level: "warning", message: "" }])).toBeNull();
+describe("the warnings the sign screen showed", () => {
+  it("match in any order, repeats counted, the note's own issues ignored", async () => {
+    const { sameChainWarnings } = await import("@/lib/credit-warnings");
+    const now = [
+      { code: "SUBTOTAL_MISMATCH", message: "Lines do not add up" },
+      { code: "INVOICE_NOT_SIGNED", message: "On a live run" },
+      { code: "COLLECTION_NOT_SIGNED", message: "C1 not signed" },
+      { code: "COLLECTION_NOT_SIGNED", message: "C2 not signed" },
+    ];
+    expect(sameChainWarnings(["C2 not signed", "On a live run", "C1 not signed"], now)).toBe(true);
+    expect(sameChainWarnings(["On a live run", "C1 not signed"], now)).toBe(false);
+    expect(sameChainWarnings([], [{ code: "SUBTOTAL_MISMATCH", message: "x" }])).toBe(true);
   });
 });

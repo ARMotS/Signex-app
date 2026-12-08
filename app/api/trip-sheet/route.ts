@@ -13,7 +13,7 @@ import {
 import { saveUploadedFile, markFileImported } from "@/lib/trip-sheet-folder";
 import { getScope, requireOffice } from "@/lib/tenant";
 import { withAuth } from "@/lib/api-handler";
-import { scheduleCollectionSheets } from "@/lib/collection-sheet-sync";
+import { scheduleWaitingSheetLookup } from "@/lib/collection-sheet-lookup";
 import { chooseTemplate, readPrompts, templateRef, templateSnapshot } from "@/lib/sheet-templates";
 
 /**
@@ -182,10 +182,9 @@ export const GET = withAuth(async () => {
 
   const tripSheets = await getAllTripSheets(ctx.tenantId);
   const stats = await getTripStats(ctx.tenantId);
-  // This page polls, so it carries the re-check for collection sheets the
-  // office saves after a trip went out (throttled per collection, after the
-  // response — see lib/collection-sheet-sync.ts).
-  scheduleCollectionSheets(ctx.tenantId);
+  // This page polls, so it notices an office sheet saved after a trip went
+  // out (which file is whose — never read; lib/collection-sheet-lookup.ts).
+  scheduleWaitingSheetLookup(ctx.tenantId);
 
   return NextResponse.json({
     tripSheets,

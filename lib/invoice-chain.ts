@@ -1,17 +1,15 @@
 /**
- * The invoice chain: an invoice, its delivery, the collections credited
- * against it, and the credit notes that paid for them — and one status that
- * says where the chain stands.
+ * The invoice chain: an invoice, its delivery, the collections recorded
+ * against it, and the credit notes that credit it — and one status that says
+ * where the chain stands.
  *
  *   INV · 1007 · 12/08/2026 · Randburg SIM Depot
  *   ├─ Delivered    trip · driver · signed
- *   ├─ Collection   CR · C005 · collected 2 · approved
- *   │   └─ Credit   CN · 5530 · R 1,150.00 · signed
- *   └─ Balance      Collected 2 · Credited 2 · Outstanding 0
+ *   ├─ Collection   CR · C005 · collected
+ *   └─ Credit       CN · 5530 · R 1,150.00 · signed
  *
- * Signex holds invoices as PDFs, not lines, so the balance is per item that
- * came back: collected (from the collection lines), credited (what signed
- * credit notes froze at signing), outstanding. There is no "invoiced" column.
+ * A credit note is linked to its invoice only, never to a collection, so the
+ * chain says whether the invoice has been credited — not item by item.
  *
  * chainStatus is pure — the Invoices tab computes it for a whole page of
  * invoices at once, the chain page for one.
@@ -26,7 +24,6 @@ export type ChainStatus =
   | "DELIVERED"
   | "COLLECTION_PENDING"
   | "AWAITING_CREDIT"
-  | "PARTIALLY_CREDITED"
   | "FULLY_CREDITED"
   | "EXCEPTION";
 
@@ -35,72 +32,67 @@ export const CHAIN_STATUS_LABEL: Record<ChainStatus, string> = {
   DELIVERED: "Delivered",
   COLLECTION_PENDING: "Collection pending",
   AWAITING_CREDIT: "Awaiting credit",
-  PARTIALLY_CREDITED: "Partially credited",
-  FULLY_CREDITED: "Fully credited",
+  FULLY_CREDITED: "Credited",
   EXCEPTION: "Exception",
 };
 
 export interface ChainCollectionFacts {
-  id: string;
   type: string;
   status: string;
-  creditReview: string | null;
-  collectedQty: number | null;
-  lines: { id: string; qtyCollected: number | null; type: string }[];
+  /** When the goods came back. */
+  collectedAt?: Date | null;
 }
 
 export interface ChainFacts {
   delivered: boolean;
   collections: ChainCollectionFacts[];
-  /** Credit notes on this invoice, by status. */
+  /** Credit notes on this invoice (rejected ones left out), by status. */
   creditNoteStatuses: string[];
-  /** Quantity SIGNED credit notes paid for, per collection line id. */
-  creditedByLine: Map<string, number>;
-  /** Collections a signed credit note is linked to (for collections with no lines). */
-  creditedCollectionIds: Set<string>;
+  /** When the latest signed credit note on the invoice was signed. */
+  lastSignedAt?: Date | null;
 }
 
 /**
- * Where the chain stands. In order: an exception (a credit return rejected
- * for credit, a collection that failed at the door, a credit note needing
- * review, or more credited than came back) wins; then a collection still to
- * do; then how much of what came back has been credited; else delivered or not.
+ * Is a return that came back covered by a signed credit note on its invoice?
+ * Notes are not matched to collections (2026-12-07), so time decides: a note
+ * signed after the goods came back credits them; a return that came back
+ * after the latest signed note is still waiting for one. A return with no
+ * time recorded counts as covered by any signed note.
+ */
+export function returnCredited(collectedAt: Date | null | undefined, lastSignedAt: Date | null | undefined): boolean {
+  if (!lastSignedAt) return false;
+  return !collectedAt || collectedAt <= lastSignedAt;
+}
+
+/**
+ * Where the chain stands. In order: an exception (a credit return that
+ * failed at the door, a credit note needing review) wins; then a collection
+ * still to do; then goods back that no signed note covers yet (awaiting
+ * credit); then a signed credit note (credited); else delivered or not.
  */
 export function chainStatus(f: ChainFacts): ChainStatus {
   const crs = f.collections.filter((c) => c.type === "CREDIT_RETURN");
-  const back = crs.filter((c) => (c.status === "COLLECTED" || c.status === "PARTIAL") && c.creditReview !== "REJECTED");
-
-  let collected = 0;
-  let credited = 0;
-  let overCredited = false;
-  for (const c of back) {
-    const lines = c.lines.filter((l) => l.type === "CREDIT_RETURN");
-    if (lines.length === 0) {
-      // No sheet lines: all or nothing, by whether a signed note pays for it.
-      collected += 1;
-      if (f.creditedCollectionIds.has(c.id)) credited += 1;
-      continue;
-    }
-    for (const l of lines) {
-      const got = l.qtyCollected ?? 0;
-      const paid = f.creditedByLine.get(l.id) ?? 0;
-      collected += got;
-      credited += Math.min(paid, got);
-      if (paid > got) overCredited = true;
-    }
-  }
-
   const exception =
-    crs.some((c) => c.creditReview === "REJECTED" || c.status === "NOT_AVAILABLE" || c.status === "REFUSED") ||
-    f.creditNoteStatuses.includes("NEEDS_REVIEW") ||
-    overCredited;
+    crs.some((c) => c.status === "NOT_AVAILABLE" || c.status === "REFUSED") ||
+    f.creditNoteStatuses.includes("NEEDS_REVIEW");
   if (exception) return "EXCEPTION";
   if (crs.some((c) => c.status === "PENDING")) return "COLLECTION_PENDING";
-  if (collected > 0) {
-    if (credited === 0) return "AWAITING_CREDIT";
-    return credited < collected ? "PARTIALLY_CREDITED" : "FULLY_CREDITED";
-  }
+  const signed = f.creditNoteStatuses.includes("SIGNED");
+  // Without a signing time (an older caller), any signed note covers them.
+  const lastSignedAt = signed ? (f.lastSignedAt ?? new Date(8.64e15)) : null;
+  const back = crs.filter((c) => c.status === "COLLECTED" || c.status === "PARTIAL");
+  if (back.some((c) => !returnCredited(c.collectedAt, lastSignedAt))) return "AWAITING_CREDIT";
+  if (signed) return "FULLY_CREDITED";
   return f.delivered ? "DELIVERED" : "NOT_DELIVERED";
+}
+
+/** The latest signing time among these notes, or null. */
+export function latestSignedAt(notes: { status: string; signedAt: Date | null }[]): Date | null {
+  let latest: Date | null = null;
+  for (const n of notes) {
+    if (n.status === "SIGNED" && n.signedAt && (!latest || n.signedAt > latest)) latest = n.signedAt;
+  }
+  return latest;
 }
 
 /** The tint a chain status wears on the Invoices tab. */
@@ -109,7 +101,6 @@ export function chainTone(status: ChainStatus): "idle" | "green" | "amber" | "vi
     case "DELIVERED": return "green";
     case "COLLECTION_PENDING": return "amber";
     case "AWAITING_CREDIT": return "violet";
-    case "PARTIALLY_CREDITED": return "amber";
     case "FULLY_CREDITED": return "blue";
     case "EXCEPTION": return "red";
     default: return "idle";
@@ -141,24 +132,11 @@ export async function chainStatuses(
   const [collections, notes] = await Promise.all([
     db.collection.findMany({
       where: { invoiceId: byInvoice },
-      select: {
-        id: true,
-        invoiceId: true,
-        type: true,
-        status: true,
-        creditReview: true,
-        collectedQty: true,
-        lines: { select: { id: true, qtyCollected: true, type: true } },
-      },
+      select: { invoiceId: true, type: true, status: true, collectedAt: true },
     }),
     db.creditNote.findMany({
       where: { invoiceId: byInvoice, status: { not: "REJECTED" } },
-      select: {
-        invoiceId: true,
-        status: true,
-        allocations: { select: { collectionLineId: true, qty: true } },
-        collections: { where: { source: { in: ["AUTO", "MANUAL"] } }, select: { collectionId: true } },
-      },
+      select: { invoiceId: true, status: true, signedAt: true },
     }),
   ]);
 
@@ -178,23 +156,13 @@ export async function chainStatuses(
   const collectionsBy = group(collections);
 
   for (const id of invoiceIds) {
-    const mine = notesBy.get(id) ?? [];
-    const creditedByLine = new Map<string, number>();
-    const creditedCollectionIds = new Set<string>();
-    for (const n of mine.filter((n) => n.status === "SIGNED")) {
-      for (const a of n.allocations) {
-        creditedByLine.set(a.collectionLineId, (creditedByLine.get(a.collectionLineId) ?? 0) + Number(a.qty));
-      }
-      for (const l of n.collections) creditedCollectionIds.add(l.collectionId);
-    }
     result.set(
       id,
       chainStatus({
         delivered: delivered.get(id) ?? false,
         collections: collectionsBy.get(id) ?? [],
-        creditNoteStatuses: mine.map((n) => n.status),
-        creditedByLine,
-        creditedCollectionIds,
+        creditNoteStatuses: (notesBy.get(id) ?? []).map((n) => n.status),
+        lastSignedAt: latestSignedAt(notesBy.get(id) ?? []),
       })
     );
   }
@@ -202,31 +170,6 @@ export async function chainStatuses(
 }
 
 // ─── One invoice, the whole chain (the invoice page) ─────────────────────
-
-export interface ChainBalanceRow {
-  item: string;
-  description: string;
-  collected: number;
-  credited: number;
-  outstanding: number;
-}
-
-/** Collected, credited and outstanding per item, across this invoice's credit returns. */
-export function chainBalance(
-  lines: { id: string; itemCode: string | null; description: string; qtyCollected: number | null; type: string }[],
-  creditedByLine: Map<string, number>
-): ChainBalanceRow[] {
-  const rows = new Map<string, ChainBalanceRow>();
-  for (const l of lines) {
-    if (l.type !== "CREDIT_RETURN") continue;
-    const key = (l.itemCode ?? l.description).trim().toUpperCase();
-    const row = rows.get(key) ?? { item: l.itemCode ?? "—", description: l.description, collected: 0, credited: 0, outstanding: 0 };
-    row.collected += l.qtyCollected ?? 0;
-    row.credited += creditedByLine.get(l.id) ?? 0;
-    rows.set(key, row);
-  }
-  return [...rows.values()].map((r) => ({ ...r, outstanding: Math.max(0, r.collected - r.credited) }));
-}
 
 /**
  * Everything on one invoice's chain, in this scope only. Null when the
@@ -259,10 +202,6 @@ export async function loadInvoiceChain(tenantId: string, invoiceId: string) {
     }),
     db.creditNote.findMany({
       where: byInvoice,
-      include: {
-        allocations: true,
-        collections: { where: { source: { in: ["AUTO", "MANUAL"] } }, select: { collectionId: true } },
-      },
       orderBy: { createdAt: "asc" },
     }),
   ]);
@@ -296,23 +235,13 @@ export async function loadInvoiceChain(tenantId: string, invoiceId: string) {
       }))
   );
 
-  const creditedByLine = new Map<string, number>();
-  const creditedCollectionIds = new Set<string>();
-  for (const n of notes.filter((n) => n.status === "SIGNED")) {
-    for (const a of n.allocations) {
-      creditedByLine.set(a.collectionLineId, (creditedByLine.get(a.collectionLineId) ?? 0) + Number(a.qty));
-    }
-    for (const l of n.collections) creditedCollectionIds.add(l.collectionId);
-  }
-
   const delivered =
     liveStops.some((s) => s.status === "SIGNED") || archivedStops.some((s) => !!s.signedAt);
   const status = chainStatus({
     delivered,
     collections,
     creditNoteStatuses: notes.filter((n) => n.status !== "REJECTED").map((n) => n.status),
-    creditedByLine,
-    creditedCollectionIds,
+    lastSignedAt: latestSignedAt(notes),
   });
 
   return {
@@ -324,6 +253,5 @@ export async function loadInvoiceChain(tenantId: string, invoiceId: string) {
     },
     collections,
     creditNotes: notes,
-    balance: chainBalance(collections.filter((c) => c.creditReview !== "REJECTED").flatMap((c) => c.lines), creditedByLine),
   };
 }

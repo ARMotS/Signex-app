@@ -7,10 +7,13 @@ import { looksLikePdf, MAX_INVOICE_UPLOAD_BYTES, sanitizeInvoiceFilename } from 
 import { uploadCreditNote } from "@/lib/credit-intake";
 import { scheduleCreditsWork } from "@/lib/credit-signoff";
 import type { CreditIssue } from "@/lib/credit-note";
+import { isChainWarning } from "@/lib/credit-warnings";
 import { readInvoiceNoPattern } from "@/lib/config";
 import { normalizeInvoiceNo } from "@/lib/invoice-number";
 import { parseTzOffset } from "@/lib/day-window";
 import { applyFilter, dateWindowOf, facetsOf, pageOf, parseFilterState, parsePageSize, toCsv, type FilterAccessors } from "@/lib/record-filter";
+import { missingInvoiceSummary } from "@/lib/credit-missing-invoices";
+import { groupMissingInvoices, INVOICE_MISSING } from "@/lib/missing-invoices";
 
 /**
  * The Credits page.
@@ -20,6 +23,9 @@ import { applyFilter, dateWindowOf, facetsOf, pageOf, parseFilterState, parsePag
  *        the folder, after the response and throttled per scope.
  *        ?view=page — the filter bar's shape (lib/record-filter.ts): one
  *        25-row page of the filtered notes, facets, `format=csv` for all.
+ *        `status=INVOICE_MISSING` (a tag, not a status) keeps the notes whose
+ *        invoice Signex has no record of, and adds `missingInvoiceList`: one
+ *        entry per such invoice (`format=csv&group=invoice` for all of them).
  *   POST (multipart: file) — "Upload credit note": stored in Originals/ and
  *        read, exactly as if the accounting software had written it.
  *
@@ -39,6 +45,7 @@ const LIST_SELECT = {
   id: true,
   creditNo: true,
   invoiceNo: true,
+  invoiceNoNormalized: true,
   collectionRef: true,
   creditDate: true,
   deliverToName: true,
@@ -58,20 +65,25 @@ const LIST_SELECT = {
   emailStatus: true,
   emailError: true,
   createdAt: true,
-  collections: {
-    where: { source: { in: ["AUTO", "MANUAL"] } },
-    select: { collection: { select: { collectionNo: true } } },
-  },
 } satisfies Prisma.CreditNoteSelect;
 
-type NoteWithLinks = Prisma.CreditNoteGetPayload<{ select: typeof LIST_SELECT }>;
+type ListedNote = Prisma.CreditNoteGetPayload<{ select: typeof LIST_SELECT }>;
 
-function toRow(n: NoteWithLinks) {
+/**
+ * `missing`: the normalized invoice numbers Signex has no record of
+ * (lib/credit-missing-invoices.ts) — absent on the legacy list, which never
+ * flags a row.
+ */
+function toRow(n: ListedNote, missing?: Set<string>) {
   const issues = (n.issues as unknown as CreditIssue[] | null) ?? [];
   return {
     id: n.id,
     creditNo: n.creditNo,
     invoiceNo: n.invoiceNo,
+    invoiceNoNormalized: n.invoiceNoNormalized,
+    // Credited in the accounting software, never brought into Signex. A
+    // rejected note credits nothing, so it never counts.
+    invoiceMissing: n.status !== "REJECTED" && !!n.invoiceNoNormalized && !!missing?.has(n.invoiceNoNormalized),
     collectionRef: n.collectionRef,
     creditDate: n.creditDate?.toISOString().slice(0, 10) ?? null,
     customerName: n.deliverToName ?? n.billToName,
@@ -80,9 +92,10 @@ function toRow(n: NoteWithLinks) {
     status: n.status,
     reviewCount: issues.filter((i) => i.level === "review").length,
     warningCount: issues.filter((i) => i.level === "warning").length,
-    awaitingApproval: issues.some((i) => i.code === "COLLECTION_NOT_APPROVED"),
-    collectionRejected: issues.some((i) => i.code === "COLLECTION_REJECTED"),
-    collectionNos: n.collections.map((c) => c.collection.collectionNo),
+    // What Signex knows about the invoice — shown on the row, never blocking.
+    chainWarnings: issues.filter(isChainWarning).map((i) => ({ code: i.code, message: i.message })),
+    // A page on the previous bundle reads these; a note links to no collection.
+    collectionNos: [] as string[],
     sourceFilename: n.sourceFilename,
     sourceFolder: n.sourceFolder,
     fileError: n.fileError,
@@ -102,7 +115,11 @@ type Row = ReturnType<typeof toRow>;
 /** Notes read per list request; a date range reaches past it. */
 const NOTE_READ_CAP = 2000;
 
-const CSV_HEADERS = ["Credit No", "Credit date", "Invoice No", "Customer", "Account", "Total", "Status", "Review issues", "Warnings", "Collections", "Signed by", "Signed at", "File"];
+const CSV_HEADERS = ["Credit No", "Credit date", "Invoice No", "Customer", "Account", "Total", "Status", "Review issues", "Warnings", "Invoice warnings", "Signed by", "Signed at", "File", "Invoice in Signex"];
+const MISSING_CSV_HEADERS = ["Invoice No", "Customer", "Credit notes", "Credit note count", "First credited", "Last credited"];
+
+/** Missing invoices shown on the page; the CSV carries every one. */
+const MISSING_LIST_CAP = 100;
 
 export const GET = withAuth(async (request: NextRequest) => {
   const ctx = await getScope();
@@ -117,7 +134,7 @@ export const GET = withAuth(async (request: NextRequest) => {
     // newest 2000. applyFilter still decides each row exactly.
     const { since, until } = dateWindowOf(state);
     const window = since || until ? { ...(since && { gte: since }), ...(until && { lt: until }) } : null;
-    const [notes, pattern, grouped, account] = await Promise.all([
+    const [notes, pattern, grouped, account, missing] = await Promise.all([
       ctx.db.creditNote.findMany({
         ...(window && { where: { OR: [{ creditDate: window }, { creditDate: null, createdAt: window }] } }),
         orderBy: [{ creditDate: { sort: "desc", nulls: "last" } }, { createdAt: "desc" }],
@@ -130,10 +147,11 @@ export const GET = withAuth(async (request: NextRequest) => {
         where: { provider: "onedrive" },
         select: { creditsFolderPath: true, creditsCheckedAt: true, creditsError: true },
       }),
+      missingInvoiceSummary(ctx.tenantId),
     ]);
     if (account?.creditsFolderPath) scheduleCreditsWork(ctx.tenantId);
 
-    const all = notes.map(toRow);
+    const all = notes.map((n) => toRow(n, missing.keys));
     const acc: FilterAccessors<Row> = {
       search: (r) => [
         r.creditNo,
@@ -143,15 +161,43 @@ export const GET = withAuth(async (request: NextRequest) => {
         r.customerName,
         r.accountNo,
         r.sourceFilename,
-        ...r.collectionNos,
       ],
       date: (r) => r.creditDate ?? r.receivedAt,
       status: (r) => r.status,
+      tags: (r) => (r.invoiceMissing ? [INVOICE_MISSING] : []),
       customer: (r) => r.customerName,
       flag: (r) => r.reviewCount + r.warningCount > 0,
       number: (r) => r.creditNo ?? "",
     };
     const rows = applyFilter(all, state, acc, new Date(), parseTzOffset(searchParams.get("tzOffset")));
+    const showMissing = state.status.includes(INVOICE_MISSING);
+    const missingList = showMissing ? groupMissingInvoices(rows.filter((r) => r.invoiceMissing)) : [];
+
+    if (searchParams.get("format") === "csv" && searchParams.get("group") === "invoice") {
+      // One line per invoice the branch has to find and bring in.
+      const list = groupMissingInvoices(rows.filter((r) => r.invoiceMissing));
+      await logAudit({
+        action: "EXPORT",
+        entity: "credit_notes",
+        details: `Missing invoices CSV exported (${list.length} rows)`,
+        metadata: { format: "csv", rows: list.length, list: "missing_invoices" },
+        tenantId: ctx.tenantId,
+      });
+      const csv = toCsv(
+        MISSING_CSV_HEADERS,
+        list.map((m) => [
+          m.invoiceNo, m.customerName,
+          m.notes.map((n) => n.creditNo).filter(Boolean).join(" "), m.notes.length,
+          m.firstCredited, m.lastCredited,
+        ])
+      );
+      return new NextResponse(csv, {
+        headers: {
+          "Content-Type": "text/csv; charset=utf-8",
+          "Content-Disposition": `attachment; filename="signex-missing-invoices-${new Date().toISOString().slice(0, 10)}.csv"`,
+        },
+      });
+    }
 
     if (searchParams.get("format") === "csv") {
       await logAudit({
@@ -166,7 +212,8 @@ export const GET = withAuth(async (request: NextRequest) => {
         rows.map((r) => [
           r.creditNo, r.creditDate, r.invoiceNo, r.customerName, r.accountNo,
           r.total === null ? "" : r.total.toFixed(2), r.status, r.reviewCount, r.warningCount,
-          r.collectionNos.join(" "), r.signedByName, r.signedAt, r.sourceFilename,
+          r.chainWarnings.map((w) => w.message).join(" | "), r.signedByName, r.signedAt, r.sourceFilename,
+          r.invoiceMissing ? "No" : r.invoiceNoNormalized && r.status !== "REJECTED" ? "Yes" : "",
         ])
       );
       return new NextResponse(csv, {
@@ -193,6 +240,12 @@ export const GET = withAuth(async (request: NextRequest) => {
       next: page.next,
       capped: notes.length >= NOTE_READ_CAP,
       facets: facetsOf(all, acc),
+      // The tab's count: the whole scope, whatever the filters (as `counts`).
+      missingInvoices: { notes: missing.notes, invoices: missing.keys.size },
+      ...(showMissing && {
+        missingInvoiceList: missingList.slice(0, MISSING_LIST_CAP),
+        missingInvoiceTotal: missingList.length,
+      }),
     });
   }
 
@@ -243,7 +296,7 @@ export const GET = withAuth(async (request: NextRequest) => {
       error: account?.creditsError ?? null,
     },
     counts,
-    creditNotes: notes.map(toRow),
+    creditNotes: notes.map((n) => toRow(n)),
   });
 });
 

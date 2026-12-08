@@ -9,7 +9,7 @@
 
 import { describe, it, expect } from "vitest";
 import { extractPageItems } from "@/lib/invoice-header";
-import { assessSheet, readSheetFromPages, type ParsedSheet } from "@/lib/collection-sheet";
+import { readSheetFromPages } from "@/lib/collection-sheet";
 import { collectionMatchKeys, sameCollectionNumber } from "@/lib/collections";
 import { sheetNumberFrom } from "@/lib/collection-sheet-upload";
 import { collectionSheetPdf, CRCOL_1797_LINES, type FixtureLine } from "./helpers/collection-sheet-fixture";
@@ -159,68 +159,6 @@ describe("matching a collection number however it is written", () => {
 
   it("keeps different numbers apart", () => {
     expect(sameCollectionNumber("CRCOL-1797", "1798")).toBe(false);
-  });
-});
-
-describe("checking the sheet against the trip sheet row", () => {
-  const sheet = (over: Partial<ParsedSheet> = {}): ParsedSheet => ({
-    collectionNo: "001797",
-    invoiceNo: "130522",
-    customerName: "VISA AUTO ELECTRICAL",
-    accountNo: "V002",
-    collectionDate: "2025-11-25",
-    lines: [
-      { lineNo: 1, itemCode: "REG", shortName: null, description: "12V REG", qtyListed: 4, qtyReturnedPrinted: 0, reasonCode: "1" },
-    ],
-    ...over,
-  });
-  const row = {
-    collectionNo: "1797",
-    invoiceNoNormalized: "130522",
-    customerName: "Visa Auto Electrical",
-    isUplift: false,
-  };
-
-  it("is READY when it agrees — and a line total is never compared with the box count", () => {
-    expect(assessSheet(sheet(), row, "TEXT")).toEqual({ status: "READY", issues: [], lineType: "CREDIT_RETURN" });
-  });
-
-  it("needs review for another collection's sheet", () => {
-    const a = assessSheet(sheet({ collectionNo: "001798" }), row, "TEXT");
-    expect(a.status).toBe("NEEDS_REVIEW");
-    expect(a.issues.map((i) => i.code)).toEqual(["COLLECTION_NO_MISMATCH"]);
-  });
-
-  it("needs review when the sheet is against a different invoice", () => {
-    const a = assessSheet(sheet({ invoiceNo: "IV-130999" }), row, "TEXT");
-    expect(a.status).toBe("NEEDS_REVIEW");
-    expect(a.issues.map((i) => i.code)).toContain("INVOICE_MISMATCH");
-  });
-
-  it("matches the invoice however it is printed", () => {
-    expect(assessSheet(sheet({ invoiceNo: "IV-130522" }), row, "TEXT").status).toBe("READY");
-  });
-
-  it("needs review when nothing could be read", () => {
-    expect(assessSheet(sheet({ lines: [] }), row, "TEXT").issues.map((i) => i.code)).toContain("NO_LINES");
-  });
-
-  it("reads a sheet with no invoice behind it as non-credit uplifts, not as a mismatch", () => {
-    const a = assessSheet(sheet({ invoiceNo: null }), { ...row, invoiceNoNormalized: null }, "TEXT");
-    expect(a).toEqual({ status: "READY", issues: [], lineType: "NON_CREDIT_UPLIFT" });
-  });
-
-  it("follows the trip sheet when it marks the row an uplift", () => {
-    expect(assessSheet(sheet(), { ...row, isUplift: true }, "TEXT").lineType).toBe("NON_CREDIT_UPLIFT");
-  });
-
-  it("warns, but does not hold up, a different customer or a scan", () => {
-    const a = assessSheet(sheet({ customerName: "SOMEONE ELSE MOTORS" }), row, "AI");
-    expect(a.status).toBe("READY");
-    expect(a.issues.map((i) => [i.code, i.level])).toEqual([
-      ["CUSTOMER_MISMATCH", "warning"],
-      ["READ_FROM_SCAN", "warning"],
-    ]);
   });
 });
 

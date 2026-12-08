@@ -6,7 +6,7 @@ import { getScope, requireOffice } from "@/lib/tenant";
 import { withAuth } from "@/lib/api-handler";
 import { logAudit } from "@/lib/audit";
 import { readInvoiceNoPattern } from "@/lib/config";
-import { CREDIT_CHARGE_LABEL, awaitingCreditReview, collectionLifecycle, collectionReasonText } from "@/lib/collection-confirm";
+import { collectionLifecycle, collectionReasonText } from "@/lib/collection-confirm";
 import { normalizeInvoiceNo, type InvoiceNoPattern } from "@/lib/invoice-number";
 import { applyFilter, dateWindowOf, facetsOf, pageOf, parseFilterState, parsePageSize, toCsv, type FilterAccessors } from "@/lib/record-filter";
 
@@ -56,15 +56,6 @@ const accessors = (pattern: InvoiceNoPattern): FilterAccessors<CollectionRecord>
   date: (r) => r.collectedAt?.toISOString() ?? null,
   tripDate: (r) => r.tripDate,
   status: (r) => r.status,
-  // The office's decision, made on this tab before or after the trip closes.
-  tags: (r) =>
-    awaitingCreditReview(r)
-      ? ["AWAITING_APPROVAL"]
-      : r.creditReview === "APPROVED"
-        ? ["CREDIT_APPROVED"]
-        : r.creditReview === "REJECTED"
-          ? ["CREDIT_REJECTED"]
-          : [],
   type: (r) => r.type,
   customer: (r) => r.customerName,
   driver: (r) => r.driverId,
@@ -76,7 +67,7 @@ const accessors = (pattern: InvoiceNoPattern): FilterAccessors<CollectionRecord>
 
 const CSV_HEADERS = [
   "Collection No", "Type", "Subtype", "Original Invoice", "Customer", "Status", "Expected", "Collected",
-  "Not as listed", "Reason", "Approval", "Charge", "Driver", "Trip date", "Trip sheet", "Signed By", "Collected At",
+  "Not as listed", "Reason", "Driver", "Trip date", "Trip sheet", "Signed By", "Collected At",
   "Signed Document", "Receipt Email",
 ];
 
@@ -92,8 +83,6 @@ function csvRow(r: CollectionRecord) {
     r.itemsCollected ?? r.collectedQty ?? "",
     r.hasVariance ? "Yes" : "",
     collectionReasonText(r),
-    r.creditReview ?? "",
-    r.creditCharge ? CREDIT_CHARGE_LABEL[r.creditCharge] : "",
     r.driverName ?? "",
     r.tripDate ?? "",
     r.tripName ?? "",
@@ -158,13 +147,13 @@ export const GET = withAuth(async (request: NextRequest) => {
     );
     const tally = (pred: (r: CollectionRecord) => boolean) => beforeTab.filter(pred).length;
     // Another collection on the same invoice: a credit could be doubled. Counted
-    // over the whole read, not this page. A rejected or failed one credits nothing.
+    // over the whole read, not this page. A failed one credits nothing.
     const onInvoice = new Map<string, number>();
     const invoiceKey = (r: CollectionRecord) =>
       r.type === "CREDIT_RETURN" && r.originalInvoiceNo ? normalizeInvoiceNo(r.originalInvoiceNo, pattern) : null;
     for (const r of all) {
       const key = invoiceKey(r);
-      if (key && r.creditReview !== "REJECTED" && !["NOT_AVAILABLE", "REFUSED"].includes(r.status)) {
+      if (key && !["NOT_AVAILABLE", "REFUSED"].includes(r.status)) {
         onInvoice.set(key, (onInvoice.get(key) ?? 0) + 1);
       }
     }
@@ -184,15 +173,10 @@ export const GET = withAuth(async (request: NextRequest) => {
         creditReturns: count((r) => r.type === "CREDIT_RETURN"),
         uplifts: count((r) => r.type === "NON_CREDIT_UPLIFT"),
         exceptions: count((r) => EXCEPTION_STATUSES.has(r.status)),
-        // Across the whole scope, not the filtered view: it is a to-do count.
-        awaitingApproval: all.filter((r) => awaitingCreditReview(r)).length,
         tabs: {
           all: beforeTab.length,
           active: tally((r) => collectionLifecycle(r) === "active"),
           completed: tally((r) => collectionLifecycle(r) === "completed"),
-          awaiting: tally((r) => awaitingCreditReview(r)),
-          approved: tally((r) => r.creditReview === "APPROVED"),
-          rejected: tally((r) => r.creditReview === "REJECTED"),
         },
         itemsCollected: beforeTab.reduce((n, r) => n + (r.itemsCollected ?? r.collectedQty ?? 0), 0),
         receiptNotEmailed: tally(

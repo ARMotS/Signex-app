@@ -30,6 +30,8 @@ vi.mock("@/lib/db-scoped", () => ({
     stop: { findMany: async () => [] },
     courierTripSheetInvoice: { findMany: async () => [] },
     tripDraftDelivery: { findMany: async () => [] },
+    // No collection has used a sheet in the folder yet (withoutSettledSheets).
+    collection: { findMany: async () => [] },
     appConfig: { findUnique: async () => null },
   }),
 }));
