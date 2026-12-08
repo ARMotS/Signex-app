@@ -109,6 +109,9 @@ export default function CourierInbox({
     setChecking(true);
     setNote(null);
     const total = { imported: 0, failed: 0, alreadyImported: 0 };
+    // What the last look that ran left to read: a later round another look
+    // got to first (throttled) reports nothing, and must not read as "done".
+    let left = 0;
     try {
       for (let round = 1; round <= MAX_ROUNDS; round++) {
         const r = await lookOnce();
@@ -131,9 +134,9 @@ export default function CourierInbox({
           total.imported += result.imported ?? 0;
           total.failed += result.failed ?? 0;
           total.alreadyImported += result.alreadyImported ?? 0;
+          left = result.remaining ?? 0;
         }
         onChanged();
-        const left = result.remaining ?? 0;
         const parts = [
           total.imported ? `${total.imported} imported` : "",
           total.alreadyImported ? `${plural(total.alreadyImported, "copy", "copies")} of sheets already imported filed away` : "",

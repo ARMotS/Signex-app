@@ -1523,6 +1523,23 @@ suite("cross-ADMIN isolation", () => {
         expect(calls.filter((c) => c.url.includes("/items/invoice-folder-A/children")).length).toBe(1);
         // Only the file that still cannot be read is listed.
         expect(body.inbox.failures.map((x: { fileName: string }) => x.fileName)).toEqual(["cts-600002-p5.xlsx"]);
+
+        // A copy whose move out of the folder failed is listed, with why —
+        // unlike a DUPLICATE, the office has something to do about it.
+        await db().courierImportFailure.create({
+          data: {
+            tenantId: f.a.tenantId,
+            itemId: "inbox-stuck-copy",
+            fileName: "cts-600001-p5 (2).xlsx",
+            lastModified: new Date(),
+            code: "COPY_NOT_FILED",
+            error: "Courier trip sheet 600001 is already imported, but this copy could not be moved out of the folder: accessDenied",
+          },
+        });
+        const { courierInboxState } = await import("@/lib/courier-inbox");
+        const state = await courierInboxState(f.a.tenantId);
+        expect(state.failures.map((x) => x.fileName).sort()).toEqual(["cts-600001-p5 (2).xlsx", "cts-600002-p5.xlsx"]);
+        await db().courierImportFailure.deleteMany({ where: { itemId: "inbox-stuck-copy" } });
       });
 
       it("the folder is the caller's own, and never inside the trip sheet folder", async () => {

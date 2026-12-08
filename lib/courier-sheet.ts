@@ -415,7 +415,8 @@ export function todayInJohannesburg(now = new Date()): string {
  * What still follows a completed sheet, for the list, the dashboard and the
  * branch overview (null while the sheet is still open):
  * - filing: signed copies not all filed yet — the email waits for them
- * - email_problem: no address on file, or the email failed
+ * - email_problem: no address on file, the email failed, or it is still
+ *   not out EMAIL_OVERDUE_MS after filing
  * - sending: the email is due or going out now
  * - emailed: the customer has their confirmation email — nothing left to do
  *
@@ -425,15 +426,28 @@ export function todayInJohannesburg(now = new Date()): string {
  */
 export type ConfirmationState = "filing" | "email_problem" | "sending" | "emailed";
 
-export function confirmationState(r: {
-  status: string;
-  filingCompletedAt: Date | string | null;
-  emailStatus: string;
-}): ConfirmationState | null {
+/**
+ * An email that should have gone this long after every copy was filed needs
+ * the office: the automatic send stops at its time budget (several customers)
+ * or was cut off, and otherwise only the next morning's job would send it.
+ */
+export const EMAIL_OVERDUE_MS = 10 * 60_000;
+
+export function confirmationState(
+  r: {
+    status: string;
+    filingCompletedAt: Date | string | null;
+    emailStatus: string;
+  },
+  now: Date = new Date()
+): ConfirmationState | null {
   if (!isCourierCompleted(r.status)) return null;
   if (!r.filingCompletedAt) return "filing";
   if (r.emailStatus === "FAILED" || r.emailStatus === "NO_EMAIL") return "email_problem";
-  if (r.emailStatus !== "SENT") return "sending";
+  if (r.emailStatus !== "SENT") {
+    const filedAt = new Date(r.filingCompletedAt).getTime();
+    return now.getTime() - filedAt > EMAIL_OVERDUE_MS ? "email_problem" : "sending";
+  }
   return "emailed";
 }
 

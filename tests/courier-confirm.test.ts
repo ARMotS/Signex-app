@@ -7,7 +7,7 @@
 import { describe, it, expect } from "vitest";
 import { render } from "@react-email/render";
 import crypto from "crypto";
-import { consignmentOf, hashConfirmToken } from "@/lib/courier-confirm";
+import { consignmentOf, hashConfirmToken, unsplittableWaybills } from "@/lib/courier-confirm";
 import { appBaseUrl } from "@/lib/app-url";
 import { confirmationState } from "@/lib/courier-sheet";
 import { CourierDispatch } from "@/emails/CourierDispatch";
@@ -59,6 +59,11 @@ describe("confirmationState", () => {
     expect(confirmationState({ ...base, emailStatus: "NO_EMAIL" })).toBe("email_problem");
     expect(confirmationState({ ...base, emailStatus: "FAILED" })).toBe("email_problem");
     expect(confirmationState({ ...base, emailStatus: "NOT_SENT" })).toBe("sending");
+    // Still not out 10 minutes after filing: the office is told.
+    const filedLongAgo = { ...base, filingCompletedAt: new Date(Date.now() - 11 * 60_000) };
+    expect(confirmationState({ ...filedLongAgo, emailStatus: "NOT_SENT" })).toBe("email_problem");
+    expect(confirmationState({ ...filedLongAgo, emailStatus: "SENDING" })).toBe("email_problem");
+    expect(confirmationState(filedLongAgo)).toBe("emailed");
     expect(confirmationState(base)).toBe("emailed");
     // Confirmed by a customer before confirming was retired: the same.
     expect(confirmationState({ ...base, status: "DELIVERED" })).toBe("emailed");
@@ -119,5 +124,23 @@ describe("one customer's part of a sheet", () => {
 
   it("falls back to the sheet's own total for a one-customer sheet whose rows give none", () => {
     expect(consignmentOf([rows[1]], 4)).toEqual({ waybills: ["W1"], parcels: 4 });
+  });
+
+  it("states no parcels for a waybill two customers share when its count is on one row only", () => {
+    const sheet = [
+      { waybillNo: "W1", parcels: 2, customerId: "kilo" },
+      { waybillNo: "W1", parcels: null, customerId: "lima" },
+      { waybillNo: "W2", parcels: 3, customerId: "lima" },
+      { waybillNo: "W3", parcels: 1, customerId: "kilo" },
+      { waybillNo: "W3", parcels: 2, customerId: "lima" },
+    ];
+    const shared = unsplittableWaybills(sheet);
+    // W3 is shared too, but every row of it has its own count.
+    expect([...shared]).toEqual(["W1"]);
+    expect(consignmentOf(sheet.filter((r) => r.customerId === "kilo"), null, shared)).toEqual({ waybills: ["W1", "W3"], parcels: null });
+    expect(consignmentOf(sheet.filter((r) => r.customerId === "lima" && r.waybillNo !== "W1"), null, shared)).toEqual({
+      waybills: ["W2", "W3"],
+      parcels: 5,
+    });
   });
 });

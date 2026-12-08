@@ -44,6 +44,9 @@ export const INBOX_PER_LOOK = 25;
 /** No file is started after this much of a look (the route allows 60 s). */
 export const INBOX_BUDGET_MS = 35_000;
 
+/** A copy of an imported sheet whose move out of the folder failed — listed, unlike DUPLICATE. */
+export const COPY_NOT_FILED = "COPY_NOT_FILED";
+
 /** Who an import from the folder is recorded as. */
 export const FOLDER_IMPORTER = { id: "courier-folder", name: "Courier Trip Sheets folder" };
 
@@ -99,21 +102,25 @@ export function planInboxLook(input: {
 }): InboxPlan {
   const sheets = input.files.filter((f) => isCourierSheetFile(f.name));
   const refile = sheets.filter((f) => input.imported.has(f.id));
+  // A file that failed (a read, or a copy's move) is tried again when it
+  // changes, after the cool-down, or on "Check folder" — not on every look.
+  const isDue = (f: InboxFile) => {
+    const failure = input.failures.get(f.id);
+    if (!failure || input.force) return true;
+    const changed = !failure.lastModified || new Date(f.lastModified).getTime() > failure.lastModified.getTime();
+    return changed || input.now.getTime() - failure.updatedAt.getTime() >= INBOX_FAILURE_RETRY_MS;
+  };
   const copies: InboxPlan["copies"] = [];
   const waiting: InboxFile[] = [];
   for (const f of sheets) {
     if (input.imported.has(f.id)) continue;
     const no = courierSheetNoOf(f.name);
     const sheetId = no ? input.sheetNos?.get(no) : undefined;
-    if (sheetId) copies.push({ file: f, sheetId });
-    else waiting.push(f);
+    if (sheetId) {
+      if (isDue(f)) copies.push({ file: f, sheetId });
+    } else waiting.push(f);
   }
-  const due = waiting.filter((f) => {
-    const failure = input.failures.get(f.id);
-    if (!failure || input.force) return true;
-    const changed = !failure.lastModified || new Date(f.lastModified).getTime() > failure.lastModified.getTime();
-    return changed || input.now.getTime() - failure.updatedAt.getTime() >= INBOX_FAILURE_RETRY_MS;
-  });
+  const due = waiting.filter(isDue);
   const fresh = due
     .filter((f) => !input.failures.has(f.id))
     .sort((a, b) => a.lastModified.localeCompare(b.lastModified));
@@ -211,6 +218,8 @@ export async function checkCourierInbox(
 
   let remaining = plan.later;
   let refiled = 0;
+  let imported = 0;
+  let failed = 0;
   for (const file of plan.refile) {
     if (outOfTime()) {
       remaining++;
@@ -226,12 +235,11 @@ export async function checkCourierInbox(
       continue;
     }
     if (await fileCopy(tenantId, folder, sheetId, file)) alreadyImported++;
+    else failed++;
   }
 
   // Listed on the first file that needs it, then shared by the rest.
   let invoiceFiles: SharedInvoiceListing | undefined;
-  let imported = 0;
-  let failed = 0;
   for (const file of plan.read) {
     if (outOfTime()) {
       remaining++;
@@ -254,8 +262,19 @@ export async function checkCourierInbox(
     } catch (err) {
       // Its sheet number, read by the template, is already imported: a copy, not a failure.
       const existingId = err instanceof CourierError && err.code === "DUPLICATE" ? (err.extra.existingId as string | undefined) : undefined;
-      if (existingId && (await fileCopy(tenantId, folder, existingId, file))) {
-        alreadyImported++;
+      if (existingId) {
+        // A look running at the same moment imported this very file (its
+        // sheet's original): that look files it — never moved here as a copy.
+        const own = await db.courierTripSheet.count({ where: { id: existingId, sourceFileId: file.id } });
+        if (own) {
+          await db.courierImportFailure.deleteMany({ where: { itemId: file.id } });
+          continue;
+        }
+        if (await fileCopy(tenantId, folder, existingId, file)) {
+          alreadyImported++;
+          continue;
+        }
+        failed++;
         continue;
       }
       failed++;
@@ -325,11 +344,13 @@ async function fileCopy(tenantId: string, folder: CourierFolder, sheetId: string
     return true;
   } catch (err) {
     const reason = err instanceof Error ? err.message : String(err);
+    // Its own code, and listed: the office must hear why the file is still
+    // in the folder (DUPLICATE rows are hidden — there is nothing to do).
     await recordFailure(
       tenantId,
       file,
-      "DUPLICATE",
-      `Courier trip sheet ${sheet.courierSheetNo} is already imported; this copy could not be moved out of the folder: ${reason}`.slice(0, 1000)
+      COPY_NOT_FILED,
+      `Courier trip sheet ${sheet.courierSheetNo} is already imported, but this copy could not be moved out of the folder: ${reason}`.slice(0, 1000)
     );
     return false;
   }
@@ -383,6 +404,8 @@ export async function courierInboxState(tenantId: string): Promise<InboxState> {
       : []
   );
   const open = failures.filter((f) => {
+    // A copy that could not be moved is still the office's to sort out.
+    if (f.code === COPY_NOT_FILED) return true;
     if (f.code === "DUPLICATE") return false;
     const no = courierSheetNoOf(f.fileName);
     return !no || !imported.has(no);

@@ -37,6 +37,7 @@ import {
   COURIER_COMPLETED_STATUSES,
   companyKey,
   confirmationState,
+  EMAIL_OVERDUE_MS,
   NEEDS_OFFICE,
   type ConfirmationState,
 } from "./courier-sheet";
@@ -76,7 +77,9 @@ export type CourierEmailOutcome =
   | "not_ready"
   | "not_found"
   /** A Resend that names no customer on a several-customer sheet (a tab on the previous bundle). */
-  | "choose_customer";
+  | "choose_customer"
+  /** Not tried: the automatic send ran out of its time budget first. */
+  | "deferred";
 
 export interface CourierEmailResult {
   outcome: CourierEmailOutcome;
@@ -143,8 +146,15 @@ async function resolveRecipient(tenantId: string, customer: { contactId: string 
 export async function sendCourierConfirmation(
   tenantId: string,
   id: string,
-  opts: { force?: boolean; userName?: string | null; customerId?: string | null } = {}
+  opts: {
+    force?: boolean;
+    userName?: string | null;
+    customerId?: string | null;
+    /** No customer is started after this long (the automatic send, inside its request's time). */
+    budgetMs?: number;
+  } = {}
 ): Promise<CourierEmailResult> {
+  const startedAt = Date.now();
   try {
     await adoptOrphanLines(tenantId, id);
     await adoptSheetSend(tenantId, id);
@@ -163,6 +173,13 @@ export async function sendCourierConfirmation(
 
     const results: NonNullable<CourierEmailResult["customers"]> = [];
     for (const customer of targets) {
+      // Out of time: the rest stay as they are (not sent) rather than be cut
+      // off mid-send by the platform. The daily job sends them, the office's
+      // Send can now, and the dashboard lists them once overdue.
+      if (opts.budgetMs !== undefined && results.length > 0 && Date.now() - startedAt > opts.budgetMs) {
+        results.push({ customerId: customer.id, customerName: customer.customerName, outcome: "deferred" });
+        continue;
+      }
       const r = await sendToCustomer(tenantId, sheet, customer, opts);
       results.push({ customerId: customer.id, customerName: customer.customerName, ...r });
       // After each one, not once at the end: a run cut short (the function's
@@ -172,7 +189,7 @@ export async function sendCourierConfirmation(
 
     if (results.length === 1) return { ...results[0], customers: undefined };
     // Several: the one the office must hear about first.
-    const rank: CourierEmailOutcome[] = ["failed", "no_email", "in_flight", "sent", "already_sent"];
+    const rank: CourierEmailOutcome[] = ["failed", "no_email", "in_flight", "deferred", "sent", "already_sent"];
     const outcome = rank.find((o) => results.some((r) => r.outcome === o)) ?? results[0].outcome;
     const first = results.find((r) => r.outcome === outcome);
     return { outcome, recipient: first?.recipient, error: first?.error, customers: results };
@@ -203,9 +220,11 @@ async function sendToCustomer(
       await db.courierTripSheetCustomer.updateMany({ where: { id }, data: { contactId: recipient.contactId } });
     }
     if (!recipient?.email) {
-      // Not a failure to retry: no resend invents an address.
+      // Not a failure to retry: no resend invents an address. A customer
+      // already emailed stays SENT (a Resend after its contact lost the
+      // address must not turn a delivered email into one waiting to go).
       await db.courierTripSheetCustomer.updateMany({
-        where: { id, emailStatus: { not: "SENDING" } },
+        where: { id, emailStatus: { notIn: ["SENDING", "SENT"] } },
         data: { emailStatus: "NO_EMAIL", emailError: null, customerEmail: null },
       });
       return { outcome: "no_email" };
@@ -238,7 +257,11 @@ async function sendToCustomer(
       }
     }
     const companyName = sheet.dispatchCompany || (await readDispatchCompany(tenantId)) || "Signex";
-    const { waybills, parcels } = consignmentOf(own, sheet.customers.length === 1 ? sheet.parcels : null);
+    const { waybills, parcels } = consignmentOf(
+      own,
+      sheet.customers.length === 1 ? sheet.parcels : null,
+      unsplittableWaybills(sheet.invoices)
+    );
 
     const result = await sendCourierDispatch({
       customerEmail: recipient.email,
@@ -295,13 +318,43 @@ async function sendToCustomer(
  */
 export function consignmentOf(
   invoices: { waybillNo: string; parcels: number | null }[],
-  fallbackParcels: number | null = null
+  fallbackParcels: number | null = null,
+  /**
+   * Waybills shared with another customer on the sheet whose rows do not all
+   * carry a count: the 1–2 parcels written on one row are packed for both,
+   * so no count can be told to either. Parcels are then left out.
+   */
+  unsplittable: Set<string> = new Set()
 ): { waybills: string[]; parcels: number | null } {
   const waybills = [...new Set(invoices.map((i) => i.waybillNo).filter(Boolean))];
+  if (waybills.some((w) => unsplittable.has(w))) return { waybills, parcels: null };
   const counted = invoices.filter((i) => i.parcels !== null);
   const parcels = counted.length ? counted.reduce((sum, i) => sum + i.parcels!, 0) : fallbackParcels;
   return { waybills, parcels };
 }
+
+/**
+ * Waybills on more than one customer's rows where some row has no count —
+ * whose parcels cannot be divided between those customers.
+ */
+export function unsplittableWaybills(
+  invoices: { waybillNo: string; parcels: number | null; customerId: string | null }[]
+): Set<string> {
+  const byWaybill = new Map<string, { customers: Set<string | null>; blank: boolean }>();
+  for (const i of invoices) {
+    const w = byWaybill.get(i.waybillNo) ?? { customers: new Set(), blank: false };
+    w.customers.add(i.customerId);
+    if (i.parcels === null) w.blank = true;
+    byWaybill.set(i.waybillNo, w);
+  }
+  return new Set([...byWaybill].filter(([, w]) => w.customers.size > 1 && w.blank).map(([waybill]) => waybill));
+}
+
+/**
+ * The automatic send runs after a response that has already spent some of
+ * its 60 s (filing every signed copy): no customer is started after this.
+ */
+export const AUTO_SEND_BUDGET_MS = 25_000;
 
 /**
  * Send the email after the response, falling back to inline where there is
@@ -310,7 +363,7 @@ export function consignmentOf(
  */
 export async function scheduleCourierConfirmation(tenantId: string, id: string, customerId?: string): Promise<void> {
   const run = async () => {
-    const r = await sendCourierConfirmation(tenantId, id, { customerId });
+    const r = await sendCourierConfirmation(tenantId, id, { customerId, budgetMs: AUTO_SEND_BUDGET_MS });
     if (r.outcome === "failed") console.warn(`[courier-confirm] Email for sheet ${id} failed (${r.error}); the office can resend`);
   };
   try {
@@ -463,7 +516,12 @@ export async function courierOverview(tenantId: string, todayStart: Date): Promi
     db.courierTripSheet.findMany({
       where: {
         status: { in: COMPLETED },
-        OR: [{ filingCompletedAt: null }, { emailStatus: { in: ["FAILED", "NO_EMAIL"] } }],
+        OR: [
+          { filingCompletedAt: null },
+          { emailStatus: { in: ["FAILED", "NO_EMAIL"] } },
+          // Still not out well after filing (confirmationState: overdue).
+          { emailStatus: { in: ["NOT_SENT", "SENDING"] }, filingCompletedAt: { lt: new Date(Date.now() - EMAIL_OVERDUE_MS) } },
+        ],
       },
       orderBy: { collectedAt: "asc" },
       take: 500,
