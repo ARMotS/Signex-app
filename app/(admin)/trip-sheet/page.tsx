@@ -6,6 +6,8 @@ import { useRouter } from "next/navigation";
 import type { ManualPreviewInfo } from "@/lib/trip-draft";
 import { useLiveSync } from "@/hooks/useLiveSync";
 import StatusTabs from "@/components/ui/StatusTabs";
+import PageHeader from "@/components/ui/PageHeader";
+import { CloseIcon, DownloadIcon, PlusIcon, UploadIcon } from "@/components/ui/ActIcons";
 import { FilterSearch } from "@/components/admin/FilterSearch";
 import { matchesTokens, tokenizeQuery } from "@/lib/search-match";
 import CollectionSheetPanel, { type SheetCollection } from "@/components/admin/CollectionSheetPanel";
@@ -1793,66 +1795,38 @@ export default function TripSheetPage() {
 
   return (
     <div className="animate-fade-in">
-      <div className="flex items-start justify-between mb-8 gap-4">
-        <div>
-          <h1 className="font-mono text-2xl font-medium text-ink-black tracking-tight">
-            Trip
-          </h1>
-          <p className="text-sm text-ink-muted mt-1">
-            Manage trip sheets and deploy stops to drivers
-          </p>
-        </div>
-        <div className="flex items-center gap-2 shrink-0">
-          <a
-            href="/api/trip-sheet/template"
-            download
-            className="flex items-center gap-2 px-4 py-2.5 font-mono text-sm font-medium rounded border border-ink-border text-ink-black bg-ink-card hover:bg-ink-surface hover:border-ink-muted-light transition-all"
-            title="Download a blank .xlsx with the right columns and your driver names"
-          >
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-              <polyline points="7 10 12 15 17 10" />
-              <line x1="12" y1="15" x2="12" y2="3" />
-            </svg>
-            Template
-          </a>
-          <Link
-            href="/trip-sheet/build"
-            className="flex items-center gap-2 px-4 py-2.5 font-mono text-sm font-medium rounded border border-ink-border text-ink-black bg-ink-card hover:bg-ink-surface hover:border-ink-muted-light transition-all"
-            title="Build a trip in Signex: pick the driver, the vehicle and the invoices"
-          >
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-              <line x1="12" y1="5" x2="12" y2="19" />
-              <line x1="5" y1="12" x2="19" y2="12" />
-            </svg>
-            Build Trip
-          </Link>
-          <button
-            onClick={() => setShowUpload(!showUpload)}
-            className={`flex items-center gap-2 px-4 py-2.5 font-mono text-sm font-medium rounded transition-all ${
-              showUpload
-                ? "bg-ink-black text-white hover:bg-ink-black/90"
-                : "bg-ink-green text-white hover:bg-ink-green-hover active:scale-[0.98]"
-            }`}
-          >
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-              {showUpload ? (
-                <>
-                  <line x1="18" y1="6" x2="6" y2="18" />
-                  <line x1="6" y1="6" x2="18" y2="18" />
-                </>
-              ) : (
-                <>
-                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-                  <polyline points="17 8 12 3 7 8" />
-                  <line x1="12" y1="3" x2="12" y2="15" />
-                </>
-              )}
-            </svg>
-            {showUpload ? "Close" : "Upload Trip Sheet"}
-          </button>
-        </div>
-      </div>
+      <PageHeader
+        title="Trip"
+        description="Manage trip sheets and deploy stops to drivers"
+        actions={
+          <>
+            <a
+              href="/api/trip-sheet/template"
+              download
+              className="act"
+              title="Download a blank .xlsx with the right columns and your driver names"
+            >
+              <DownloadIcon />
+              Template
+            </a>
+            <Link
+              href="/trip-sheet/build"
+              className="act"
+              title="Build a trip in Signex: pick the driver, the vehicle and the invoices"
+            >
+              <PlusIcon />
+              Build trip
+            </Link>
+            <button
+              onClick={() => setShowUpload(!showUpload)}
+              className={showUpload ? "act" : "act act-primary"}
+            >
+              {showUpload ? <CloseIcon /> : <UploadIcon />}
+              {showUpload ? "Close" : "Upload trip sheet"}
+            </button>
+          </>
+        }
+      />
 
       {/* ─── Stats Bar ──────────────────────────────────────────────────── */}
       {stats && stats.totalStops > 0 && (
@@ -1903,17 +1877,17 @@ export default function TripSheetPage() {
                   fetchCloudFolder().finally(() => setCloudLoading(false));
                 }}
                 disabled={cloudLoading}
-                className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-mono text-ink-muted hover:text-ink-black border border-ink-border rounded hover:border-ink-muted-light transition-all"
+                className="act"
               >
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={cloudLoading ? "animate-spin" : ""}>
                   <polyline points="23 4 23 10 17 10" />
                   <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
                 </svg>
-                {cloudLoading ? "Syncing…" : "Sync Now"}
+                {cloudLoading ? "Syncing…" : "Sync now"}
               </button>
               <button
                 onClick={() => setShowCloudFolder((v) => !v)}
-                className="p-1.5 text-ink-muted hover:text-ink-black transition-colors"
+                className="act act-icon"
                 title={showCloudFolder ? "Collapse folder" : "Expand folder"}
                 aria-expanded={showCloudFolder}
               >
@@ -1938,13 +1912,13 @@ export default function TripSheetPage() {
               </p>
               <button
                 onClick={selectDuplicateCloudFiles}
-                className="flex items-center gap-1.5 px-3 py-1 text-[11px] font-mono font-medium text-ink-amber bg-white/60 border border-ink-amber/20 rounded hover:bg-white hover:border-ink-amber/40 transition-all"
+                className="act act-amber"
               >
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                   <polyline points="9 11 12 14 22 4" />
                   <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11" />
                 </svg>
-                Select Duplicates
+                Select duplicates
               </button>
             </div>
           )}
@@ -2035,20 +2009,16 @@ export default function TripSheetPage() {
                     <button
                       onClick={() => previewCloudFile(file.filename)}
                       disabled={cloudImporting === file.filename}
-                      className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-mono font-medium text-ink-green bg-ink-green-dim border border-ink-green/20 rounded hover:bg-ink-green hover:text-white transition-all shrink-0"
+                      className="act act-green shrink-0"
                     >
                       {cloudImporting === file.filename ? (
                         <>
-                          <div className="w-3 h-3 border-2 border-ink-green/30 border-t-ink-green rounded-full animate-spin" />
+                          <div className="w-3 h-3 border-2 border-current border-t-transparent rounded-full animate-spin" />
                           Importing…
                         </>
                       ) : (
                         <>
-                          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-                            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-                            <polyline points="7 10 12 15 17 10" />
-                            <line x1="12" y1="15" x2="12" y2="3" />
-                          </svg>
+                          <DownloadIcon />
                           {file.tripRemoved ? "Import again" : "Import"}
                         </>
                       )}
@@ -2063,7 +2033,7 @@ export default function TripSheetPage() {
                   </p>
                   <button
                     onClick={() => handleCloudQueryChange("")}
-                    className="mt-3 px-3 py-1.5 text-xs font-mono text-ink-muted bg-ink-surface border border-ink-border rounded hover:text-ink-black hover:border-ink-black/30 transition-all"
+                    className="act mt-3"
                   >
                     Clear search
                   </button>
@@ -2073,26 +2043,26 @@ export default function TripSheetPage() {
 
             {/* Selection action bar */}
             {selectedCloudFiles.size > 0 && (
-              <div className="flex items-center justify-between px-5 py-2.5 border-t border-ink-border bg-ink-surface/50 animate-fade-in">
+              <div className="flex items-center justify-between flex-wrap gap-2 px-5 py-2.5 border-t border-ink-border bg-ink-surface/50 animate-fade-in">
                 <p className="text-xs font-mono text-ink-muted">
                   {selectedCloudFiles.size} file{selectedCloudFiles.size !== 1 ? "s" : ""} selected
                 </p>
                 <div className="flex items-center gap-2">
                   <button
                     onClick={() => setSelectedCloudFiles(new Set())}
-                    className="px-3 py-1.5 text-xs font-mono text-ink-muted hover:text-ink-black transition-colors"
+                    className="act"
                   >
                     Clear
                   </button>
                   <button
                     onClick={() => setShowCloudDeleteConfirm(true)}
-                    className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-mono font-medium text-white bg-ink-red rounded hover:bg-red-600 transition-all"
+                    className="act act-red"
                   >
                     <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                       <polyline points="3 6 5 6 21 6" />
                       <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
                     </svg>
-                    Delete Selected
+                    Delete selected
                   </button>
                 </div>
               </div>
@@ -2106,11 +2076,11 @@ export default function TripSheetPage() {
                   <p className="text-xs font-mono text-ink-muted">
                     {(cloudPage - 1) * CLOUD_PER_PAGE + 1}–{Math.min(cloudPage * CLOUD_PER_PAGE, visibleCloudFiles.length)} of {visibleCloudFiles.length}
                   </p>
-                  <div className="flex items-center gap-1">
+                  <div className="flex items-center gap-1.5">
                     <button
                       onClick={() => setCloudPage((p) => Math.max(1, p - 1))}
                       disabled={cloudPage === 1}
-                      className="px-2 py-1 text-xs font-mono text-ink-muted hover:text-ink-black disabled:opacity-30 disabled:cursor-not-allowed transition-colors"
+                      className="act"
                     >
                       ‹ Prev
                     </button>
@@ -2120,7 +2090,7 @@ export default function TripSheetPage() {
                     <button
                       onClick={() => setCloudPage((p) => Math.min(totalCloudPages, p + 1))}
                       disabled={cloudPage === totalCloudPages}
-                      className="px-2 py-1 text-xs font-mono text-ink-muted hover:text-ink-black disabled:opacity-30 disabled:cursor-not-allowed transition-colors"
+                      className="act"
                     >
                       Next ›
                     </button>
@@ -2175,25 +2145,25 @@ export default function TripSheetPage() {
                 ))}
               </div>
             </div>
-            <div className="flex justify-end gap-3 px-6 py-4 bg-ink-surface/50 border-t border-ink-border">
+            <div className="flex justify-end gap-2 px-6 py-4 bg-ink-surface/50 border-t border-ink-border">
               <button
                 onClick={() => setShowCloudDeleteConfirm(false)}
-                className="px-4 py-2 text-sm font-mono text-ink-muted hover:text-ink-black transition-colors"
+                className="act"
               >
                 Cancel
               </button>
               <button
                 onClick={handleBatchDeleteCloudFiles}
                 disabled={deletingCloudFiles}
-                className="flex items-center gap-2 px-4 py-2 text-sm font-mono font-medium text-white bg-ink-red rounded hover:bg-red-600 transition-all disabled:opacity-50"
+                className="act act-red"
               >
                 {deletingCloudFiles ? (
                   <>
-                    <div className="w-3.5 h-3.5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                    <div className="w-3 h-3 border-2 border-current border-t-transparent rounded-full animate-spin" />
                     Deleting…
                   </>
                 ) : (
-                  "Delete Permanently"
+                  "Delete permanently"
                 )}
               </button>
             </div>
@@ -2612,7 +2582,7 @@ export default function TripSheetPage() {
                             return next;
                           });
                         }}
-                        className="text-xs font-mono text-ink-muted hover:text-ink-black transition-colors whitespace-nowrap"
+                        className="act"
                       >
                         {allSkipped ? "Include all" : "Skip all"}
                       </button>
@@ -2709,11 +2679,11 @@ export default function TripSheetPage() {
                       )}
                     </p>
                   </div>
-                  <div className="flex items-center gap-3 shrink-0">
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                     <button
                       onClick={() => bulkInvoiceInputRef.current?.click()}
                       disabled={recheckingInvoices}
-                      className="text-xs font-mono text-ink-muted hover:text-ink-black transition-colors disabled:opacity-50 whitespace-nowrap"
+                      className="act"
                       title="Add PDFs keeping their own filenames — the re-check matches them"
                     >
                       Add PDFs…
@@ -2721,7 +2691,7 @@ export default function TripSheetPage() {
                     <button
                       onClick={refreshPreview}
                       disabled={recheckingInvoices}
-                      className="text-xs font-mono text-ink-muted hover:text-ink-black transition-colors disabled:opacity-50 whitespace-nowrap"
+                      className="act"
                     >
                       {recheckingInvoices ? "Checking…" : "Re-check"}
                     </button>
@@ -2769,7 +2739,7 @@ export default function TripSheetPage() {
                         {hasConflict && (
                           <button
                             onClick={handleReplaceConflict}
-                            className="px-2 py-0.5 rounded text-[10px] font-mono font-medium bg-ink-red/10 text-ink-red hover:bg-ink-red/20 transition-colors"
+                            className="act act-red"
                           >
                             Replace
                           </button>
@@ -2781,20 +2751,16 @@ export default function TripSheetPage() {
                             missingFileInputRef.current?.click();
                           }}
                           disabled={upload?.state === "uploading" || recheckingInvoices}
-                          className="flex items-center gap-1 px-2 py-1 rounded border border-ink-border font-mono text-[10px] font-medium text-ink-black hover:bg-ink-surface transition-colors disabled:opacity-50 whitespace-nowrap"
+                          className="act"
                         >
                           {upload?.state === "uploading" ? (
                             <>
-                              <span className="w-3 h-3 border-2 border-ink-muted/30 border-t-ink-muted rounded-full animate-spin" />
+                              <span className="w-3 h-3 border-2 border-current border-t-transparent rounded-full animate-spin" />
                               Uploading…
                             </>
                           ) : (
                             <>
-                              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-                                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-                                <polyline points="17 8 12 3 7 8" />
-                                <line x1="12" y1="3" x2="12" y2="15" />
-                              </svg>
+                              <UploadIcon />
                               Upload PDF
                             </>
                           )}
@@ -3106,7 +3072,7 @@ export default function TripSheetPage() {
                 setError(null);
                 if (draftSource) leaveDraftPreview(true);
               }}
-              className="px-5 py-2.5 text-sm font-mono text-ink-muted hover:text-ink-black transition-colors"
+              className="act"
             >
               {draftSource ? "Back to builder" : "Cancel"}
             </button>
@@ -3120,19 +3086,19 @@ export default function TripSheetPage() {
                 (!!draftSource && draftSource.courierBlocked.some((n) => !skippedInvoices.has(n))) ||
                 ((!assignedResults || assignedResults.length === 0) && !assignToDriverId)
               }
-              className="flex items-center gap-2 px-6 py-2.5 bg-ink-green text-white font-mono text-sm font-medium rounded hover:bg-ink-green-hover active:scale-[0.98] transition-all disabled:opacity-50"
+              className="act act-primary"
             >
               {deploying ? (
                 <>
-                  <div className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                  <div className="w-3 h-3 border-2 border-current border-t-transparent rounded-full animate-spin" />
                   Deploying…
                 </>
               ) : (
                 <>
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                     <polyline points="20 6 9 17 4 12" />
                   </svg>
-                  Deploy to Drivers
+                  Deploy to drivers
                 </>
               )}
             </button>
@@ -3270,7 +3236,7 @@ export default function TripSheetPage() {
               {(tripFiltersActive || tripTokens.length > 0) && (
                 <button
                   onClick={clearTripFilters}
-                  className="h-8 px-2.5 text-xs font-mono text-ink-muted hover:text-ink-black transition-colors"
+                  className="act self-center"
                 >
                   Clear filters
                 </button>
@@ -3306,30 +3272,30 @@ export default function TripSheetPage() {
                 <div className="flex items-center gap-2 ml-auto">
                   <button
                     onClick={() => setSelectedTrips(new Set())}
-                    className="px-3 py-1 text-xs font-mono text-ink-muted hover:text-ink-black transition-colors"
+                    className="act"
                   >
                     Clear
                   </button>
                   {selectedCompletableTrips.length > 0 && (
                     <button
                       onClick={() => setShowCompleteConfirm(true)}
-                      className="flex items-center gap-1.5 px-3 py-1 text-xs font-mono font-medium text-white bg-ink-green rounded hover:bg-ink-green-hover transition-all"
+                      className="act act-primary"
                     >
                       <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
                         <polyline points="20 6 9 17 4 12" />
                       </svg>
-                      Complete {selectedCompletableTrips.length === selectedTrips.size ? "Selected" : `${selectedCompletableTrips.length} Signed`}
+                      Complete {selectedCompletableTrips.length === selectedTrips.size ? "selected" : `${selectedCompletableTrips.length} signed`}
                     </button>
                   )}
                   <button
                     onClick={() => setShowTripDeleteConfirm(true)}
-                    className="flex items-center gap-1.5 px-3 py-1 text-xs font-mono font-medium text-white bg-ink-red rounded hover:bg-red-600 transition-all"
+                    className="act act-red"
                   >
                     <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                       <polyline points="3 6 5 6 21 6" />
                       <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
                     </svg>
-                    Delete Selected
+                    Delete selected
                   </button>
                 </div>
               )}
@@ -3558,7 +3524,7 @@ export default function TripSheetPage() {
                         >
                           {completingTripId === trip.id ? (
                             <>
-                              <div className="w-3 h-3 border-2 border-ink-green/30 border-t-ink-green rounded-full animate-spin" />
+                              <div className="w-3 h-3 border-2 border-current border-t-transparent rounded-full animate-spin" />
                               Archiving…
                             </>
                           ) : confirmingComplete ? (
@@ -3598,7 +3564,7 @@ export default function TripSheetPage() {
                             e.stopPropagation();
                             setPendingDeleteId(null);
                           }}
-                          className="text-xs font-mono text-ink-muted hover:text-ink-black transition-colors"
+                          className="act"
                         >
                           Cancel
                         </button>
@@ -4039,7 +4005,7 @@ export default function TripSheetPage() {
                 </p>
                 <button
                   onClick={clearTripFilters}
-                  className="mt-3 px-3 py-1.5 text-xs font-mono text-ink-muted bg-ink-surface border border-ink-border rounded hover:text-ink-black hover:border-ink-black/30 transition-all"
+                  className="act mt-3"
                 >
                   Clear filters
                 </button>
@@ -4074,16 +4040,13 @@ export default function TripSheetPage() {
                     </>
                   )}
                 </p>
-                <div className="flex items-center gap-1 shrink-0">
+                <div className="flex items-center gap-1.5 shrink-0">
                   {(["today", "all"] as const).map((r) => (
                     <button
                       key={r}
                       onClick={() => setCompletedRange(r)}
-                      className={`px-3 py-1 text-[11px] font-mono rounded transition-colors ${
-                        completedRange === r
-                          ? "bg-ink-black text-white"
-                          : "text-ink-muted hover:text-ink-black hover:bg-ink-surface"
-                      }`}
+                      aria-pressed={completedRange === r}
+                      className={`act ${completedRange === r ? "act-on" : ""}`}
                     >
                       {r === "today" ? "Today" : "All"}
                     </button>
@@ -4091,9 +4054,9 @@ export default function TripSheetPage() {
                   <button
                     onClick={fetchCompletedSheets}
                     disabled={completedLoading}
-                    className="flex items-center gap-1.5 ml-1 px-2.5 py-1 text-[11px] font-mono text-ink-muted hover:text-ink-black border border-ink-border rounded hover:border-ink-muted-light transition-all"
+                    className="act"
                   >
-                    <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={completedLoading ? "animate-spin" : ""}>
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={completedLoading ? "animate-spin" : ""}>
                       <polyline points="23 4 23 10 17 10" />
                       <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
                     </svg>
@@ -4556,7 +4519,7 @@ export default function TripSheetPage() {
                   <button
                     type="button"
                     onClick={() => setReallocStopIds(allTicked ? new Set() : new Set(movable.map((s) => s.id)))}
-                    className="text-[11px] font-mono text-ink-muted hover:text-ink-black"
+                    className="act"
                   >
                     {allTicked ? "Clear" : "Select all"}
                   </button>
@@ -4622,26 +4585,26 @@ export default function TripSheetPage() {
                 </p>
                 {reallocError && <p className="mt-2 text-xs text-ink-red">{reallocError}</p>}
               </div>
-              <div className="flex justify-end gap-3 px-6 py-4 bg-ink-surface/50 border-t border-ink-border">
+              <div className="flex justify-end gap-2 px-6 py-4 bg-ink-surface/50 border-t border-ink-border">
                 <button
                   onClick={() => setReallocTrip(null)}
                   disabled={reallocSaving}
-                  className="px-4 py-2 text-sm font-mono text-ink-muted hover:text-ink-black transition-colors"
+                  className="act"
                 >
                   Cancel
                 </button>
                 <button
                   onClick={submitRealloc}
                   disabled={!canSubmit || reallocSaving}
-                  className="flex items-center gap-2 px-4 py-2 text-sm font-mono font-medium text-white bg-ink-black rounded hover:bg-black transition-all disabled:opacity-50"
+                  className="act act-primary"
                 >
                   {reallocSaving ? (
                     <>
-                      <div className="w-3.5 h-3.5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                      <div className="w-3 h-3 border-2 border-current border-t-transparent rounded-full animate-spin" />
                       Moving…
                     </>
                   ) : (
-                    `Move ${reallocStopIds.size} Stop${reallocStopIds.size !== 1 ? "s" : ""}${target ? ` to ${target.name}` : ""}`
+                    `Move ${reallocStopIds.size} stop${reallocStopIds.size !== 1 ? "s" : ""}${target ? ` to ${target.name}` : ""}`
                   )}
                 </button>
               </div>
@@ -4739,11 +4702,8 @@ export default function TripSheetPage() {
                       key={preset}
                       type="button"
                       onClick={() => setRejectReason(preset)}
-                      className={`px-2 py-1 text-[11px] font-mono rounded border transition-colors ${
-                        rejectReason === preset
-                          ? "border-ink-black bg-ink-surface text-ink-black"
-                          : "border-ink-border text-ink-muted hover:text-ink-black"
-                      }`}
+                      aria-pressed={rejectReason === preset}
+                      className={`act ${rejectReason === preset ? "act-on" : ""}`}
                     >
                       {preset}
                     </button>
@@ -4762,30 +4722,28 @@ export default function TripSheetPage() {
                   <p className="mt-2 text-xs text-ink-red">{rejectError}</p>
                 )}
               </div>
-              <div className="flex justify-end gap-3 px-6 py-4 bg-ink-surface/50 border-t border-ink-border">
+              <div className="flex justify-end gap-2 px-6 py-4 bg-ink-surface/50 border-t border-ink-border">
                 <button
                   onClick={() => setRejectTarget(null)}
                   disabled={rejectSaving}
-                  className="px-4 py-2 text-sm font-mono text-ink-muted hover:text-ink-black transition-colors"
+                  className="act"
                 >
                   Cancel
                 </button>
                 <button
                   onClick={submitReject}
                   disabled={!canSubmit || rejectSaving}
-                  className={`flex items-center gap-2 px-4 py-2 text-sm font-mono font-medium text-white rounded transition-all disabled:opacity-50 ${
-                    rejectMode === "whole" ? "bg-ink-red hover:bg-red-600" : "bg-ink-black hover:bg-black"
-                  }`}
+                  className={`act ${rejectMode === "whole" ? "act-red" : "act-primary"}`}
                 >
                   {rejectSaving ? (
                     <>
-                      <div className="w-3.5 h-3.5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                      <div className="w-3 h-3 border-2 border-current border-t-transparent rounded-full animate-spin" />
                       Saving…
                     </>
                   ) : rejectMode === "whole" ? (
-                    hasCollections ? "Remove Delivery" : "Remove from Route"
+                    hasCollections ? "Remove delivery" : "Remove from route"
                   ) : (
-                    "Remove Line"
+                    "Remove line"
                   )}
                 </button>
               </div>
@@ -4818,25 +4776,25 @@ export default function TripSheetPage() {
                 ))}
               </div>
             </div>
-            <div className="flex justify-end gap-3 px-6 py-4 bg-ink-surface/50 border-t border-ink-border">
+            <div className="flex justify-end gap-2 px-6 py-4 bg-ink-surface/50 border-t border-ink-border">
               <button
                 onClick={() => setShowTripDeleteConfirm(false)}
-                className="px-4 py-2 text-sm font-mono text-ink-muted hover:text-ink-black transition-colors"
+                className="act"
               >
                 Cancel
               </button>
               <button
                 onClick={handleBatchDeleteTrips}
                 disabled={deletingTrips}
-                className="flex items-center gap-2 px-4 py-2 text-sm font-mono font-medium text-white bg-ink-red rounded hover:bg-red-600 transition-all disabled:opacity-50"
+                className="act act-red"
               >
                 {deletingTrips ? (
                   <>
-                    <div className="w-3.5 h-3.5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                    <div className="w-3 h-3 border-2 border-current border-t-transparent rounded-full animate-spin" />
                     Deleting…
                   </>
                 ) : (
-                  "Delete Trip Sheets"
+                  "Delete trip sheets"
                 )}
               </button>
             </div>
@@ -4905,25 +4863,25 @@ export default function TripSheetPage() {
                 ))}
               </div>
             </div>
-            <div className="flex justify-end gap-3 px-6 py-4 bg-ink-surface/50 border-t border-ink-border">
+            <div className="flex justify-end gap-2 px-6 py-4 bg-ink-surface/50 border-t border-ink-border">
               <button
                 onClick={() => setShowCompleteConfirm(false)}
-                className="px-4 py-2 text-sm font-mono text-ink-muted hover:text-ink-black transition-colors"
+                className="act"
               >
                 Cancel
               </button>
               <button
                 onClick={handleBatchCompleteTrips}
                 disabled={completingTrips}
-                className="flex items-center gap-2 px-4 py-2 text-sm font-mono font-medium text-white bg-ink-green rounded hover:bg-ink-green-hover transition-all disabled:opacity-50"
+                className="act act-primary"
               >
                 {completingTrips ? (
                   <>
-                    <div className="w-3.5 h-3.5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                    <div className="w-3 h-3 border-2 border-current border-t-transparent rounded-full animate-spin" />
                     Archiving…
                   </>
                 ) : (
-                  "Complete & Archive"
+                  "Complete & archive"
                 )}
               </button>
             </div>
@@ -4997,7 +4955,7 @@ function ShowMore({
       {remaining > 0 && (
         <button
           onClick={onMore}
-          className="px-3 py-1.5 text-xs font-mono text-ink-black bg-ink-card border border-ink-border rounded hover:border-ink-muted-light hover:bg-ink-surface transition-all"
+          className="act"
         >
           Show {Math.min(remaining, TRIPS_PAGE_SIZE)} more
         </button>

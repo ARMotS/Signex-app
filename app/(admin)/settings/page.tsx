@@ -7,6 +7,8 @@ import CreditNoteSettings from "@/components/admin/CreditNoteSettings";
 import TripNumberSettings from "@/components/admin/TripNumberSettings";
 import ImportTemplatesSettings from "@/components/admin/import-mapping/ImportTemplatesSettings";
 import CourierStampSettings from "@/components/admin/CourierStampSettings";
+import PageHeader from "@/components/ui/PageHeader";
+import { CloseIcon } from "@/components/ui/ActIcons";
 import { DEFAULT_STAMP_AREA, type StampArea } from "@/lib/courier-stamp-text";
 
 interface OneDriveAccount {
@@ -750,14 +752,10 @@ export default function SettingsPage() {
 
   return (
     <div className="animate-fade-in max-w-3xl">
-      <div className="mb-8">
-        <h1 className="font-mono text-2xl font-medium text-ink-black tracking-tight">
-          Settings
-        </h1>
-        <p className="text-sm text-ink-muted mt-1">
-          Configure how Signex connects to your invoice and trip sheet files
-        </p>
-      </div>
+      <PageHeader
+        title="Settings"
+        description="Configure how Signex connects to your invoice and trip sheet files"
+      />
 
       {/* ─── How It Works ───────────────────────────────────────────── */}
       <div className="bg-ink-card border border-ink-border rounded p-6">
@@ -854,9 +852,9 @@ export default function SettingsPage() {
                 <button
                   onClick={handleOnedriveDisconnect}
                   disabled={onedriveDisconnecting}
-                  className="text-xs font-mono text-ink-muted hover:text-ink-red transition-colors px-3 py-1.5 border border-ink-border rounded hover:border-ink-red/30"
+                  className="act act-danger shrink-0"
                 >
-                  {onedriveDisconnecting ? "..." : "Disconnect"}
+                  {onedriveDisconnecting ? "…" : "Disconnect"}
                 </button>
               </div>
 
@@ -874,9 +872,9 @@ export default function SettingsPage() {
                   </span>
                   <button
                     onClick={() => openOnedriveBrowser("invoices")}
-                    className="text-xs font-mono text-[#0078D4] hover:text-[#005a9e] transition-colors px-3 py-1.5 border border-[#0078D4]/30 rounded hover:bg-[#0078D4]/5"
+                    className="act shrink-0"
                   >
-                    {onedrive.invoiceFolderPath ? "Change" : "Choose Folder"}
+                    {onedrive.invoiceFolderPath ? "Change" : "Choose folder"}
                   </button>
                 </div>
               </div>
@@ -897,9 +895,9 @@ export default function SettingsPage() {
                   </span>
                   <button
                     onClick={() => openOnedriveBrowser("collections")}
-                    className="text-xs font-mono text-[#0078D4] hover:text-[#005a9e] transition-colors px-3 py-1.5 border border-[#0078D4]/30 rounded hover:bg-[#0078D4]/5"
+                    className="act shrink-0"
                   >
-                    {onedrive.collectionsFolderPath ? "Change" : "Choose Folder"}
+                    {onedrive.collectionsFolderPath ? "Change" : "Choose folder"}
                   </button>
                 </div>
                 <p className="text-[11px] text-ink-muted">
@@ -925,9 +923,9 @@ export default function SettingsPage() {
                   </span>
                   <button
                     onClick={() => openOnedriveBrowser("credits")}
-                    className="text-xs font-mono text-[#0078D4] hover:text-[#005a9e] transition-colors px-3 py-1.5 border border-[#0078D4]/30 rounded hover:bg-[#0078D4]/5"
+                    className="act shrink-0"
                   >
-                    {onedrive.creditsFolderPath ? "Change" : "Choose Folder"}
+                    {onedrive.creditsFolderPath ? "Change" : "Choose folder"}
                   </button>
                 </div>
                 <p className="text-[11px] text-ink-muted">
@@ -970,16 +968,16 @@ export default function SettingsPage() {
                         }
                         setTimeout(() => setOnedriveMessage(null), 5000);
                       }}
-                      className="text-xs font-mono text-[#0078D4] hover:text-[#005a9e] transition-colors px-3 py-1.5 border border-[#0078D4]/30 rounded hover:bg-[#0078D4]/5"
+                      className="act shrink-0"
                     >
                       Create it now
                     </button>
                   )}
                   <button
                     onClick={() => openOnedriveBrowser("courier")}
-                    className="text-xs font-mono text-[#0078D4] hover:text-[#005a9e] transition-colors px-3 py-1.5 border border-[#0078D4]/30 rounded hover:bg-[#0078D4]/5"
+                    className="act shrink-0"
                   >
-                    {onedrive.courierFolderPath ? "Change" : "Choose Folder"}
+                    {onedrive.courierFolderPath ? "Change" : "Choose folder"}
                   </button>
                 </div>
                 <p className="text-[11px] text-ink-muted">
@@ -1003,9 +1001,9 @@ export default function SettingsPage() {
                   </span>
                   <button
                     onClick={() => openOnedriveBrowser("tripsheets")}
-                    className="text-xs font-mono text-[#0078D4] hover:text-[#005a9e] transition-colors px-3 py-1.5 border border-[#0078D4]/30 rounded hover:bg-[#0078D4]/5"
+                    className="act shrink-0"
                   >
-                    {onedrive.folderPath ? "Change" : "Choose Folder"}
+                    {onedrive.folderPath ? "Change" : "Choose folder"}
                   </button>
                 </div>
               </div>
@@ -1027,16 +1025,16 @@ export default function SettingsPage() {
               <button
                 onClick={handleOnedriveConnect}
                 disabled={onedriveConnecting}
-                className="inline-flex items-center gap-2 px-6 py-3 bg-[#0078D4] text-white font-mono text-sm font-medium rounded hover:bg-[#005a9e] active:scale-[0.98] transition-all disabled:opacity-60"
+                className="act act-primary"
               >
                 {onedriveConnecting ? (
-                  <span className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                  <span className="w-3 h-3 border-2 border-current border-t-transparent rounded-full animate-spin" />
                 ) : (
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                     <path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z" />
                   </svg>
                 )}
-                {onedriveConnecting ? "Connecting..." : "Connect OneDrive"}
+                {onedriveConnecting ? "Connecting…" : "Connect OneDrive"}
               </button>
             </div>
           )}
@@ -1071,12 +1069,10 @@ export default function SettingsPage() {
               </div>
               <button
                 onClick={() => setOnedriveBrowserOpen(false)}
-                className="w-8 h-8 flex items-center justify-center rounded hover:bg-ink-surface transition-colors text-ink-muted hover:text-ink-black"
+                className="act act-icon"
+                aria-label="Close"
               >
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                  <line x1="18" y1="6" x2="6" y2="18" />
-                  <line x1="6" y1="6" x2="18" y2="18" />
-                </svg>
+                <CloseIcon />
               </button>
             </div>
 
@@ -1182,13 +1178,9 @@ export default function SettingsPage() {
                   }
                 }}
                 disabled={onedriveBreadcrumbs.length === 0 || onedriveFolderSaving}
-                className={`px-4 py-2 text-xs font-mono font-medium rounded transition-all ${
-                  onedriveBreadcrumbs.length > 0 && !onedriveFolderSaving
-                    ? "bg-ink-green text-white hover:bg-ink-green-hover active:scale-[0.98]"
-                    : "bg-ink-border text-ink-muted cursor-not-allowed"
-                }`}
+                className="act act-primary"
               >
-                {onedriveFolderSaving ? "Saving..." : "Select This Folder"}
+                {onedriveFolderSaving ? "Saving…" : "Select this folder"}
               </button>
             </div>
           </div>
@@ -1213,26 +1205,20 @@ export default function SettingsPage() {
               <span className="text-xs font-mono text-ink-muted uppercase tracking-wide">
                 Place on:
               </span>
-              <div className="flex rounded border border-ink-border overflow-hidden">
+              <div className="flex items-center gap-1.5">
                 <button
                   onClick={() => setSigPosition((p) => ({ ...p, page: "first" }))}
-                  className={`px-4 py-1.5 text-xs font-mono transition-colors ${
-                    sigPosition.page === "first"
-                      ? "bg-ink-green text-white"
-                      : "bg-ink-surface text-ink-muted hover:text-ink-black"
-                  }`}
+                  aria-pressed={sigPosition.page === "first"}
+                  className={`act ${sigPosition.page === "first" ? "act-on" : ""}`}
                 >
-                  First Page
+                  First page
                 </button>
                 <button
                   onClick={() => setSigPosition((p) => ({ ...p, page: "last" }))}
-                  className={`px-4 py-1.5 text-xs font-mono transition-colors border-l border-ink-border ${
-                    sigPosition.page === "last"
-                      ? "bg-ink-green text-white"
-                      : "bg-ink-surface text-ink-muted hover:text-ink-black"
-                  }`}
+                  aria-pressed={sigPosition.page === "last"}
+                  className={`act ${sigPosition.page === "last" ? "act-on" : ""}`}
                 >
-                  Last Page
+                  Last page
                 </button>
               </div>
               <span className="text-xs text-ink-muted ml-2">
@@ -1338,7 +1324,7 @@ export default function SettingsPage() {
                       setPdfPreviewUrl(null);
                       setTimeout(() => setPdfPreviewUrl(url), 100);
                     }}
-                    className="px-4 py-2 text-xs font-mono bg-ink-card border border-ink-border rounded hover:bg-ink-surface transition-colors"
+                    className="act"
                   >
                     Retry
                   </button>
@@ -1361,7 +1347,7 @@ export default function SettingsPage() {
               </span>
               <button
                 onClick={() => setSigPosition(DEFAULT_SIG_POSITION)}
-                className="ml-auto text-ink-muted hover:text-ink-black transition-colors"
+                className="act ml-auto"
               >
                 Reset to default
               </button>
@@ -1386,7 +1372,7 @@ export default function SettingsPage() {
             {sigHasChanges && (
               <button
                 onClick={() => setSigPosition(settings.signaturePosition || DEFAULT_SIG_POSITION)}
-                className="px-4 py-2 text-sm font-mono text-ink-muted hover:text-ink-black transition-colors"
+                className="act"
               >
                 Cancel
               </button>
@@ -1394,15 +1380,11 @@ export default function SettingsPage() {
             <button
               onClick={handleSigSave}
               disabled={!sigHasChanges || sigSaving}
-              className={`px-5 py-2.5 text-sm font-mono font-medium rounded transition-all ${
-                sigHasChanges && !sigSaving
-                  ? "bg-ink-green text-white hover:bg-ink-green-hover active:scale-[0.98]"
-                  : "bg-ink-border text-ink-muted cursor-not-allowed"
-              }`}
+              className="act act-primary"
             >
               {sigSaving ? (
-                <span className="flex items-center gap-2">
-                  <span className="w-3 h-3 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-3 h-3 border-2 border-current border-t-transparent rounded-full animate-spin" />
                   Saving…
                 </span>
               ) : (
@@ -1494,33 +1476,34 @@ export default function SettingsPage() {
                   setSelectedPath("");
                   setValidation(null);
                 }}
-                className="text-xs font-mono text-ink-muted hover:text-ink-red transition-colors px-2 py-1"
+                className="act act-icon"
                 title="Reset to default"
+                aria-label="Reset to default"
               >
-                ✕
+                <CloseIcon />
               </button>
             )}
           </div>
 
           {/* Action buttons */}
-          <div className="flex flex-wrap gap-3">
+          <div className="flex flex-wrap gap-2">
             <button
               onClick={() => openBrowser("invoices")}
-              className="flex items-center gap-2 px-5 py-3 bg-ink-black text-white font-mono text-sm font-medium rounded hover:bg-ink-black/90 active:scale-[0.98] transition-all"
+              className="act act-primary"
             >
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                 <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
               </svg>
-              Browse Folders
+              Browse folders
             </button>
             <button
               onClick={() => setShowManualInput(!showManualInput)}
-              className="flex items-center gap-2 px-4 py-3 border border-ink-border text-ink-muted font-mono text-sm rounded hover:text-ink-black hover:border-ink-muted-light transition-all"
+              className="act"
             >
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                 <path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" />
               </svg>
-              Type Path
+              Type path
             </button>
           </div>
 
@@ -1538,10 +1521,10 @@ export default function SettingsPage() {
                       setBrowserTarget("invoices");
                       selectFolder(root.path);
                     }}
-                    className="flex items-center gap-2 px-3 py-2 bg-ink-surface border border-ink-border rounded text-xs font-mono text-ink-muted hover:text-ink-black hover:border-ink-muted-light transition-all group"
+                    className="act group"
                   >
                     <span>{root.icon}</span>
-                    <span className="group-hover:text-ink-black transition-colors">{root.label}</span>
+                    <span>{root.label}</span>
                   </button>
                 ))}
               </div>
@@ -1550,22 +1533,22 @@ export default function SettingsPage() {
 
           {/* Manual path input (toggle) */}
           {showManualInput && (
-            <div className="flex gap-2 animate-fade-in">
+            <div className="flex items-center gap-2 animate-fade-in">
               <input
                 type="text"
                 value={manualPath}
                 onChange={(e) => setManualPath(e.target.value)}
                 onKeyDown={(e) => e.key === "Enter" && handleManualSubmit()}
                 placeholder="C:\Invoices  or  \\server\share\invoices"
-                className="flex-1 px-4 py-2.5 bg-ink-surface border border-ink-border rounded font-mono text-sm text-ink-black placeholder:text-ink-muted-light focus:outline-none focus:border-ink-green focus:ring-1 focus:ring-ink-green/20 transition-colors"
+                className="flex-1 px-3 py-1.5 bg-ink-surface border border-ink-border rounded font-mono text-sm text-ink-black placeholder:text-ink-muted-light focus:outline-none focus:border-ink-green focus:ring-1 focus:ring-ink-green/20 transition-colors"
                 autoFocus
               />
               <button
                 onClick={handleManualSubmit}
                 disabled={!manualPath.trim()}
-                className="px-4 py-2.5 bg-ink-green text-white font-mono text-sm font-medium rounded hover:bg-ink-green-hover disabled:bg-ink-border disabled:text-ink-muted transition-all"
+                className="act act-primary"
               >
-                Use Path
+                Use path
               </button>
             </div>
           )}
@@ -1635,7 +1618,7 @@ export default function SettingsPage() {
                   setSelectedPath(settings.invoiceFolderPath || "");
                   setValidation(null);
                 }}
-                className="px-4 py-2 text-sm font-mono text-ink-muted hover:text-ink-black transition-colors"
+                className="act"
               >
                 Cancel
               </button>
@@ -1643,15 +1626,11 @@ export default function SettingsPage() {
             <button
               onClick={handleSave}
               disabled={!canSave || saving}
-              className={`px-5 py-2.5 text-sm font-mono font-medium rounded transition-all ${
-                canSave && !saving
-                  ? "bg-ink-green text-white hover:bg-ink-green-hover active:scale-[0.98]"
-                  : "bg-ink-border text-ink-muted cursor-not-allowed"
-              }`}
+              className="act act-primary"
             >
               {saving ? (
-                <span className="flex items-center gap-2">
-                  <span className="w-3 h-3 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-3 h-3 border-2 border-current border-t-transparent rounded-full animate-spin" />
                   Saving…
                 </span>
               ) : (
@@ -1712,33 +1691,34 @@ export default function SettingsPage() {
                   setTsSelectedPath("");
                   setTsValidation(null);
                 }}
-                className="text-xs font-mono text-ink-muted hover:text-ink-red transition-colors px-2 py-1"
+                className="act act-icon"
                 title="Remove folder"
+                aria-label="Remove folder"
               >
-                ✕
+                <CloseIcon />
               </button>
             )}
           </div>
 
           {/* Action buttons */}
-          <div className="flex flex-wrap gap-3">
+          <div className="flex flex-wrap gap-2">
             <button
               onClick={() => openBrowser("tripsheets")}
-              className="flex items-center gap-2 px-5 py-3 bg-ink-black text-white font-mono text-sm font-medium rounded hover:bg-ink-black/90 active:scale-[0.98] transition-all"
+              className="act act-primary"
             >
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                 <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
               </svg>
-              Browse Folders
+              Browse folders
             </button>
             <button
               onClick={() => setTsShowManualInput(!tsShowManualInput)}
-              className="flex items-center gap-2 px-4 py-3 border border-ink-border text-ink-muted font-mono text-sm rounded hover:text-ink-black hover:border-ink-muted-light transition-all"
+              className="act"
             >
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                 <path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" />
               </svg>
-              Type Path
+              Type path
             </button>
           </div>
 
@@ -1756,10 +1736,10 @@ export default function SettingsPage() {
                       setBrowserTarget("tripsheets");
                       selectFolder(root.path);
                     }}
-                    className="flex items-center gap-2 px-3 py-2 bg-ink-surface border border-ink-border rounded text-xs font-mono text-ink-muted hover:text-ink-black hover:border-ink-muted-light transition-all group"
+                    className="act group"
                   >
                     <span>{root.icon}</span>
-                    <span className="group-hover:text-ink-black transition-colors">{root.label}</span>
+                    <span>{root.label}</span>
                   </button>
                 ))}
               </div>
@@ -1768,22 +1748,22 @@ export default function SettingsPage() {
 
           {/* Manual path input (toggle) */}
           {tsShowManualInput && (
-            <div className="flex gap-2 animate-fade-in">
+            <div className="flex items-center gap-2 animate-fade-in">
               <input
                 type="text"
                 value={tsManualPath}
                 onChange={(e) => setTsManualPath(e.target.value)}
                 onKeyDown={(e) => e.key === "Enter" && handleTsManualSubmit()}
                 placeholder="C:\TripSheets  or  OneDrive path"
-                className="flex-1 px-4 py-2.5 bg-ink-surface border border-ink-border rounded font-mono text-sm text-ink-black placeholder:text-ink-muted-light focus:outline-none focus:border-ink-green focus:ring-1 focus:ring-ink-green/20 transition-colors"
+                className="flex-1 px-3 py-1.5 bg-ink-surface border border-ink-border rounded font-mono text-sm text-ink-black placeholder:text-ink-muted-light focus:outline-none focus:border-ink-green focus:ring-1 focus:ring-ink-green/20 transition-colors"
                 autoFocus
               />
               <button
                 onClick={handleTsManualSubmit}
                 disabled={!tsManualPath.trim()}
-                className="px-4 py-2.5 bg-ink-green text-white font-mono text-sm font-medium rounded hover:bg-ink-green-hover disabled:bg-ink-border disabled:text-ink-muted transition-all"
+                className="act act-primary"
               >
-                Use Path
+                Use path
               </button>
             </div>
           )}
@@ -1850,7 +1830,7 @@ export default function SettingsPage() {
                   setTsSelectedPath(settings.tripSheetFolderPath || "");
                   setTsValidation(null);
                 }}
-                className="px-4 py-2 text-sm font-mono text-ink-muted hover:text-ink-black transition-colors"
+                className="act"
               >
                 Cancel
               </button>
@@ -1858,15 +1838,11 @@ export default function SettingsPage() {
             <button
               onClick={handleTsSave}
               disabled={!tsCanSave || tsSaving}
-              className={`px-5 py-2.5 text-sm font-mono font-medium rounded transition-all ${
-                tsCanSave && !tsSaving
-                  ? "bg-ink-green text-white hover:bg-ink-green-hover active:scale-[0.98]"
-                  : "bg-ink-border text-ink-muted cursor-not-allowed"
-              }`}
+              className="act act-primary"
             >
               {tsSaving ? (
-                <span className="flex items-center gap-2">
-                  <span className="w-3 h-3 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-3 h-3 border-2 border-current border-t-transparent rounded-full animate-spin" />
                   Saving…
                 </span>
               ) : (
@@ -1921,7 +1897,7 @@ export default function SettingsPage() {
             </div>
             <button
               onClick={() => openBrowser("collections")}
-              className="px-3 py-1.5 text-xs font-mono border border-ink-border rounded hover:bg-ink-card transition-colors shrink-0"
+              className="act shrink-0"
             >
               Browse
             </button>
@@ -1938,12 +1914,12 @@ export default function SettingsPage() {
                 if (e.key === "Enter") handleColTest();
               }}
               placeholder={"C:\\Signex\\Collections  or  \\\\server\\share\\Collections"}
-              className="flex-1 px-3 py-2.5 bg-ink-card border border-ink-border rounded font-mono text-sm focus:border-ink-green outline-none"
+              className="flex-1 px-3 py-1.5 bg-ink-card border border-ink-border rounded font-mono text-sm focus:border-ink-green outline-none"
             />
             <button
               onClick={() => handleColTest()}
               disabled={!colManualPath.trim() && !colSelectedPath}
-              className="px-4 py-2.5 text-sm font-mono border border-ink-border rounded hover:bg-ink-surface transition-colors disabled:opacity-40"
+              className="act"
             >
               Test
             </button>
@@ -1998,7 +1974,7 @@ export default function SettingsPage() {
                   setColSelectedPath(settings.collectionsFolderPath || "");
                   setColValidation(null);
                 }}
-                className="px-4 py-2 text-sm font-mono text-ink-muted hover:text-ink-black transition-colors"
+                className="act"
               >
                 Cancel
               </button>
@@ -2006,13 +1982,9 @@ export default function SettingsPage() {
             <button
               onClick={handleColSave}
               disabled={!colCanSave || colSaving}
-              className={`px-5 py-2.5 text-sm font-mono font-medium rounded transition-all ${
-                colCanSave && !colSaving
-                  ? "bg-ink-green text-white hover:bg-ink-green-hover active:scale-[0.98]"
-                  : "bg-ink-border text-ink-muted cursor-not-allowed"
-              }`}
+              className="act act-primary"
             >
-              {colSaving ? "Saving…" : "Save Changes"}
+              {colSaving ? "Saving…" : "Save changes"}
             </button>
           </div>
         </div>
@@ -2045,12 +2017,10 @@ export default function SettingsPage() {
               </div>
               <button
                 onClick={() => setBrowserOpen(false)}
-                className="w-8 h-8 flex items-center justify-center rounded hover:bg-ink-surface transition-colors text-ink-muted hover:text-ink-black"
+                className="act act-icon"
+                aria-label="Close"
               >
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                  <line x1="18" y1="6" x2="6" y2="18" />
-                  <line x1="6" y1="6" x2="18" y2="18" />
-                </svg>
+                <CloseIcon />
               </button>
             </div>
 
@@ -2096,9 +2066,9 @@ export default function SettingsPage() {
                     )}
                   <button
                     onClick={() => selectFolder(browseData.current)}
-                    className="px-3 py-1.5 bg-ink-green text-white text-xs font-mono font-medium rounded hover:bg-ink-green-hover active:scale-[0.98] transition-all"
+                    className="act act-primary"
                   >
-                    Select This Folder
+                    Select this folder
                   </button>
                 </div>
               </div>

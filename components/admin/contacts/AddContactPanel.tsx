@@ -216,10 +216,10 @@ export function AddContactPanel({ open, onClose, onSaved, contact }: AddContactP
           </h2>
           <button
             onClick={onClose}
-            className="w-8 h-8 flex items-center justify-center rounded-lg hover:bg-zinc-100 transition-colors text-zinc-400 hover:text-zinc-700"
+            className="act act-icon"
             aria-label="Close panel"
           >
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
               <path d="M18 6 6 18M6 6l12 12" />
             </svg>
           </button>
@@ -307,18 +307,18 @@ export function AddContactPanel({ open, onClose, onSaved, contact }: AddContactP
                   </p>
                 </div>
               </div>
-              <div className="flex gap-2">
+              <div className="flex justify-end gap-2">
                 <button
                   type="button"
                   onClick={() => setDuplicate(null)}
-                  className="flex-1 text-xs px-3 py-2 rounded-lg border border-amber-300 text-amber-800 hover:bg-amber-100 transition-colors font-medium"
+                  className="act"
                 >
                   Cancel
                 </button>
                 <button
                   type="button"
                   onClick={() => { setDuplicate(null); submit(true); }}
-                  className="flex-1 text-xs px-3 py-2 rounded-lg bg-amber-600 text-white hover:bg-amber-700 transition-colors font-medium"
+                  className="act act-warn"
                 >
                   Save anyway
                 </button>
@@ -328,11 +328,14 @@ export function AddContactPanel({ open, onClose, onSaved, contact }: AddContactP
         </form>
 
         {/* Footer */}
-        <div className="px-6 py-4 border-t border-zinc-100">
+        <div className="px-6 py-4 border-t border-zinc-100 flex justify-end gap-2">
+          <button type="button" onClick={onClose} className="act">
+            Cancel
+          </button>
           <button
             onClick={() => submit()}
             disabled={saving || !form.companyName.trim()}
-            className="w-full py-2.5 bg-zinc-900 text-white text-sm font-medium rounded-lg hover:bg-zinc-800 disabled:opacity-50 disabled:cursor-not-allowed transition-colors font-mono"
+            className="act act-primary"
           >
             {saving ? "Saving…" : isEdit ? "Save changes" : "Add contact"}
           </button>

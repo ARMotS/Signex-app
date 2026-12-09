@@ -1,6 +1,7 @@
 "use client";
 
 import { useRef, useState } from "react";
+import { UploadIcon } from "@/components/ui/ActIcons";
 
 interface UploadRow {
   key: string;
@@ -99,8 +100,9 @@ export default function CollectionSheetUpload({ onChanged }: { onChanged: () => 
         type="button"
         disabled={busy}
         onClick={() => input.current?.click()}
-        className="px-4 py-2.5 font-mono text-sm font-medium rounded transition-all bg-ink-green text-white hover:bg-ink-green-hover disabled:opacity-50"
+        className="act act-primary"
       >
+        <UploadIcon />
         {busy ? "Uploading…" : "Upload collection sheet"}
       </button>
 

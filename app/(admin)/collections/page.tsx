@@ -12,6 +12,7 @@ import { useLiveSync } from "@/hooks/useLiveSync";
 import ConfirmDialog from "@/components/ui/ConfirmDialog";
 import Pager from "@/components/ui/Pager";
 import StatusTabs from "@/components/ui/StatusTabs";
+import PageHeader from "@/components/ui/PageHeader";
 
 /**
  * The dispatcher's collections view and the credit-return report accounts
@@ -224,13 +225,14 @@ function FolderPanel({ refreshKey }: { refreshKey: number }) {
             {listing?.folderPath || "No folder chosen"}
           </p>
         </div>
-        <div className="flex flex-wrap items-center gap-1 text-xs font-mono">
+        <div className="flex flex-wrap items-center gap-1.5">
           <button
             onClick={() => {
               setShowSigned(false);
               setOpen(true);
             }}
-            className={`px-2.5 py-1 rounded ${!showSigned ? "bg-ink-surface text-ink-black" : "text-ink-muted hover:text-ink-black"}`}
+            aria-pressed={!showSigned}
+            className={`act ${!showSigned ? "act-on" : ""}`}
           >
             Pending ({listing?.pending.length ?? 0})
           </button>
@@ -239,19 +241,20 @@ function FolderPanel({ refreshKey }: { refreshKey: number }) {
               setShowSigned(true);
               setOpen(true);
             }}
-            className={`px-2.5 py-1 rounded ${showSigned ? "bg-ink-surface text-ink-black" : "text-ink-muted hover:text-ink-black"}`}
+            aria-pressed={showSigned}
+            className={`act ${showSigned ? "act-on" : ""}`}
           >
             Signed ({listing?.signed.length ?? 0})
           </button>
           <button
             onClick={load}
             disabled={loading}
-            className="ml-2 px-3 py-1.5 border border-ink-border rounded hover:bg-ink-surface transition-colors disabled:opacity-40"
+            className="act ml-1.5"
           >
             {loading ? "Reading…" : "Refresh"}
           </button>
           {open && (
-            <button onClick={() => setOpen(false)} className="px-2.5 py-1 rounded text-ink-muted hover:text-ink-black">
+            <button onClick={() => setOpen(false)} className="act">
               Hide
             </button>
           )}
@@ -261,7 +264,7 @@ function FolderPanel({ refreshKey }: { refreshKey: number }) {
       {error ? (
         <div className="px-4 py-3 bg-ink-red-dim border-t border-ink-border">
           <p className="text-[13px] font-mono text-ink-red break-words">{error}</p>
-          <a href="/settings" className="text-xs font-mono text-ink-muted hover:text-ink-black underline">
+          <a href="/settings" className="act mt-2">
             Open Settings
           </a>
         </div>
@@ -288,7 +291,7 @@ function FolderPanel({ refreshKey }: { refreshKey: number }) {
                 href={`/api/collections/document/${encodeURIComponent(d.filename)}${showSigned ? "?signed=true" : ""}`}
                 target="_blank"
                 rel="noreferrer"
-                className="text-[11px] font-mono text-ink-violet hover:underline shrink-0"
+                className="act shrink-0"
               >
                 Open
               </a>
@@ -300,7 +303,7 @@ function FolderPanel({ refreshKey }: { refreshKey: number }) {
                     setDeleteError(null);
                     setDeleting(d.filename);
                   }}
-                  className="text-[11px] font-mono text-ink-muted hover:text-ink-red shrink-0"
+                  className="act act-danger shrink-0"
                   aria-label={`Delete ${d.filename}`}
                 >
                   Delete
@@ -457,20 +460,18 @@ export default function CollectionsPage() {
 
   return (
     <div className="animate-fade-in">
-      <div className="mb-4 flex flex-wrap items-start gap-3">
-        <div className="flex-1 min-w-[16rem]">
-          <h1 className="font-mono text-lg font-medium text-ink-black">Collections</h1>
-          <p className="text-sm text-ink-muted mt-1">
-            Credit returns and uplifts, across live trips and closed-out ones.
-          </p>
-        </div>
-        <CollectionSheetUpload
-          onChanged={() => {
-            list.reload();
-            setFolderKey((k) => k + 1);
-          }}
-        />
-      </div>
+      <PageHeader
+        title="Collections"
+        description="Credit returns and uplifts, across live trips and closed-out ones."
+        actions={
+          <CollectionSheetUpload
+            onChanged={() => {
+              list.reload();
+              setFolderKey((k) => k + 1);
+            }}
+          />
+        }
+      />
 
       {/* ── Summary ─────────────────────────────────────────── */}
       {counts && (

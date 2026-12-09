@@ -5,6 +5,7 @@ import { useLiveSync } from "@/hooks/useLiveSync";
 import Link from "next/link";
 import { DocChip, TripSourceBadge } from "@/components/ui/Chips";
 import Pager from "@/components/ui/Pager";
+import PageHeader from "@/components/ui/PageHeader";
 import type { CourierOverview } from "@/lib/courier-confirm";
 
 /** Active trip sheets and the email queue: rows per page. */
@@ -388,19 +389,15 @@ export default function DashboardPage() {
   return (
     <div className="animate-fade-in">
       {/* Header */}
-      <div className="mb-6">
-        <h1 className="font-mono text-2xl font-medium text-ink-black tracking-tight">
-          Dashboard
-        </h1>
-        <p className="text-sm text-ink-muted mt-1">
-          {new Date().toLocaleDateString("en-ZA", {
-            weekday: "long",
-            year: "numeric",
-            month: "long",
-            day: "numeric",
-          })}
-        </p>
-      </div>
+      <PageHeader
+        title="Dashboard"
+        description={new Date().toLocaleDateString("en-ZA", {
+          weekday: "long",
+          year: "numeric",
+          month: "long",
+          day: "numeric",
+        })}
+      />
 
       {loading && (
         <div className="flex items-center justify-center py-16">
@@ -522,7 +519,7 @@ export default function DashboardPage() {
               <span className="text-sm font-mono text-ink-red flex-1">{error}</span>
               <button
                 onClick={() => setError(null)}
-                className="text-xs font-mono text-ink-red/70 hover:text-ink-red"
+                className="act"
               >
                 Dismiss
               </button>
@@ -663,7 +660,7 @@ export default function DashboardPage() {
                     </div>
                     <button
                       onClick={() => setTab("emails")}
-                      className="text-xs font-mono text-ink-muted hover:text-ink-black transition-colors"
+                      className="act shrink-0"
                     >
                       Open queue →
                     </button>
@@ -906,7 +903,7 @@ export default function DashboardPage() {
                     <button
                       onClick={handleSendAll}
                       disabled={sendingAll}
-                      className="flex items-center gap-2 px-4 py-2 bg-ink-green text-white font-mono text-xs font-medium rounded hover:bg-ink-green-hover active:scale-[0.98] transition-all disabled:opacity-50 shrink-0"
+                      className="act act-primary shrink-0"
                     >
                       {sendingAll ? (
                         <>
@@ -1011,16 +1008,13 @@ function CompletedTripsReport({
     <div className="animate-fade-in space-y-4">
       {/* Filters — one row, above the charts */}
       <div className="flex items-center justify-between gap-3 flex-wrap bg-ink-card border border-ink-border rounded px-4 py-3">
-        <div className="flex items-center gap-1">
+        <div className="flex flex-wrap items-center gap-1.5">
           {(Object.keys(RANGE_LABELS) as ReportRange[]).map((r) => (
             <button
               key={r}
               onClick={() => onRangeChange(r)}
-              className={`px-3 py-1.5 text-xs font-mono rounded transition-colors ${
-                range === r
-                  ? "bg-ink-black text-white"
-                  : "text-ink-muted hover:text-ink-black hover:bg-ink-surface"
-              }`}
+              aria-pressed={range === r}
+              className={`act ${range === r ? "act-on" : ""}`}
             >
               {RANGE_LABELS[r]}
             </button>
@@ -1035,7 +1029,7 @@ function CompletedTripsReport({
             id="driver-filter"
             value={driverId}
             onChange={(e) => onDriverChange(e.target.value)}
-            className="px-3 py-1.5 text-xs font-mono bg-white border border-ink-border rounded focus:outline-none focus:border-ink-green transition-colors"
+            className="h-6 px-2 text-[11px] font-mono bg-white border border-[var(--act-border)] rounded-md focus:outline-none focus:border-ink-green transition-colors"
           >
             <option value="">All drivers</option>
             {(data?.drivers ?? []).map((d) => (
@@ -1342,7 +1336,7 @@ function CourierCard({ courier }: { courier: CourierOverview }) {
             </span>
           )}
         </div>
-        <Link href="/courier" className="text-xs font-mono text-ink-muted hover:text-ink-black transition-colors">
+        <Link href="/courier" className="act shrink-0">
           Open courier →
         </Link>
       </div>
@@ -1456,14 +1450,14 @@ function EmailQueueRow({
         <button
           onClick={onSend}
           disabled={state === "sending" || state === "sent"}
-          className={`flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-mono font-medium transition-all shrink-0 ${
+          className={`act shrink-0 ${
             state === "sent"
-              ? "bg-ink-green-dim text-ink-green border border-ink-green/20 cursor-default"
+              ? "act-green"
               : state === "failed"
-              ? "bg-ink-red-dim text-ink-red border border-ink-red/20 hover:bg-ink-red/10"
+              ? "act-red"
               : state === "sending"
-              ? "bg-ink-surface text-ink-muted border border-ink-border cursor-wait"
-              : "bg-ink-green text-white hover:bg-ink-green-hover active:scale-[0.98]"
+              ? "cursor-wait"
+              : "act-primary"
           }`}
         >
           {state === "sending" && (
@@ -1486,7 +1480,7 @@ function EmailQueueRow({
       ) : (
         <a
           href="/contacts"
-          className="px-3 py-1.5 rounded text-xs font-mono font-medium border border-ink-amber/30 text-ink-amber hover:bg-ink-amber-dim transition-all shrink-0"
+          className="act act-amber shrink-0"
           title="Add an email address to this contact first"
         >
           Add address

@@ -5,6 +5,7 @@ import UsernameField, { type UsernameStatus } from "@/components/UsernameField";
 import { StatusBadge } from "@/components/ui/Chips";
 import { validatePassword, PASSWORD_HINT } from "@/lib/credentials";
 import { relativeTime } from "@/lib/relative-time";
+import PageHeader from "@/components/ui/PageHeader";
 
 /**
  * COMPANY_ADMIN: the branch admins allocated to it, with their usernames and
@@ -79,12 +80,10 @@ export default function MyAdminsPage() {
 
   return (
     <div className="max-w-5xl">
-      <div className="mb-6">
-        <h1 className="font-mono text-lg font-medium text-ink-black">My admins</h1>
-        <p className="text-sm text-ink-muted font-mono mt-1">
-          The branch admins allocated to you. You can change their usernames and reset their passwords.
-        </p>
-      </div>
+      <PageHeader
+        title="My admins"
+        description="The branch admins allocated to you. You can change their usernames and reset their passwords."
+      />
 
       {success && (
         <div className="flex items-center gap-2 px-3 py-2 mb-4 bg-ink-green-dim rounded border border-ink-green/20">

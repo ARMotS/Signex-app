@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import Pager from "@/components/ui/Pager";
 import { StatusBadge } from "@/components/ui/Chips";
+import PageHeader from "@/components/ui/PageHeader";
 
 /**
  * COMPANY_ADMIN: its allocated branches side by side, read-only — today's
@@ -100,13 +101,12 @@ export default function MyBranchesPage() {
 
   return (
     <div className="max-w-6xl">
-      <div className="mb-5">
-        <h1 className="font-mono text-lg font-medium text-ink-black">My branches</h1>
-        <p className="text-sm text-ink-muted font-mono mt-1">
-          Every branch allocated to you, side by side. Open a branch to work in it.
-        </p>
-      </div>
-      <div className="flex gap-1 mb-5" role="tablist" aria-label="View">
+      <PageHeader
+        className="mb-4"
+        title="My branches"
+        description="Every branch allocated to you, side by side. Open a branch to work in it."
+      />
+      <div className="flex gap-1.5 mb-5" role="tablist" aria-label="View">
         {(["overview", "activity"] as const).map((t) => (
           <button
             key={t}
@@ -114,7 +114,7 @@ export default function MyBranchesPage() {
             role="tab"
             aria-selected={tab === t}
             onClick={() => choose(t)}
-            className={`act ${tab === t ? "act-primary" : ""}`}
+            className={`act ${tab === t ? "act-on" : ""}`}
           >
             {t === "overview" ? "Today" : "Activity"}
           </button>

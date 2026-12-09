@@ -19,6 +19,7 @@ import { DocChip, StatusBadge } from "@/components/ui/Chips";
 import CollectionCard, { collectionToInput, nextLineUid, type LocalCollection } from "@/components/admin/trip-builder/CollectionCard";
 import { companyKey } from "@/lib/courier-sheet";
 import { collectionIssues } from "@/lib/trip-draft-input";
+import { CloseIcon } from "@/components/ui/ActIcons";
 import {
   EDIT_CUSTOMER_MAX,
   isStopLocked,
@@ -252,7 +253,7 @@ function AddInvoices({ trip, onClose, onDone }: { trip: EditableTrip; onClose: (
               <StatusBadge tone="green">Stop {numbers.get(`new:${r.key}`) ?? "?"}</StatusBadge>
               <button
                 type="button"
-                className="ml-auto text-xs font-mono text-ink-muted hover:text-ink-red"
+                className="act act-danger ml-auto"
                 onClick={() => setRows(rows.filter((x) => x.key !== r.key))}
                 disabled={saving}
               >
@@ -778,7 +779,7 @@ export default function LiveTripEdit({ trip, onChanged }: { trip: EditableTrip; 
         {edits.length > 0 && (
           <button
             type="button"
-            className="ml-auto text-[11px] font-mono text-ink-muted hover:text-ink-black"
+            className="act ml-auto"
             onClick={() => setShowEdits(!showEdits)}
             aria-expanded={showEdits}
           >
@@ -789,8 +790,8 @@ export default function LiveTripEdit({ trip, onChanged }: { trip: EditableTrip; 
       {notice && (
         <p className="mt-2 text-xs text-ink-green flex items-center gap-2">
           {notice}
-          <button type="button" className="text-ink-muted hover:text-ink-black" onClick={() => setNotice(null)} aria-label="Dismiss">
-            ×
+          <button type="button" className="act act-icon" onClick={() => setNotice(null)} aria-label="Dismiss">
+            <CloseIcon />
           </button>
         </p>
       )}

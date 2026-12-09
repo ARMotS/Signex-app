@@ -94,16 +94,16 @@ export function MatchReviewPanel({ matches, onConfirm, onSkip }: MatchReviewPane
         ))}
       </div>
 
-      <div className="px-5 py-4 border-t border-zinc-100 flex gap-3">
+      <div className="px-5 py-4 border-t border-zinc-100 flex justify-end gap-2">
         <button
           onClick={onSkip}
-          className="flex-1 py-2 text-sm border border-zinc-200 rounded-lg text-zinc-600 hover:bg-zinc-50 transition-colors font-medium"
+          className="act"
         >
           Skip
         </button>
         <button
           onClick={handleConfirm}
-          className="flex-1 py-2 text-sm bg-zinc-900 text-white rounded-lg hover:bg-zinc-800 transition-colors font-medium font-mono"
+          className="act act-primary"
         >
           Confirm &amp; deploy
         </button>

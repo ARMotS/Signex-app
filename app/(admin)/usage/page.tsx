@@ -4,6 +4,7 @@ import { Fragment, useCallback, useEffect, useState } from "react";
 import { StatusBadge } from "@/components/ui/Chips";
 import Pager from "@/components/ui/Pager";
 import { relativeTime } from "@/lib/relative-time";
+import PageHeader from "@/components/ui/PageHeader";
 
 /**
  * Who uses Signex: per branch, and per account within it, over the last 7 or
@@ -88,14 +89,11 @@ export default function UsagePage() {
 
   return (
     <div className="max-w-6xl">
-      <div className="flex flex-wrap items-start gap-3 mb-5">
-        <div className="flex-1 min-w-[16rem]">
-          <h1 className="font-mono text-lg font-medium text-ink-black">Usage</h1>
-          <p className="text-sm text-ink-muted font-mono mt-1">
-            Who is using Signex in each branch: sign-ins, deliveries signed and activity. Open a branch for its people.
-          </p>
-        </div>
-        <div className="flex gap-1" role="tablist" aria-label="Period">
+      <PageHeader
+        title="Usage"
+        description="Who is using Signex in each branch: sign-ins, deliveries signed and activity. Open a branch for its people."
+        actions={
+        <div className="flex gap-1.5" role="tablist" aria-label="Period">
           {[7, 30].map((d) => (
             <button
               key={d}
@@ -103,13 +101,14 @@ export default function UsagePage() {
               role="tab"
               aria-selected={days === d}
               onClick={() => setDays(d)}
-              className={`act ${days === d ? "act-primary" : ""}`}
+              className={`act ${days === d ? "act-on" : ""}`}
             >
               Last {d} days
             </button>
           ))}
         </div>
-      </div>
+        }
+      />
 
       {error && <p className="text-sm font-mono text-ink-red mb-3">{error}</p>}
       {!branches ? (

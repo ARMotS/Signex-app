@@ -5,6 +5,7 @@ import Pager from "@/components/ui/Pager";
 import { StatusBadge } from "@/components/ui/Chips";
 import { relativeTime } from "@/lib/relative-time";
 import { deviceLabel } from "@/lib/device-label";
+import PageHeader from "@/components/ui/PageHeader";
 
 /**
  * Devices: where each account is signed in, and signing a device out from
@@ -197,13 +198,10 @@ export default function DevicesPage() {
 
   return (
     <div className="max-w-5xl">
-      <div className="mb-5">
-        <h1 className="font-mono text-lg font-medium text-ink-black">Devices</h1>
-        <p className="text-sm text-ink-muted font-mono mt-1">
-          Where each account is signed in. Sign a device out if it is lost, shared or no longer used — it will need
-          the password to get back in.
-        </p>
-      </div>
+      <PageHeader
+        title="Devices"
+        description="Where each account is signed in. Sign a device out if it is lost, shared or no longer used — it will need the password to get back in."
+      />
 
       {notice && (
         <div className="flex items-center gap-2 px-3 py-2 mb-4 bg-ink-green-dim rounded border border-ink-green/20">

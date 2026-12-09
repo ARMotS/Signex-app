@@ -9,6 +9,8 @@ import { applyFilter, toCsv, type FilterAccessors, type FilterState } from "@/li
 import { useRecordFilters } from "@/hooks/useRecordFilters";
 import { useLiveSync } from "@/hooks/useLiveSync";
 import Pager from "@/components/ui/Pager";
+import PageHeader from "@/components/ui/PageHeader";
+import { EditIcon, TrashIcon, UploadIcon } from "@/components/ui/ActIcons";
 import BulkEditDialog, { type BulkColumn, type BulkRow } from "@/components/admin/BulkEditDialog";
 import { MAX_BULK_ROWS, type BulkRowResult } from "@/lib/bulk-edit";
 
@@ -721,31 +723,17 @@ export default function InvoicesPage() {
 
   return (
     <div className="animate-fade-in">
-      <div className="flex items-start justify-between mb-8 gap-4">
-        <div className="flex items-center gap-3">
-          <div>
-            <h1 className="font-mono text-2xl font-medium text-ink-black tracking-tight">
-              Invoices
-            </h1>
-            <p className="text-sm text-ink-muted mt-1">
-              {loading
-                ? "Loading…"
-                : error
-                ? "Error loading invoices"
-                : `${data?.count ?? 0} invoices in ${data?.source === "onedrive" ? "the OneDrive folder" : "the local folder"}`}
-            </p>
-          </div>
-          <button
-            onClick={syncInvoices}
-            disabled={syncing || loading}
-            title="Sync from folder"
-            className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-mono text-ink-muted bg-ink-card border border-ink-border rounded hover:text-ink-black hover:border-ink-black/30 transition-all disabled:opacity-50 disabled:cursor-not-allowed"
-          >
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={syncing ? "animate-spin" : ""}>
-              <path d="M21.5 2v6h-6M2.5 22v-6h6M2 11.5a10 10 0 0 1 18.8-4.3M22 12.5a10 10 0 0 1-18.8 4.2" />
-            </svg>
-            {syncing ? "Syncing…" : "Sync"}
-          </button>
+      <PageHeader
+        title="Invoices"
+        description={
+          loading
+            ? "Loading…"
+            : error
+            ? "Error loading invoices"
+            : `${data?.count ?? 0} invoices in ${data?.source === "onedrive" ? "the OneDrive folder" : "the local folder"}`
+        }
+        actions={
+          <>
           <input
             ref={uploadInputRef}
             type="file"
@@ -763,43 +751,25 @@ export default function InvoicesPage() {
             onClick={() => uploadInputRef.current?.click()}
             disabled={uploading || loading}
             title="Add invoice PDFs to the folder above"
-            className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-mono text-ink-muted bg-ink-card border border-ink-border rounded hover:text-ink-black hover:border-ink-black/30 transition-all disabled:opacity-50 disabled:cursor-not-allowed"
+            className="act"
           >
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-              <polyline points="17 8 12 3 7 8" />
-              <line x1="12" y1="3" x2="12" y2="15" />
-            </svg>
-            {uploading ? "Uploading…" : "Upload"}
+            <UploadIcon />
+            {uploading ? "Uploading…" : "Upload invoices"}
           </button>
-        </div>
-        {/* Filter pills */}
-        <div className="flex gap-1 bg-ink-card border border-ink-border rounded p-0.5">
-          {(["ALL", "SIGNED", "UNSIGNED"] as const).map((f) => {
-            const isActive = filter === f;
-            const btnClass = [
-              "px-3 py-1.5 text-xs font-mono rounded transition-colors flex items-center gap-1.5",
-              isActive ? "bg-ink-black text-white" : "text-ink-muted hover:text-ink-black",
-            ].join(" ");
-            const countClass = [
-              "text-[10px]",
-              isActive ? "text-white/60" : "text-ink-muted",
-            ].join(" ");
-            return (
-              <button
-                key={f}
-                onClick={() => handleFilterChange(f)}
-                className={btnClass}
-              >
-                {f === "ALL" ? "All" : f === "SIGNED" ? "Signed" : "Unsigned"}
-                <span className={countClass}>
-                  {error ? "—" : filterCounts[f]}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-      </div>
+          <button
+            onClick={syncInvoices}
+            disabled={syncing || loading}
+            title="Sync from folder"
+            className="act act-primary"
+          >
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" className={syncing ? "animate-spin" : ""}>
+              <path d="M21.5 2v6h-6M2.5 22v-6h6M2 11.5a10 10 0 0 1 18.8-4.3M22 12.5a10 10 0 0 1-18.8 4.2" />
+            </svg>
+            {syncing ? "Syncing…" : "Sync"}
+          </button>
+          </>
+        }
+      />
 
       {/* Folder path indicator */}
       {data?.folder && (
@@ -836,7 +806,7 @@ export default function InvoicesPage() {
             </p>
             <button
               onClick={() => setUploadResults([])}
-              className="text-xs font-mono text-ink-muted hover:text-ink-black transition-colors"
+              className="act"
             >
               Dismiss
             </button>
@@ -881,13 +851,13 @@ export default function InvoicesPage() {
           </p>
           <button
             onClick={selectDuplicateInvoices}
-            className="flex items-center gap-1.5 px-3 py-1 text-[11px] font-mono font-medium text-ink-amber bg-white/60 border border-ink-amber/20 rounded hover:bg-white hover:border-ink-amber/40 transition-all"
+            className="act act-amber"
           >
-            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
               <polyline points="9 11 12 14 22 4" />
               <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11" />
             </svg>
-            Select Duplicates
+            Select duplicates
           </button>
         </div>
       )}
@@ -895,6 +865,19 @@ export default function InvoicesPage() {
       {/* Search toolbar. Rendered above the empty state as well as the table —
           a query that matches nothing would otherwise take its own clear
           button off the page with it. */}
+      <div className="flex flex-wrap items-center gap-1.5 mb-2">
+        {(["ALL", "SIGNED", "UNSIGNED"] as const).map((f) => (
+          <button
+            key={f}
+            onClick={() => handleFilterChange(f)}
+            aria-pressed={filter === f}
+            className={`act ${filter === f ? "act-on" : ""}`}
+          >
+            {f === "ALL" ? "All" : f === "SIGNED" ? "Signed" : "Unsigned"}
+            <span className="opacity-70">{error ? "—" : filterCounts[f]}</span>
+          </button>
+        ))}
+      </div>
       {!loading && !error && data && data.count > 0 && (
         <RecordFilterBar
           state={filters}
@@ -924,7 +907,7 @@ export default function InvoicesPage() {
           </p>
           <button
             onClick={() => setDeleteNotice(null)}
-            className="text-xs font-mono text-ink-muted hover:text-ink-black shrink-0"
+            className="act shrink-0"
           >
             Dismiss
           </button>
@@ -985,7 +968,7 @@ export default function InvoicesPage() {
               </p>
               <button
                 onClick={() => setFilters({ ...filters, q: "", status: [], from: "", to: "", preset: "", customer: "", flag: false })}
-                className="mt-4 px-3 py-1.5 text-xs font-mono text-ink-muted bg-ink-surface border border-ink-border rounded hover:text-ink-black hover:border-ink-black/30 transition-all"
+                className="act mt-4"
               >
                 Clear search and filters
               </button>
@@ -1104,14 +1087,11 @@ export default function InvoicesPage() {
                                 error: null,
                               })
                             }
-                            className="shrink-0 text-ink-muted hover:text-ink-black transition-colors"
+                            className="act act-icon shrink-0"
                             title="Correct the invoice date or customer"
                             aria-label={`Edit invoice ${inv.invoiceNumber}`}
                           >
-                            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                              <path d="M12 20h9" />
-                              <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" />
-                            </svg>
+                            <EditIcon />
                           </button>
                         )}
                       </div>
@@ -1168,9 +1148,9 @@ export default function InvoicesPage() {
                         <Link
                           href={`/api/invoices/${encodeURIComponent(inv.filename)}`}
                           target="_blank"
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-mono bg-ink-surface text-ink-muted rounded hover:bg-ink-border hover:text-ink-black transition-all"
+                          className="act"
                         >
-                          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                             <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
                             <circle cx="12" cy="12" r="3" />
                           </svg>
@@ -1180,9 +1160,9 @@ export default function InvoicesPage() {
                           <Link
                             href={`/api/invoices/${encodeURIComponent(inv.filename)}?signed=true`}
                             target="_blank"
-                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-mono bg-ink-green-dim text-ink-green rounded hover:bg-ink-green hover:text-white transition-all"
+                            className="act act-green"
                           >
-                            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                               <path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" />
                             </svg>
                             Signed
@@ -1205,7 +1185,7 @@ export default function InvoicesPage() {
               <div className="flex items-center gap-2">
                 <button
                   onClick={() => setSelectedInvoices(new Set())}
-                  className="px-3 py-1.5 text-xs font-mono text-ink-muted hover:text-ink-black transition-colors"
+                  className="act"
                 >
                   Clear
                 </button>
@@ -1223,13 +1203,10 @@ export default function InvoicesPage() {
                 </button>
                 <button
                   onClick={openDeleteConfirm}
-                  className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-mono font-medium text-white bg-ink-red rounded hover:bg-red-600 transition-all"
+                  className="act act-red"
                 >
-                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                    <polyline points="3 6 5 6 21 6" />
-                    <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
-                  </svg>
-                  Delete Selected
+                  <TrashIcon />
+                  Delete selected
                 </button>
               </div>
             </div>
@@ -1391,27 +1368,27 @@ export default function InvoicesPage() {
                 ))}
               </div>
             </div>
-            <div className="flex justify-end gap-3 px-6 py-4 bg-ink-surface/50 border-t border-ink-border">
+            <div className="flex justify-end gap-2 px-6 py-4 bg-ink-surface/50 border-t border-ink-border">
               <button
                 onClick={closeDeleteConfirm}
-                className="px-4 py-2 text-sm font-mono text-ink-muted hover:text-ink-black transition-colors"
+                className="act"
               >
                 Cancel
               </button>
               <button
                 onClick={handleBatchDeleteInvoices}
                 disabled={deletingInvoices || tripUsage === null}
-                className="flex items-center gap-2 px-4 py-2 text-sm font-mono font-medium text-white bg-ink-red rounded hover:bg-red-600 transition-all disabled:opacity-50"
+                className="act act-red"
               >
                 {deletingInvoices ? (
                   <>
-                    <div className="w-3.5 h-3.5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                    <div className="w-3 h-3 border-2 border-ink-red/30 border-t-ink-red rounded-full animate-spin" />
                     Deleting…
                   </>
                 ) : usageUnsigned.length > 0 ? (
-                  `Delete & Remove ${usageUnsigned.length} Stop${usageUnsigned.length !== 1 ? "s" : ""}`
+                  `Delete & remove ${usageUnsigned.length} stop${usageUnsigned.length !== 1 ? "s" : ""}`
                 ) : (
-                  deleteMode === "original_only" ? "Delete Originals" : "Delete All Copies"
+                  deleteMode === "original_only" ? "Delete originals" : "Delete all copies"
                 )}
               </button>
             </div>
@@ -1453,17 +1430,17 @@ export default function InvoicesPage() {
               </label>
               {editing.error && <p className="text-xs text-ink-red">{editing.error}</p>}
             </div>
-            <div className="flex justify-end gap-3 px-6 py-4 border-t border-ink-border bg-ink-surface/50">
+            <div className="flex justify-end gap-2 px-6 py-4 border-t border-ink-border bg-ink-surface/50">
               <button
                 onClick={() => setEditing(null)}
-                className="px-4 py-2 text-sm font-mono text-ink-muted hover:text-ink-black transition-colors"
+                className="act"
               >
                 Cancel
               </button>
               <button
                 onClick={saveEdit}
                 disabled={editing.saving}
-                className="px-5 py-2 text-sm font-mono font-medium rounded bg-ink-green text-white hover:bg-ink-green-hover disabled:opacity-60"
+                className="act act-primary"
               >
                 {editing.saving ? "Saving…" : "Save"}
               </button>

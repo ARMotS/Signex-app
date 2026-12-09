@@ -490,16 +490,14 @@ export default function MappingWizard({
           <div className="flex-1 min-w-[10rem] text-xs text-ink-muted" aria-live="polite">
             {saveError ? <span className="text-ink-red">{saveError}</span> : blockers[0] ?? (editing && !file ? "Upload a sample to change the columns." : "")}
           </div>
-          <button type="button" onClick={onClose} disabled={saving} className="px-4 py-2 text-sm font-mono text-ink-muted hover:text-ink-black">
+          <button type="button" onClick={onClose} disabled={saving} className="act">
             Cancel
           </button>
           <button
             type="button"
             onClick={save}
             disabled={!canSave}
-            className={`px-5 py-2.5 text-sm font-mono font-medium rounded transition-all ${
-              canSave ? "bg-ink-green text-white hover:bg-ink-green-hover active:scale-[0.98]" : "bg-ink-border text-ink-muted cursor-not-allowed"
-            }`}
+            className="act act-primary"
           >
             {saving ? "Saving…" : editing ? "Save changes" : "Save template"}
           </button>

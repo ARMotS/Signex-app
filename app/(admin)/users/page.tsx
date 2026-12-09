@@ -3,6 +3,8 @@
 import { useState, useEffect } from "react";
 import PasswordInput from "@/components/PasswordInput";
 import Pager from "@/components/ui/Pager";
+import PageHeader from "@/components/ui/PageHeader";
+import { CloseIcon, PlusIcon } from "@/components/ui/ActIcons";
 import UsernameField, { type UsernameStatus } from "@/components/UsernameField";
 import { validatePassword, PASSWORD_HINT } from "@/lib/credentials";
 
@@ -268,21 +270,24 @@ export default function UsersPage() {
 
   return (
     <div className="max-w-6xl">
-      <div className="flex items-center justify-between mb-6">
-        <div>
-          <h1 className="font-mono text-lg font-medium text-ink-black">Users</h1>
-          <p className="text-sm text-ink-muted font-mono mt-1">
+      <PageHeader
+        title="Users"
+        description={
+          <>
             Every admin owns an isolated workspace. They cannot see each other&apos;s
             drivers, contacts, trip sheets or OneDrive.
-          </p>
-        </div>
-        <button
-          onClick={() => { setShowForm(!showForm); setError(""); setSuccess(""); }}
-          className="px-4 py-2 bg-ink-green text-white text-sm font-mono rounded hover:bg-ink-green/90 transition-colors"
-        >
-          {showForm ? "Cancel" : "+ New Admin"}
-        </button>
-      </div>
+          </>
+        }
+        actions={
+          <button
+            onClick={() => { setShowForm(!showForm); setError(""); setSuccess(""); }}
+            className={showForm ? "act" : "act act-primary"}
+          >
+            {!showForm && <PlusIcon />}
+            {showForm ? "Cancel" : "New admin"}
+          </button>
+        }
+      />
 
       {success && (
         <div className="flex items-center gap-2 px-3 py-2 mb-4 bg-ink-green-dim rounded border border-ink-green/20">
@@ -380,9 +385,9 @@ export default function UsersPage() {
               !password ||
               validatePassword(password) !== null
             }
-            className="w-full px-4 py-2.5 bg-ink-green text-white text-sm font-mono rounded hover:bg-ink-green/90 disabled:opacity-50 transition-colors"
+            className="act act-primary w-full justify-center"
           >
-            {submitting ? "Creating..." : "Create Admin Account"}
+            {submitting ? "Creating…" : "Create admin account"}
           </button>
         </form>
       )}
@@ -451,10 +456,10 @@ export default function UsersPage() {
                     </span>
                   </td>
                   <td className="px-4 py-3 whitespace-nowrap">
-                    <div className="flex items-center justify-end gap-2">
+                    <div className="flex items-center justify-end gap-1.5">
                       <button
                         onClick={() => openEdit(user)}
-                        className="px-2.5 py-1 text-xs font-mono text-ink-muted hover:text-ink-black border border-ink-border rounded hover:border-ink-muted-light transition-colors"
+                        className="act"
                       >
                         Edit
                       </button>
@@ -468,7 +473,7 @@ export default function UsersPage() {
                               ? "Block sign-in. Their drivers keep working."
                               : "Allow sign-in again"
                         }
-                        className="px-2.5 py-1 text-xs font-mono text-ink-muted hover:text-ink-black border border-ink-border rounded hover:border-ink-muted-light disabled:opacity-30 disabled:cursor-not-allowed transition-colors"
+                        className={`act ${user.active ? "act-amber" : "act-green"}`}
                       >
                         {togglingId === user.id
                           ? "…"
@@ -480,7 +485,7 @@ export default function UsersPage() {
                         onClick={() => { setError(""); setSuccess(""); setDeleteCounts(null); setDeleteTarget(user); }}
                         disabled={isSelf(user)}
                         title={isSelf(user) ? "You cannot delete your own account" : undefined}
-                        className="px-2.5 py-1 text-xs font-mono text-red-400 border border-red-500/20 rounded hover:bg-red-500/10 disabled:opacity-30 disabled:cursor-not-allowed transition-colors"
+                        className="act act-danger"
                       >
                         Delete
                       </button>
@@ -510,7 +515,7 @@ export default function UsersPage() {
             <form onSubmit={handleEdit} className="p-5 space-y-4">
               <div className="flex items-center justify-between">
                 <h3 className="font-mono text-sm font-medium text-ink-black">Edit User</h3>
-                <button type="button" onClick={() => setEditUser(null)} className="text-ink-muted hover:text-ink-black">✕</button>
+                <button type="button" onClick={() => setEditUser(null)} className="act act-icon" aria-label="Close"><CloseIcon /></button>
               </div>
               <div>
                 <label className="block text-xs font-mono text-ink-muted uppercase tracking-wide mb-1.5">Name</label>
@@ -602,9 +607,9 @@ export default function UsersPage() {
                     : "Changing the role signs them out on every device."}
                 </p>
               </div>
-              <div className="flex justify-end gap-3 pt-1">
+              <div className="flex justify-end gap-2 pt-1">
                 <button type="button" onClick={() => setEditUser(null)}
-                  className="px-4 py-2 text-sm font-mono text-ink-muted hover:text-ink-black transition-colors">
+                  className="act">
                   Cancel
                 </button>
                 <button
@@ -619,8 +624,8 @@ export default function UsersPage() {
                     ) ||
                     (!!editPassword && validatePassword(editPassword) !== null)
                   }
-                  className="px-4 py-2 text-sm font-mono text-white bg-ink-green rounded hover:bg-ink-green/90 disabled:opacity-50 transition-colors">
-                  {savingEdit ? "Saving…" : "Save Changes"}
+                  className="act act-primary">
+                  {savingEdit ? "Saving…" : "Save changes"}
                 </button>
               </div>
             </form>
@@ -655,23 +660,23 @@ export default function UsersPage() {
                       Deactivating them instead is reversible and keeps everything.
                     </span>
                   </p>
-                  <div className="flex justify-end gap-3">
+                  <div className="flex justify-end gap-2">
                     <button
                       onClick={() => { setDeleteTarget(null); setDeleteCounts(null); }}
-                      className="px-4 py-2 text-sm font-mono text-ink-muted hover:text-ink-black transition-colors"
+                      className="act"
                     >
                       Cancel
                     </button>
                     <button
                       onClick={() => { const t = deleteTarget; setDeleteTarget(null); setDeleteCounts(null); if (t) handleToggleActive(t); }}
-                      className="px-4 py-2 text-sm font-mono text-ink-black border border-ink-border rounded hover:bg-ink-surface transition-colors"
+                      className="act act-amber"
                     >
                       Deactivate instead
                     </button>
                     <button
                       onClick={() => handleDelete(true)}
                       disabled={deleting}
-                      className="px-4 py-2 text-sm font-mono text-white bg-red-500 rounded hover:bg-red-600 disabled:opacity-50 transition-colors"
+                      className="act act-red"
                     >
                       {deleting ? "Deleting…" : "Delete everything"}
                     </button>
@@ -683,14 +688,14 @@ export default function UsersPage() {
                   <p className="text-sm text-ink-muted mb-4">
                     <span className="font-mono text-ink-black">{deleteTarget.email}</span> will be permanently removed and can no longer sign in. This cannot be undone.
                   </p>
-                  <div className="flex justify-end gap-3">
+                  <div className="flex justify-end gap-2">
                     <button onClick={() => setDeleteTarget(null)}
-                      className="px-4 py-2 text-sm font-mono text-ink-muted hover:text-ink-black transition-colors">
+                      className="act">
                       Cancel
                     </button>
                     <button onClick={() => handleDelete(false)} disabled={deleting}
-                      className="px-4 py-2 text-sm font-mono text-white bg-red-500 rounded hover:bg-red-600 disabled:opacity-50 transition-colors">
-                      {deleting ? "Deleting…" : "Delete Permanently"}
+                      className="act act-red">
+                      {deleting ? "Deleting…" : "Delete permanently"}
                     </button>
                   </div>
                 </>

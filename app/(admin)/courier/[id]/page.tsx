@@ -12,6 +12,7 @@ import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import CourierStatusBadge, { formatSheetDate, type CourierStatus } from "@/components/admin/courier/CourierStatusBadge";
 import CollectAndSign from "@/components/admin/courier/CollectAndSign";
+import { BackIcon } from "@/components/ui/ActIcons";
 
 interface Issue {
   code: string;
@@ -225,8 +226,9 @@ export default function CourierSheetPage() {
   if (notFound || !sheet) {
     return (
       <div className="animate-fade-in">
-        <Link href="/courier" className="text-sm text-ink-muted hover:text-ink-black">
-          ← Courier
+        <Link href="/courier" className="act">
+          <BackIcon />
+          Courier
         </Link>
         <p className="mt-4 text-sm text-ink-black">Courier trip sheet not found.</p>
       </div>
@@ -245,8 +247,9 @@ export default function CourierSheetPage() {
 
   return (
     <div className="animate-fade-in space-y-5">
-      <Link href="/courier" className="text-sm text-ink-muted hover:text-ink-black">
-        ← Courier
+      <Link href="/courier" className="act">
+        <BackIcon />
+        Courier
       </Link>
 
       {/* Header */}
@@ -570,11 +573,11 @@ export default function CourierSheetPage() {
                 its folder.
               </p>
             </div>
-            <div className="flex justify-end gap-3 px-6 py-4 border-t border-ink-border bg-ink-surface/50">
-              <button type="button" onClick={() => setConfirmDelete(false)} disabled={busy !== null} className="px-4 py-2 text-sm font-mono text-ink-muted hover:text-ink-black">
+            <div className="flex justify-end gap-2 px-6 py-4 border-t border-ink-border bg-ink-surface/50">
+              <button type="button" onClick={() => setConfirmDelete(false)} disabled={busy !== null} className="act">
                 Cancel
               </button>
-              <button type="button" onClick={remove} disabled={busy !== null} className="px-5 py-2.5 text-sm font-mono font-medium rounded bg-ink-red text-white hover:opacity-90">
+              <button type="button" onClick={remove} disabled={busy !== null} className="act act-red">
                 {busy === "delete" ? "Deleting…" : "Delete sheet"}
               </button>
             </div>

@@ -275,7 +275,7 @@ export default function RecordFilterBar({
                   type="button"
                   aria-pressed={on}
                   onClick={() => set({ status: on ? state.status.filter((s) => s !== o.value) : [...state.status, o.value] })}
-                  className={`act ${on ? "!bg-ink-black !text-white !border-ink-black" : ""}`}
+                  className={`act ${on ? "act-on" : ""}`}
                 >
                   {o.label}
                 </button>

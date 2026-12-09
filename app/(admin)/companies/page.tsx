@@ -4,6 +4,8 @@ import { useCallback, useEffect, useState } from "react";
 import UsernameField, { type UsernameStatus } from "@/components/UsernameField";
 import { StatusBadge } from "@/components/ui/Chips";
 import { validatePassword, PASSWORD_HINT } from "@/lib/credentials";
+import PageHeader from "@/components/ui/PageHeader";
+import { PlusIcon } from "@/components/ui/ActIcons";
 
 /**
  * SUPER_ADMIN: companies, the branches they own, their COMPANY_ADMIN accounts
@@ -133,18 +135,21 @@ export default function CompaniesPage() {
 
   return (
     <div className="max-w-5xl">
-      <div className="flex items-start justify-between gap-4 mb-6">
-        <div>
-          <h1 className="font-mono text-lg font-medium text-ink-black">Companies</h1>
-          <p className="text-sm text-ink-muted font-mono mt-1">
+      <PageHeader
+        title="Companies"
+        description={
+          <>
             A company owns branches. Its company admins see only the branch admins you allocate to them — never
             another company&apos;s, and never this console.
-          </p>
-        </div>
-        <button type="button" className="act act-primary shrink-0" onClick={() => setShowNew((v) => !v)}>
-          {showNew ? "Cancel" : "+ New company"}
-        </button>
-      </div>
+          </>
+        }
+        actions={
+          <button type="button" className={showNew ? "act" : "act act-primary"} onClick={() => setShowNew((v) => !v)}>
+            {!showNew && <PlusIcon />}
+            {showNew ? "Cancel" : "New company"}
+          </button>
+        }
+      />
 
       {success && (
         <div className="flex items-center gap-2 px-3 py-2 mb-4 bg-ink-green-dim rounded border border-ink-green/20">
