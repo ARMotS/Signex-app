@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { ContactImporter } from "@/components/admin/contacts/ContactImporter";
 import { ContactsTable } from "@/components/admin/contacts/ContactsTable";
 import CourierCompaniesPanel from "@/components/admin/contacts/CourierCompaniesPanel";
+import PageHeader from "@/components/ui/PageHeader";
 
 type Section = "customers" | "couriers";
 
@@ -35,15 +36,16 @@ export default function ContactsPage() {
   };
 
   return (
-    <div className="p-6 max-w-6xl mx-auto space-y-6">
-      <div>
-        <h1 className="font-mono text-xl font-semibold text-zinc-900">Contacts</h1>
-        <p className="text-sm text-zinc-500 mt-1">
-          {section === "couriers"
+    <div className="max-w-6xl space-y-6">
+      <PageHeader
+        className=""
+        title="Contacts"
+        description={
+          section === "couriers"
             ? "The courier companies this branch hands parcels to."
-            : "Customer and supplier contact details. Matched automatically to deliveries on trip sheet upload."}
-        </p>
-      </div>
+            : "Customer and supplier contact details. Matched automatically to deliveries on trip sheet upload."
+        }
+      />
 
       <div role="tablist" className="flex items-center border-b border-ink-border">
         {SECTIONS.map((s) => (

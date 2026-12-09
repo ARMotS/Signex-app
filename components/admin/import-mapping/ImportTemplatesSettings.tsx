@@ -200,12 +200,12 @@ export default function ImportTemplatesSettings() {
                 already read with it keep the record of how they were read.
               </p>
             </div>
-            <div className="flex justify-end gap-3 px-6 py-4 border-t border-ink-border bg-ink-surface/50">
+            <div className="flex justify-end gap-2 px-6 py-4 border-t border-ink-border bg-ink-surface/50">
               <button
                 type="button"
                 onClick={() => setConfirmDelete(null)}
                 disabled={busy !== null}
-                className="px-4 py-2 text-sm font-mono text-ink-muted hover:text-ink-black"
+                className="act"
               >
                 Cancel
               </button>
@@ -213,7 +213,7 @@ export default function ImportTemplatesSettings() {
                 type="button"
                 onClick={() => remove(confirmDelete)}
                 disabled={busy !== null}
-                className="px-5 py-2.5 text-sm font-mono font-medium rounded bg-ink-red text-white hover:opacity-90"
+                className="act act-red"
               >
                 {busy === confirmDelete.id ? "Deleting…" : "Delete template"}
               </button>

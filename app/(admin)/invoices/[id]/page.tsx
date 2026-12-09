@@ -4,6 +4,7 @@ import { use, useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { DocChip, StatusBadge, collectionKind, collectionTone, creditNoteTone, type Tone } from "@/components/ui/Chips";
 import { officeSheetDiscarded } from "@/lib/collection-confirm";
+import { BackIcon } from "@/components/ui/ActIcons";
 import InvoiceReviewPanel, { type InvoiceLinesView } from "@/components/admin/InvoiceReviewPanel";
 
 /**
@@ -149,7 +150,7 @@ export default function InvoiceChainPage({ params }: { params: Promise<{ id: str
   if (error) {
     return (
       <div className="animate-fade-in">
-        <Link href="/invoices" className="act mb-4">‹ Invoices</Link>
+        <Link href="/invoices" className="act mb-4"><BackIcon />Invoices</Link>
         <div className="bg-ink-red-dim border border-ink-red/20 rounded p-6 mt-4">
           <p className="text-sm font-mono text-ink-red">{error}</p>
         </div>
@@ -266,7 +267,7 @@ export default function InvoiceChainPage({ params }: { params: Promise<{ id: str
 
   return (
     <div className="animate-fade-in max-w-4xl">
-      <Link href="/invoices" className="act mb-4">‹ Invoices</Link>
+      <Link href="/invoices" className="act mb-4"><BackIcon />Invoices</Link>
 
       {/* The invoice */}
       <div className="bg-ink-card border border-ink-border rounded p-4 sm:p-5 mt-3">

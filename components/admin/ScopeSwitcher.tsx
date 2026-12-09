@@ -239,7 +239,7 @@ export function ScopeBanner({ role, data }: { role: string | null; data: ScopesD
       <button
         onClick={() => go(null)}
         disabled={switching}
-        className="text-xs font-mono px-3 py-1 rounded bg-ink-black text-white hover:bg-ink-black/80 transition-colors shrink-0"
+        className="act shrink-0"
       >
         Back to my scope
       </button>

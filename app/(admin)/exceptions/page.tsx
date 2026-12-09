@@ -3,6 +3,8 @@
 import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { DocChip, StatusBadge, collectionKind, collectionTone, creditNoteTone } from "@/components/ui/Chips";
+import PageHeader from "@/components/ui/PageHeader";
+import { DownloadIcon } from "@/components/ui/ActIcons";
 
 /**
  * Everything in the invoice → collection → credit chain that someone in the
@@ -72,21 +74,21 @@ export default function ExceptionsPage() {
 
   return (
     <div className="animate-fade-in">
-      <div className="mb-6 flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h1 className="font-mono text-lg font-medium text-ink-black">Exceptions</h1>
-          <p className="text-sm text-ink-muted mt-1">
+      <PageHeader
+        title="Exceptions"
+        description={
+          <>
             Everything between invoice, collection and credit note that needs the office.
             {lists ? ` ${total} in all.` : ""}
-          </p>
-        </div>
-        <a href={`/api/exceptions?${query()}&format=csv`} className="act">
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline points="7 10 12 15 17 10" /><line x1="12" y1="15" x2="12" y2="3" />
-          </svg>
-          Export CSV
-        </a>
-      </div>
+          </>
+        }
+        actions={
+          <a href={`/api/exceptions?${query()}&format=csv`} className="act">
+            <DownloadIcon />
+            Export CSV
+          </a>
+        }
+      />
 
       <div className="bg-ink-card border border-ink-border rounded p-3 mb-4 flex flex-wrap items-end gap-3">
         <label className="flex flex-col gap-1">

@@ -25,6 +25,8 @@ import StatusTabs from "@/components/ui/StatusTabs";
 import CourierUpload from "@/components/admin/courier/CourierUpload";
 import CourierInbox, { type InboxState } from "@/components/admin/courier/CourierInbox";
 import Pager from "@/components/ui/Pager";
+import PageHeader from "@/components/ui/PageHeader";
+import { CloseIcon, UploadIcon } from "@/components/ui/ActIcons";
 import CourierStatusBadge, {
   COURIER_STATUS,
   COURIER_STATUS_ORDER,
@@ -241,24 +243,20 @@ export default function CourierPage() {
 
   return (
     <div className="animate-fade-in">
-      <div className="mb-6 flex flex-wrap items-start gap-3">
-        <div className="flex-1 min-w-[16rem]">
-          <h1 className="font-mono text-lg font-medium text-ink-black">Courier</h1>
-          <p className="text-sm text-ink-muted mt-1">
-            Invoices sent with a courier. The courier driver signs for the sheet here, which completes it; the
-            customer is emailed the signed copies.
-          </p>
-        </div>
-        <button
-          type="button"
-          onClick={() => setShowUpload((v) => !v)}
-          className={`px-4 py-2.5 font-mono text-sm font-medium rounded transition-all ${
-            showUpload ? "bg-ink-black text-white" : "bg-ink-green text-white hover:bg-ink-green-hover"
-          }`}
-        >
-          {showUpload ? "Close" : "Upload courier sheet"}
-        </button>
-      </div>
+      <PageHeader
+        title="Courier"
+        description="Invoices sent with a courier. The courier driver signs for the sheet here, which completes it; the customer is emailed the signed copies."
+        actions={
+          <button
+            type="button"
+            onClick={() => setShowUpload((v) => !v)}
+            className={showUpload ? "act" : "act act-primary"}
+          >
+            {showUpload ? <CloseIcon /> : <UploadIcon />}
+            {showUpload ? "Close" : "Upload courier sheet"}
+          </button>
+        }
+      />
 
       {inbox && <CourierInbox inbox={inbox} onChanged={reload} />}
 

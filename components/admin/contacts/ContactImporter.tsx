@@ -114,10 +114,10 @@ export function ContactImporter({ onImported }: { onImported?: () => void } = {}
         <a
           href="/api/contacts/template"
           download
-          className="flex items-center gap-1.5 shrink-0 px-3 py-1.5 text-xs font-medium font-mono rounded-lg border border-zinc-200 text-zinc-700 hover:bg-zinc-50 hover:border-zinc-300 transition-colors"
+          className="act shrink-0"
           title="Download a blank .xlsx with the columns the importer expects"
         >
-          <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
             <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
             <polyline points="7 10 12 15 17 10" />
             <line x1="12" y1="15" x2="12" y2="3" />
@@ -195,7 +195,7 @@ export function ContactImporter({ onImported }: { onImported?: () => void } = {}
                   </span>
                 )}
               </div>
-              <button onClick={reset} className="text-xs text-zinc-400 hover:text-zinc-600 transition-colors">Cancel</button>
+              <button onClick={reset} className="act">Cancel</button>
             </div>
 
             <div className="rounded-lg border border-zinc-200 overflow-hidden max-h-72 overflow-y-auto">
@@ -230,9 +230,9 @@ export function ContactImporter({ onImported }: { onImported?: () => void } = {}
               <span className="text-xs text-zinc-700 font-medium">Update existing contacts with latest details</span>
             </label>
 
-            <div className="flex gap-3">
-              <button onClick={reset} className="flex-1 py-2 text-sm border border-zinc-200 rounded-lg text-zinc-600 hover:bg-zinc-50 transition-colors font-medium">Cancel</button>
-              <button onClick={confirmImport} className="flex-1 py-2 text-sm bg-zinc-900 text-white rounded-lg hover:bg-zinc-800 transition-colors font-medium font-mono">
+            <div className="flex justify-end gap-2">
+              <button onClick={reset} className="act">Cancel</button>
+              <button onClick={confirmImport} className="act act-primary">
                 Import {preview.length} contact{preview.length !== 1 ? "s" : ""}
               </button>
             </div>
@@ -268,9 +268,11 @@ export function ContactImporter({ onImported }: { onImported?: () => void } = {}
             </div>
             <RelinkPrompt stopIds={relinked} onSent={onImported} />
 
-            <button onClick={reset} className="w-full py-2 text-sm border border-zinc-200 rounded-lg text-zinc-600 hover:bg-zinc-50 transition-colors font-medium">
-              Import another file
-            </button>
+            <div className="flex justify-end">
+              <button onClick={reset} className="act">
+                Import another file
+              </button>
+            </div>
           </div>
         )}
       </div>

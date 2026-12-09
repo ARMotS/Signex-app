@@ -108,7 +108,7 @@ export function RelinkPrompt({ stopIds, onSent }: Props) {
             <button
               onClick={sendAll}
               disabled={phase === "sending"}
-              className="px-3 py-1.5 text-xs font-medium font-mono rounded-lg bg-amber-900 text-white hover:bg-amber-800 disabled:opacity-60 disabled:cursor-not-allowed transition-colors"
+              className="act act-primary"
             >
               {phase === "sending"
                 ? `Sending ${progress} of ${n}…`
@@ -117,7 +117,7 @@ export function RelinkPrompt({ stopIds, onSent }: Props) {
             {phase === "idle" && (
               <button
                 onClick={() => setDismissed(true)}
-                className="px-3 py-1.5 text-xs font-medium rounded-lg text-amber-800 hover:bg-amber-100 transition-colors"
+                className="act"
               >
                 Not now
               </button>

@@ -381,18 +381,14 @@ export default function CourierUpload({ onImported }: { onImported: (id: string)
             ) : (
               <span className="flex-1" />
             )}
-            <button type="button" onClick={reset} disabled={busy} className="px-4 py-2 text-sm font-mono text-ink-muted hover:text-ink-black">
+            <button type="button" onClick={reset} disabled={busy} className="act">
               Cancel
             </button>
             <button
               type="button"
               onClick={doImport}
               disabled={busy || !!preview.duplicateOf}
-              className={`px-5 py-2.5 text-sm font-mono font-medium rounded transition-all ${
-                busy || preview.duplicateOf
-                  ? "bg-ink-border text-ink-muted cursor-not-allowed"
-                  : "bg-ink-green text-white hover:bg-ink-green-hover active:scale-[0.98]"
-              }`}
+              className="act act-primary"
             >
               {busy ? "Importing…" : "Import sheet"}
             </button>

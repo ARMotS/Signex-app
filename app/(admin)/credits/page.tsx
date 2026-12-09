@@ -12,6 +12,7 @@ import { INVOICE_MISSING, type MissingInvoice } from "@/lib/missing-invoices";
 import ConfirmDialog from "@/components/ui/ConfirmDialog";
 import BulkEditDialog, { type BulkColumn, type BulkRow } from "@/components/admin/BulkEditDialog";
 import { MAX_BULK_ROWS, type BulkRowResult } from "@/lib/bulk-edit";
+import PageHeader from "@/components/ui/PageHeader";
 import {
   CREDIT_TEXT_LIMITS,
   describeCreditFields,
@@ -357,14 +358,11 @@ export default function CreditsPage() {
 
   return (
     <div className="animate-fade-in">
-      <div className="mb-6 flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h1 className="font-mono text-lg font-medium text-ink-black">Credits</h1>
-          <p className="text-sm text-ink-muted mt-1">
-            Credit notes from the accounting software, checked against the invoice and what the driver collected.
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
+      <PageHeader
+        title="Credits"
+        description="Credit notes from the accounting software, checked against the invoice and what the driver collected."
+        actions={
+        <>
           <input
             ref={fileInput}
             type="file"
@@ -395,8 +393,9 @@ export default function CreditsPage() {
             </svg>
             {checking ? "Checking…" : "Check folder"}
           </button>
-        </div>
-      </div>
+        </>
+        }
+      />
 
       {/* ── The folder ─────────────────────────────────────── */}
       {folder && (
@@ -452,7 +451,7 @@ export default function CreditsPage() {
             onClick={() => setFilters({ ...filters, status: t.key ? [t.key] : [] })}
             aria-pressed={tab === t.key}
             title={t.title}
-            className={`act ${tab === t.key ? "!bg-ink-black !text-white !border-ink-black" : ""}`}
+            className={`act ${tab === t.key ? "act-on" : ""}`}
           >
             {t.label}
             {tabCount(t.key) !== null && <span className="opacity-70">{tabCount(t.key)}</span>}

@@ -10,6 +10,8 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { TripSourceBadge } from "@/components/ui/Chips";
+import PageHeader from "@/components/ui/PageHeader";
+import { BackIcon, PlusIcon } from "@/components/ui/ActIcons";
 import type { DraftSummary } from "@/lib/trip-draft";
 
 function formatDay(iso: string): string {
@@ -56,24 +58,20 @@ export default function BuildTripListPage() {
 
   return (
     <div className="animate-fade-in max-w-4xl">
-      <Link href="/trip-sheet" className="text-xs font-mono text-ink-muted hover:text-ink-black">
-        ← Trip Sheet
+      <Link href="/trip-sheet" className="act mb-3">
+        <BackIcon />
+        Trip
       </Link>
-      <div className="flex flex-wrap items-start justify-between gap-4 mt-3 mb-6">
-        <div>
-          <h1 className="font-mono text-2xl font-medium text-ink-black tracking-tight">Build Trip</h1>
-          <p className="text-sm text-ink-muted mt-1">
-            Put a trip together in Signex: a driver, the vehicle and the invoices. It deploys exactly like an uploaded trip sheet.
-          </p>
-        </div>
-        <button type="button" className="act act-primary" onClick={startNew} disabled={creating}>
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round">
-            <line x1="12" y1="5" x2="12" y2="19" />
-            <line x1="5" y1="12" x2="19" y2="12" />
-          </svg>
-          {creating ? "Starting…" : "New trip"}
-        </button>
-      </div>
+      <PageHeader
+        title="Build trip"
+        description="Put a trip together in Signex: a driver, the vehicle and the invoices. It deploys exactly like an uploaded trip sheet."
+        actions={
+          <button type="button" className="act act-primary" onClick={startNew} disabled={creating}>
+            <PlusIcon />
+            {creating ? "Starting…" : "New trip"}
+          </button>
+        }
+      />
 
       {error && (
         <p className="mb-4 text-sm text-ink-red bg-ink-red/5 border border-ink-red/20 rounded px-4 py-3" role="alert">

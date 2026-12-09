@@ -2,6 +2,8 @@
 
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import Pager from "@/components/ui/Pager";
+import PageHeader from "@/components/ui/PageHeader";
+import { CloseIcon, PlusIcon } from "@/components/ui/ActIcons";
 import ConfirmDialog from "@/components/ui/ConfirmDialog";
 import {
   VEHICLE_REGISTRATION_MAX,
@@ -338,28 +340,23 @@ export default function VehiclesPanel({ tabBar }: { tabBar: ReactNode }) {
 
   return (
     <>
-      <div className="flex items-start justify-between mb-6 gap-4">
-        <div>
-          <h1 className="text-2xl font-semibold text-ink-black tracking-tight">Drivers</h1>
-          <p className="text-sm text-ink-muted mt-1">
-            {loading ? "Loading…" : `${active.length} active vehicle${active.length !== 1 ? "s" : ""}`}
-          </p>
-        </div>
-        <button
-          onClick={() => {
-            setShowAdd(!showAdd);
-            setAddError("");
-            setNotice("");
-          }}
-          className="flex items-center gap-2 px-4 py-2.5 bg-ink-green text-white text-sm font-medium rounded hover:bg-ink-green-hover active:scale-[0.98] transition-all shrink-0"
-        >
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-            <line x1="12" y1="5" x2="12" y2="19" />
-            <line x1="5" y1="12" x2="19" y2="12" />
-          </svg>
-          Add Vehicle
-        </button>
-      </div>
+      <PageHeader
+        title="Drivers"
+        description={loading ? "Loading…" : `${active.length} active vehicle${active.length !== 1 ? "s" : ""}`}
+        actions={
+          <button
+            onClick={() => {
+              setShowAdd(!showAdd);
+              setAddError("");
+              setNotice("");
+            }}
+            className="act act-primary"
+          >
+            <PlusIcon />
+            Add vehicle
+          </button>
+        }
+      />
 
       {tabBar}
 
@@ -373,8 +370,8 @@ export default function VehiclesPanel({ tabBar }: { tabBar: ReactNode }) {
         <div role="alert" className="flex items-start justify-between gap-3 px-4 py-3 mb-6 bg-ink-red-dim rounded border border-ink-red/20 animate-fade-in">
           <span className="text-sm text-ink-black">{rowError || loadError}</span>
           {rowError && (
-            <button onClick={() => setRowError("")} className="text-xs text-ink-muted hover:text-ink-black shrink-0" aria-label="Dismiss">
-              ✕
+            <button onClick={() => setRowError("")} className="act act-icon shrink-0" aria-label="Dismiss">
+              <CloseIcon />
             </button>
           )}
         </div>
@@ -382,8 +379,8 @@ export default function VehiclesPanel({ tabBar }: { tabBar: ReactNode }) {
       {notice && (
         <div role="status" className="flex items-start justify-between gap-3 px-4 py-3 mb-6 bg-ink-green-dim rounded border border-ink-green/20 animate-fade-in">
           <span className="text-sm text-ink-black">{notice}</span>
-          <button onClick={() => setNotice("")} className="text-xs text-ink-muted hover:text-ink-black shrink-0" aria-label="Dismiss">
-            ✕
+          <button onClick={() => setNotice("")} className="act act-icon shrink-0" aria-label="Dismiss">
+            <CloseIcon />
           </button>
         </div>
       )}
@@ -403,14 +400,14 @@ export default function VehiclesPanel({ tabBar }: { tabBar: ReactNode }) {
               <button
                 type="button"
                 onClick={() => setShowAdd(false)}
-                className="px-4 py-2.5 text-ink-muted text-sm hover:text-ink-black transition-colors"
+                className="act"
               >
                 Cancel
               </button>
               <button
                 type="submit"
                 disabled={!addCheck.ok || adding}
-                className="px-6 py-2.5 bg-ink-green text-white text-sm font-medium rounded hover:bg-ink-green-hover active:scale-[0.98] transition-all disabled:opacity-50"
+                className="act act-primary"
               >
                 {adding ? "Adding…" : "Add vehicle"}
               </button>
@@ -437,9 +434,10 @@ export default function VehiclesPanel({ tabBar }: { tabBar: ReactNode }) {
           </p>
           <button
             onClick={() => setShowAdd(true)}
-            className="px-5 py-2.5 bg-ink-green text-white text-sm font-medium rounded hover:bg-ink-green-hover active:scale-[0.98] transition-all"
+            className="act act-primary"
           >
-            Add First Vehicle
+            <PlusIcon />
+            Add first vehicle
           </button>
         </div>
       )}
@@ -472,14 +470,14 @@ export default function VehiclesPanel({ tabBar }: { tabBar: ReactNode }) {
                       <button
                         type="button"
                         onClick={() => setEditingId(null)}
-                        className="px-3 py-2 text-ink-muted text-xs hover:text-ink-black transition-colors"
+                        className="act"
                       >
                         Cancel
                       </button>
                       <button
                         type="submit"
                         disabled={!editCheck.ok || saving}
-                        className="px-5 py-2 bg-ink-green text-white text-xs font-medium rounded hover:bg-ink-green-hover transition-all disabled:opacity-50"
+                        className="act act-primary"
                       >
                         {saving ? "Saving…" : "Save"}
                       </button>

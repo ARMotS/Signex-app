@@ -302,16 +302,14 @@ export default function CollectAndSign({
           <p className="flex-1 min-w-[12rem] text-xs text-ink-muted">
             {ready ? `The courier signs for ${count} invoice${count === 1 ? "" : "s"} at once.` : `Still needed: ${missing.join(", ")}.`}
           </p>
-          <button type="button" onClick={onClose} disabled={submitting} className="px-4 py-2 text-sm font-mono text-ink-muted hover:text-ink-black">
+          <button type="button" onClick={onClose} disabled={submitting} className="act">
             Cancel
           </button>
           <button
             type="button"
             disabled={!ready || submitting}
             onClick={() => setConfirming(true)}
-            className={`px-5 py-2.5 text-sm font-mono font-medium rounded transition-all ${
-              ready && !submitting ? "bg-ink-green text-white hover:bg-ink-green-hover active:scale-[0.98]" : "bg-ink-border text-ink-muted cursor-not-allowed"
-            }`}
+            className="act act-primary"
           >
             Submit
           </button>
@@ -329,15 +327,15 @@ export default function CollectAndSign({
                 Collected. This cannot be undone.
               </p>
             </div>
-            <div className="flex justify-end gap-3 px-6 py-4 border-t border-ink-border bg-ink-surface/50">
-              <button type="button" onClick={() => setConfirming(false)} disabled={submitting} className="px-4 py-2 text-sm font-mono text-ink-muted hover:text-ink-black">
+            <div className="flex justify-end gap-2 px-6 py-4 border-t border-ink-border bg-ink-surface/50">
+              <button type="button" onClick={() => setConfirming(false)} disabled={submitting} className="act">
                 Back
               </button>
               <button
                 type="button"
                 onClick={submit}
                 disabled={submitting}
-                className="px-5 py-2.5 text-sm font-mono font-medium rounded bg-ink-green text-white hover:bg-ink-green-hover"
+                className="act act-primary"
               >
                 {submitting ? "Recording…" : "Yes, record it"}
               </button>

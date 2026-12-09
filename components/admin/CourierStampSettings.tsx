@@ -112,18 +112,16 @@ export default function CourierStampSettings({
           )}
         </div>
         <div className="flex items-center gap-3">
-          <button type="button" onClick={() => setDraft(DEFAULT_STAMP_AREA)} className="px-4 py-2 text-sm font-mono text-ink-muted hover:text-ink-black">
+          <button type="button" onClick={() => setDraft(DEFAULT_STAMP_AREA)} className="act">
             Reset to default
           </button>
           <button
             type="button"
             onClick={save}
             disabled={!changed || !valid || saving}
-            className={`px-5 py-2.5 text-sm font-mono font-medium rounded transition-all ${
-              changed && valid && !saving ? "bg-ink-green text-white hover:bg-ink-green-hover active:scale-[0.98]" : "bg-ink-border text-ink-muted cursor-not-allowed"
-            }`}
+            className="act act-primary"
           >
-            {saving ? "Saving…" : "Save Stamp Area"}
+            {saving ? "Saving…" : "Save stamp area"}
           </button>
         </div>
       </div>

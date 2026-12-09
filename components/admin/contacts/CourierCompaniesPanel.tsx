@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import Pager from "@/components/ui/Pager";
+import { CloseIcon, PlusIcon } from "@/components/ui/ActIcons";
 import ConfirmDialog from "@/components/ui/ConfirmDialog";
 import {
   COURIER_NAME_MAX,
@@ -259,7 +260,7 @@ export default function CourierCompaniesPanel() {
 
   return (
     <div className="space-y-6">
-      <div className="flex items-center justify-between gap-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <p className="text-sm text-ink-muted">
           {loading
             ? "Loading…"
@@ -271,13 +272,10 @@ export default function CourierCompaniesPanel() {
             setAddError("");
             setNotice("");
           }}
-          className="flex items-center gap-2 px-4 py-2.5 bg-ink-green text-white text-sm font-medium rounded hover:bg-ink-green-hover active:scale-[0.98] transition-all shrink-0"
+          className="act act-primary shrink-0"
         >
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-            <line x1="12" y1="5" x2="12" y2="19" />
-            <line x1="5" y1="12" x2="19" y2="12" />
-          </svg>
-          Add Courier Company
+          <PlusIcon />
+          Add courier company
         </button>
       </div>
 
@@ -285,8 +283,8 @@ export default function CourierCompaniesPanel() {
         <div role="alert" className="flex items-start justify-between gap-3 px-4 py-3 bg-ink-red-dim rounded border border-ink-red/20 animate-fade-in">
           <span className="text-sm text-ink-black">{rowError || loadError}</span>
           {rowError && (
-            <button onClick={() => setRowError("")} className="text-xs text-ink-muted hover:text-ink-black shrink-0" aria-label="Dismiss">
-              ✕
+            <button onClick={() => setRowError("")} className="act act-icon shrink-0" aria-label="Dismiss">
+              <CloseIcon />
             </button>
           )}
         </div>
@@ -294,8 +292,8 @@ export default function CourierCompaniesPanel() {
       {notice && (
         <div role="status" className="flex items-start justify-between gap-3 px-4 py-3 bg-ink-green-dim rounded border border-ink-green/20 animate-fade-in">
           <span className="text-sm text-ink-black">{notice}</span>
-          <button onClick={() => setNotice("")} className="text-xs text-ink-muted hover:text-ink-black shrink-0" aria-label="Dismiss">
-            ✕
+          <button onClick={() => setNotice("")} className="act act-icon shrink-0" aria-label="Dismiss">
+            <CloseIcon />
           </button>
         </div>
       )}
@@ -314,14 +312,14 @@ export default function CourierCompaniesPanel() {
               <button
                 type="button"
                 onClick={() => setShowAdd(false)}
-                className="px-4 py-2.5 text-ink-muted text-sm hover:text-ink-black transition-colors"
+                className="act"
               >
                 Cancel
               </button>
               <button
                 type="submit"
                 disabled={!addCheck.ok || adding}
-                className="px-6 py-2.5 bg-ink-green text-white text-sm font-medium rounded hover:bg-ink-green-hover active:scale-[0.98] transition-all disabled:opacity-50"
+                className="act act-primary"
               >
                 {adding ? "Adding…" : "Add courier company"}
               </button>
@@ -346,9 +344,10 @@ export default function CourierCompaniesPanel() {
           </p>
           <button
             onClick={() => setShowAdd(true)}
-            className="px-5 py-2.5 bg-ink-green text-white text-sm font-medium rounded hover:bg-ink-green-hover active:scale-[0.98] transition-all"
+            className="act act-primary"
           >
-            Add First Courier Company
+            <PlusIcon />
+            Add first courier company
           </button>
         </div>
       )}
@@ -380,14 +379,14 @@ export default function CourierCompaniesPanel() {
                       <button
                         type="button"
                         onClick={() => setEditingId(null)}
-                        className="px-3 py-2 text-ink-muted text-xs hover:text-ink-black transition-colors"
+                        className="act"
                       >
                         Cancel
                       </button>
                       <button
                         type="submit"
                         disabled={!editCheck.ok || saving}
-                        className="px-5 py-2 bg-ink-green text-white text-xs font-medium rounded hover:bg-ink-green-hover transition-all disabled:opacity-50"
+                        className="act act-primary"
                       >
                         {saving ? "Saving…" : "Save"}
                       </button>

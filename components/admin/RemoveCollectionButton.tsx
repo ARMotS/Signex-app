@@ -104,9 +104,8 @@ export default function RemoveCollectionButton({
                   <button
                     key={r}
                     onClick={() => setReason(r)}
-                    className={`px-2 py-1 rounded text-[11px] font-mono border ${
-                      reason === r ? "bg-ink-black text-white border-ink-black" : "bg-white text-ink-muted border-ink-border"
-                    }`}
+                    aria-pressed={reason === r}
+                    className={`act ${reason === r ? "act-on" : ""}`}
                   >
                     {r}
                   </button>
@@ -125,18 +124,18 @@ export default function RemoveCollectionButton({
               </p>
               {error && <p className="text-xs text-ink-red">{error}</p>}
             </div>
-            <div className="flex justify-end gap-3 px-6 py-4 border-t border-ink-border bg-ink-surface/50">
+            <div className="flex justify-end gap-2 px-6 py-4 border-t border-ink-border bg-ink-surface/50">
               <button
                 onClick={() => setOpen(false)}
                 disabled={saving}
-                className="px-4 py-2 text-sm font-mono text-ink-muted hover:text-ink-black transition-colors"
+                className="act"
               >
                 Cancel
               </button>
               <button
                 onClick={submit}
                 disabled={saving || reason.trim().length === 0}
-                className="px-4 py-2 text-sm font-mono font-medium text-white bg-ink-red rounded hover:opacity-90 disabled:opacity-50"
+                className="act act-red"
               >
                 {saving ? "Removing…" : "Remove from route"}
               </button>

@@ -4,6 +4,7 @@ import { useState, useEffect, useCallback } from "react";
 import { FilterSearch } from "@/components/admin/FilterSearch";
 import { matchesTokens, tokenizeQuery } from "@/lib/search-match";
 import { DocChip, StatusBadge } from "@/components/ui/Chips";
+import PageHeader from "@/components/ui/PageHeader";
 
 /**
  * Backups: download what Signex has filed, and clear out what may be cleared.
@@ -356,27 +357,25 @@ export default function BackupsPage() {
   return (
     <div className={`animate-fade-in ${totalSelected > 0 ? "pb-20" : ""}`}>
       {/* Header */}
-      <div className="flex items-start justify-between mb-6 gap-4 flex-wrap">
-        <div>
-          <h1 className="font-mono text-2xl font-medium text-ink-black tracking-tight">Backups</h1>
-          <p className="text-sm text-ink-muted mt-1">
-            {loading ? "Scanning…" : error ? "Error loading data" : `${summaryLine} available`}
-          </p>
-        </div>
-        {totalSelected > 0 && (
-          <button onClick={selectAll} className="act">
-            {searchActive ? `Select all ${totalMatches} matching` : `Select all (${totalAll})`}
-          </button>
-        )}
-      </div>
+      <PageHeader
+        title="Backups"
+        description={loading ? "Scanning…" : error ? "Error loading data" : `${summaryLine} available`}
+        actions={
+          totalSelected > 0 && (
+            <button onClick={selectAll} className="act">
+              {searchActive ? `Select all ${totalMatches} matching` : `Select all (${totalAll})`}
+            </button>
+          )
+        }
+      />
 
       {/* Date filter */}
       <div className="flex items-center gap-3 mb-6 flex-wrap">
         <span className="text-xs font-mono text-ink-muted uppercase tracking-wide">Older than</span>
-        <div className="flex gap-1 bg-ink-card border border-ink-border rounded p-0.5">
+        <div className="flex flex-wrap gap-1.5">
           {(["ALL", "7D", "30D", "90D", "CUSTOM"] as DatePreset[]).map((p) => (
-            <button key={p} onClick={() => setDatePreset(p)}
-              className={`px-3 py-1.5 text-xs font-mono rounded transition-colors ${datePreset === p ? "bg-ink-black text-white" : "text-ink-muted hover:text-ink-black"}`}>
+            <button key={p} onClick={() => setDatePreset(p)} aria-pressed={datePreset === p}
+              className={`act ${datePreset === p ? "act-on" : ""}`}>
               {presetLabel(p)}
             </button>
           ))}

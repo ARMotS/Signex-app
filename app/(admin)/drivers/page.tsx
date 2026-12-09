@@ -4,6 +4,8 @@ import { useState, useEffect, useCallback, type ReactNode } from "react";
 import PasswordInput from "@/components/PasswordInput";
 import VehiclesPanel from "@/components/admin/VehiclesPanel";
 import Pager from "@/components/ui/Pager";
+import PageHeader from "@/components/ui/PageHeader";
+import { CloseIcon, PlusIcon } from "@/components/ui/ActIcons";
 import UsernameField, { type UsernameStatus } from "@/components/UsernameField";
 import { validatePassword, PASSWORD_HINT } from "@/lib/credentials";
 
@@ -267,30 +269,27 @@ function DriversTab({ tabBar }: { tabBar: ReactNode }) {
 
   return (
     <>
-      <div className="flex items-start justify-between mb-6 gap-4">
-        <div>
-          <h1 className="text-2xl font-semibold text-ink-black tracking-tight">Drivers</h1>
-          <p className="text-sm text-ink-muted mt-1">
-            {loading
-              ? "Loading…"
-              : `${activeDrivers.length} active driver${activeDrivers.length !== 1 ? "s" : ""}`}
-          </p>
-        </div>
-        <button
-          onClick={() => {
-            setShowAdd(!showAdd);
-            setAddError("");
-            setNotice("");
-          }}
-          className="flex items-center gap-2 px-4 py-2.5 bg-ink-green text-white text-sm font-medium rounded hover:bg-ink-green-hover active:scale-[0.98] transition-all shrink-0"
-        >
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-            <line x1="12" y1="5" x2="12" y2="19" />
-            <line x1="5" y1="12" x2="19" y2="12" />
-          </svg>
-          Add Driver
-        </button>
-      </div>
+      <PageHeader
+        title="Drivers"
+        description={
+          loading
+            ? "Loading…"
+            : `${activeDrivers.length} active driver${activeDrivers.length !== 1 ? "s" : ""}`
+        }
+        actions={
+          <button
+            onClick={() => {
+              setShowAdd(!showAdd);
+              setAddError("");
+              setNotice("");
+            }}
+            className="act act-primary"
+          >
+            <PlusIcon />
+            Add driver
+          </button>
+        }
+      />
 
       {tabBar}
 
@@ -302,10 +301,10 @@ function DriversTab({ tabBar }: { tabBar: ReactNode }) {
           <span className="text-sm text-ink-black">{deleteError}</span>
           <button
             onClick={() => setDeleteError("")}
-            className="text-xs text-ink-muted hover:text-ink-black shrink-0"
+            className="act act-icon shrink-0"
             aria-label="Dismiss"
           >
-            ✕
+            <CloseIcon />
           </button>
         </div>
       )}
@@ -317,10 +316,10 @@ function DriversTab({ tabBar }: { tabBar: ReactNode }) {
           <span className="text-sm text-ink-black">{notice}</span>
           <button
             onClick={() => setNotice("")}
-            className="text-xs text-ink-muted hover:text-ink-black shrink-0"
+            className="act act-icon shrink-0"
             aria-label="Dismiss"
           >
-            ✕
+            <CloseIcon />
           </button>
         </div>
       )}
@@ -343,7 +342,7 @@ function DriversTab({ tabBar }: { tabBar: ReactNode }) {
               <button
                 key={d.id}
                 onClick={() => startEdit(d)}
-                className="px-3 py-1.5 text-xs font-medium bg-ink-card border border-ink-border rounded hover:border-ink-amber transition-colors"
+                className="act act-amber"
               >
                 Set login · {d.name}
               </button>
@@ -412,14 +411,14 @@ function DriversTab({ tabBar }: { tabBar: ReactNode }) {
               <button
                 type="button"
                 onClick={() => setShowAdd(false)}
-                className="px-4 py-2.5 text-ink-muted text-sm hover:text-ink-black transition-colors"
+                className="act"
               >
                 Cancel
               </button>
               <button
                 type="submit"
                 disabled={!canAdd}
-                className="px-6 py-2.5 bg-ink-green text-white text-sm font-medium rounded hover:bg-ink-green-hover active:scale-[0.98] transition-all disabled:opacity-50"
+                className="act act-primary"
               >
                 {adding ? "Adding…" : "Add driver"}
               </button>
@@ -447,9 +446,10 @@ function DriversTab({ tabBar }: { tabBar: ReactNode }) {
           </p>
           <button
             onClick={() => setShowAdd(true)}
-            className="px-5 py-2.5 bg-ink-green text-white text-sm font-medium rounded hover:bg-ink-green-hover active:scale-[0.98] transition-all"
+            className="act act-primary"
           >
-            Add First Driver
+            <PlusIcon />
+            Add first driver
           </button>
         </div>
       )}
@@ -530,14 +530,14 @@ function DriversTab({ tabBar }: { tabBar: ReactNode }) {
                       <button
                         type="button"
                         onClick={() => setEditingId(null)}
-                        className="px-3 py-2 text-ink-muted text-xs hover:text-ink-black transition-colors"
+                        className="act"
                       >
                         Cancel
                       </button>
                       <button
                         type="submit"
                         disabled={!canSave}
-                        className="px-5 py-2 bg-ink-green text-white text-xs font-medium rounded hover:bg-ink-green-hover transition-all disabled:opacity-50"
+                        className="act act-primary"
                       >
                         {saving ? "Saving…" : "Save"}
                       </button>
@@ -577,26 +577,22 @@ function DriversTab({ tabBar }: { tabBar: ReactNode }) {
                         {d.active ? "Active" : "Inactive"}
                       </span>
                     </div>
-                    <div className="md:col-span-4 flex items-center justify-end gap-1 flex-wrap">
+                    <div className="md:col-span-4 flex items-center md:justify-end gap-1.5 flex-wrap">
                       <button
                         onClick={() => startEdit(d)}
-                        className="px-3 py-1.5 text-xs whitespace-nowrap text-ink-muted hover:text-ink-black hover:bg-ink-surface rounded transition-colors"
+                        className="act"
                       >
                         {d.canSignIn ? "Edit / password" : "Set login"}
                       </button>
                       <button
                         onClick={() => toggleActive(d)}
-                        className={`px-3 py-1.5 text-xs rounded transition-colors ${
-                          d.active
-                            ? "text-ink-amber hover:bg-ink-amber-dim"
-                            : "text-ink-green hover:bg-ink-green-dim"
-                        }`}
+                        className={`act ${d.active ? "act-amber" : "act-green"}`}
                       >
                         {d.active ? "Deactivate" : "Activate"}
                       </button>
                       <button
                         onClick={() => handleDelete(d)}
-                        className="px-3 py-1.5 text-xs text-ink-red hover:bg-ink-red-dim rounded transition-colors"
+                        className="act act-danger"
                       >
                         Delete
                       </button>

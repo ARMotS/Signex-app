@@ -292,6 +292,9 @@ body {
 .act-red:not(:disabled):hover { border-color: var(--tone-red-fg); background: var(--tone-red-bg); }
 .act-violet { color: var(--tone-violet-fg); border-color: #C2AEF7; }
 .act-violet:not(:disabled):hover { border-color: var(--tone-violet-fg); background: var(--tone-violet-bg); }
+/* The chosen one of a set of toggles (status pills, date ranges, Today/All):
+   pressed in, black. Pair with aria-pressed / aria-selected. */
+.act.act-on, .act.act-on:not(:disabled):hover { background: var(--ink-black); border-color: var(--ink-black); color: #FFFFFF; }
 /* Icon-only: no edge until hovered, but the same 24px square. */
 .act-icon { width: 24px; padding: 0; justify-content: center; border-color: transparent; background: transparent; color: var(--ink-muted); }
 .act-icon:not(:disabled):hover { border-color: var(--act-border); background: var(--ink-surface); color: var(--ink-black); }

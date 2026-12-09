@@ -33,6 +33,7 @@ import ConfirmDialog from "@/components/ui/ConfirmDialog";
 import { DocChip, StatusBadge, TripSourceBadge } from "@/components/ui/Chips";
 import InvoicePickerDialog, { type PickedInvoice } from "@/components/admin/InvoicePicker";
 import InvoiceReviewPanel from "@/components/admin/InvoiceReviewPanel";
+import { BackIcon, CloseIcon } from "@/components/ui/ActIcons";
 import CollectionCard, { collectionToInput, nextLineUid, type LocalCollection } from "@/components/admin/trip-builder/CollectionCard";
 import { draftIssues, readNop, type DraftInput, type DraftIssue } from "@/lib/trip-draft-input";
 import { customerKeyOf, planPicks } from "@/lib/trip-builder-plan";
@@ -653,8 +654,9 @@ export default function TripBuilder({ draftId }: { draftId: string }) {
   if (loadError) {
     return (
       <div className="max-w-3xl">
-        <Link href="/trip-sheet/build" className="text-xs font-mono text-ink-muted hover:text-ink-black">
-          ← Build Trip
+        <Link href="/trip-sheet/build" className="act">
+          <BackIcon />
+          Build trip
         </Link>
         <p className="mt-6 text-sm text-ink-red bg-ink-red/5 border border-ink-red/20 rounded px-4 py-3">{loadError}</p>
       </div>
@@ -667,18 +669,19 @@ export default function TripBuilder({ draftId }: { draftId: string }) {
 
   return (
     <div className="animate-fade-in max-w-4xl pb-28 md:pb-10">
-      <Link href="/trip-sheet/build" className="text-xs font-mono text-ink-muted hover:text-ink-black">
-        ← Build Trip
+      <Link href="/trip-sheet/build" className="act">
+        <BackIcon />
+        Build trip
       </Link>
 
       <div className="flex flex-wrap items-start justify-between gap-3 mt-3 mb-5">
         <div className="min-w-0">
-          <h1 className="font-mono text-xl sm:text-2xl font-medium text-ink-black tracking-tight flex items-center gap-2 flex-wrap">
+          <h1 className="font-mono text-lg font-medium text-ink-black flex items-center gap-2 flex-wrap">
             {draft.tripNumber}
             <TripSourceBadge source="MANUAL" />
             <StatusBadge tone="amber">Draft</StatusBadge>
           </h1>
-          <p className="text-xs text-ink-muted mt-1">
+          <p className="text-sm text-ink-muted mt-1">
             Started by {draft.createdBy}. Its invoices are held for this trip until it is deployed or deleted.
           </p>
         </div>
@@ -698,8 +701,8 @@ export default function TripBuilder({ draftId }: { draftId: string }) {
           role="alert"
         >
           <p className="flex-1 text-ink-black">{notice.text}</p>
-          <button type="button" className="text-ink-muted hover:text-ink-black text-sm" onClick={() => setNotice(null)} aria-label="Dismiss">
-            ×
+          <button type="button" className="act act-icon shrink-0" onClick={() => setNotice(null)} aria-label="Dismiss">
+            <CloseIcon />
           </button>
         </div>
       )}

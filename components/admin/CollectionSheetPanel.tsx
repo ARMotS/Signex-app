@@ -227,7 +227,7 @@ export default function CollectionSheetPanel({
             <div className="shrink-0 flex flex-wrap justify-end gap-2 px-6 py-4 border-t border-ink-border bg-ink-surface/50">
               <button
                 onClick={() => setOpen(false)}
-                className="px-3 py-2 text-xs font-mono text-ink-muted hover:text-ink-black transition-colors"
+                className="act"
               >
                 Close
               </button>

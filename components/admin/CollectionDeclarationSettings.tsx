@@ -78,7 +78,7 @@ export default function CollectionDeclarationSettings({
           {hasChanges && (
             <button
               onClick={() => setDraft(savedText)}
-              className="px-4 py-2 text-sm font-mono text-ink-muted hover:text-ink-black transition-colors"
+              className="act"
             >
               Cancel
             </button>
@@ -86,13 +86,9 @@ export default function CollectionDeclarationSettings({
           <button
             onClick={save}
             disabled={!hasChanges || saving}
-            className={`px-5 py-2.5 text-sm font-mono font-medium rounded transition-all ${
-              hasChanges && !saving
-                ? "bg-ink-green text-white hover:bg-ink-green-hover active:scale-[0.98]"
-                : "bg-ink-border text-ink-muted cursor-not-allowed"
-            }`}
+            className="act act-primary"
           >
-            {saving ? "Saving…" : "Save Wording"}
+            {saving ? "Saving…" : "Save wording"}
           </button>
         </div>
       </div>
