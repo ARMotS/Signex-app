@@ -5443,6 +5443,92 @@ suite("cross-ADMIN isolation", () => {
       expect(row?.headerSource).toBe("MANUAL");
     });
 
+    it("bulk correction: another scope's invoices are never read or written; each row is conditional on what the grid showed", async () => {
+      const bulk = await import("@/app/api/invoice-records/bulk/route");
+      const { ensureInvoices } = await import("@/lib/invoice-registry");
+      const ids = await ensureInvoices(
+        f.a.tenantId,
+        [
+          { invoiceNo: "IV-8810", customerName: "Acme Trading" },
+          { invoiceNo: "IV-8811", customerName: "Beta Spares" },
+        ],
+        null
+      );
+      const [a1, a2] = [ids.get("8810")!, ids.get("8811")!];
+      const post = (edits: object[]) => bulk.POST(req("/api/invoice-records/bulk", { method: "POST", body: { edits } }));
+
+      // B: A's ids read as nothing, and every write is not found.
+      useSession(adminSession(f.b));
+      expect((await (await bulk.GET(req(`/api/invoice-records/bulk?ids=${a1},${a2}`))).json()).rows).toEqual([]);
+      const theirs = await (await post([{ id: a1, original: { customerName: "Acme Trading" }, changes: { customerName: "Hijacked" } }])).json();
+      expect(theirs.results).toEqual([expect.objectContaining({ id: a1, outcome: "not_found" })]);
+      expect((await db().invoice.findUniqueOrThrow({ where: { id: a1 } })).customerName).toBe("Acme Trading");
+      useSession(driverSession(f.a));
+      expect((await bulk.GET(req(`/api/invoice-records/bulk?ids=${a1}`))).status).toBe(403);
+      expect((await post([])).status).toBe(403);
+
+      useSession(adminSession(f.a));
+      const rows = (await (await bulk.GET(req(`/api/invoice-records/bulk?ids=${a2},${a1}`))).json()).rows;
+      expect(rows.map((r: { id: string }) => r.id)).toEqual([a2, a1]);
+      expect(rows[1].values).toEqual({ invoiceDate: "", customerName: "Acme Trading", deliverToName: "", billToName: "" });
+
+      // A trip sheet renames a2's customer after the grid opened.
+      await db().invoice.update({ where: { id: a2 }, data: { customerName: "Beta Spares (Pty) Ltd" } });
+      const res = await post([
+        { id: a1, original: rows[1].values, changes: { invoiceDate: "2026-11-30", deliverToName: "Acme Trading" } },
+        { id: a2, original: rows[0].values, changes: { customerName: "Beta" } },
+        { id: "not-an-invoice", original: {}, changes: { customerName: "X" } },
+      ]);
+      expect(res.status).toBe(200);
+      const { results } = await res.json();
+      expect(results.map((r: { outcome: string }) => r.outcome)).toEqual(["saved", "changed", "not_found"]);
+      expect(results[1].values.customerName).toBe("Beta Spares (Pty) Ltd");
+
+      expect(await db().invoice.findUniqueOrThrow({ where: { id: a1 } })).toMatchObject({ deliverToName: "Acme Trading", headerSource: "MANUAL" });
+      expect((await db().invoice.findUniqueOrThrow({ where: { id: a1 } })).invoiceDate?.toISOString().slice(0, 10)).toBe("2026-11-30");
+      expect((await db().invoice.findUniqueOrThrow({ where: { id: a2 } })).customerName).toBe("Beta Spares (Pty) Ltd");
+
+      // A date that is not one: refused for that row only.
+      const bad = await (await post([{ id: a2, original: { invoiceDate: "" }, changes: { invoiceDate: "31/02/2026" } }])).json();
+      expect(bad.results).toEqual([expect.objectContaining({ outcome: "invalid", field: "invoiceDate" })]);
+
+      // A trip sheet's name with a double space is not "changed meanwhile".
+      await db().invoice.update({ where: { id: a2 }, data: { customerName: "BETA  SPARES" } });
+      const spaced = (await (await bulk.GET(req(`/api/invoice-records/bulk?ids=${a2}`))).json()).rows[0];
+      expect(spaced.values.customerName).toBe("BETA  SPARES");
+      const fixed = await (await post([{ id: a2, original: spaced.values, changes: { customerName: "Beta Spares" } }])).json();
+      expect(fixed.results).toEqual([expect.objectContaining({ outcome: "saved" })]);
+      expect((await db().invoice.findUniqueOrThrow({ where: { id: a2 } })).customerName).toBe("Beta Spares");
+
+      // The one-invoice form changing only the customer still marks the read
+      // fields it sent as shown a person's.
+      const { PATCH } = await import("@/app/api/invoice-records/[id]/route");
+      expect((await db().invoice.findUniqueOrThrow({ where: { id: a2 } })).headerSource).toBeNull();
+      const confirmed = await PATCH(
+        req(`/api/invoice-records/${a2}`, { method: "PATCH", body: { customerName: "Beta Spares Ltd", deliverToName: "", billToName: "" } }),
+        params({ id: a2 })
+      );
+      expect(confirmed.status).toBe(200);
+      expect(await db().invoice.findUniqueOrThrow({ where: { id: a2 } })).toMatchObject({ customerName: "Beta Spares Ltd", headerSource: "MANUAL" });
+
+      // A bulk row ticked "right as shown" leaves the misread list with nothing changed.
+      const a3 = (await ensureInvoices(f.a.tenantId, [{ invoiceNo: "IV-8812", customerName: "Gamma" }], null)).get("8812")!;
+      await db().invoice.update({ where: { id: a3 }, data: { headerSource: "TEXT" } });
+      const asShown = (await (await bulk.GET(req(`/api/invoice-records/bulk?ids=${a3}`))).json()).rows[0];
+      expect(asShown.note).toBe("No date was read");
+      const ok = await (await post([{ id: a3, original: asShown.values, changes: {}, confirm: true }])).json();
+      expect(ok.results).toEqual([expect.objectContaining({ outcome: "saved" })]);
+      expect((await db().invoice.findUniqueOrThrow({ where: { id: a3 } })).headerSource).toBe("MANUAL");
+      // Without the tick, nothing to change is nothing done.
+      const a4 = (await ensureInvoices(f.a.tenantId, [{ invoiceNo: "IV-8813", customerName: "Delta" }], null)).get("8813")!;
+      await db().invoice.update({ where: { id: a4 }, data: { headerSource: "TEXT" } });
+      const untouched = (await (await bulk.GET(req(`/api/invoice-records/bulk?ids=${a4}`))).json()).rows[0];
+      expect((await (await post([{ id: a4, original: untouched.values, changes: {} }])).json()).results).toEqual([
+        expect.objectContaining({ outcome: "unchanged" }),
+      ]);
+      expect((await db().invoice.findUniqueOrThrow({ where: { id: a4 } })).headerSource).toBe("TEXT");
+    });
+
     it("reads an invoice's lines once, in the owner's scope only", async () => {
       const { creditNotePdf } = await import("./helpers/credit-note-fixture");
       const upload = (await import("@/app/api/invoices/upload/route")).POST;
@@ -7038,6 +7124,200 @@ suite("cross-ADMIN isolation", () => {
         rejectedBy: f.b.admin.name,
       });
     });
+    it("typing in what was not read: the caller's own note only, conditional on what was opened, kept over a re-read", async () => {
+      const { GET, PUT } = await import("@/app/api/credit-notes/[id]/route");
+      const { ingestCreditNote } = await import("@/lib/credit-intake");
+      const put = (id: string, body: object) => PUT(req(`/api/credit-notes/${id}`, { method: "PUT", body }), params({ id }));
+      const reread = (opts: { discardCorrections?: boolean } = {}) =>
+        notePdf({ creditNo: "407950", invoiceNo: null }).then((pdf) =>
+          ingestCreditNote(
+            f.a.tenantId,
+            { itemId: "item-a-407950", filename: "CR-407950.pdf", subfolder: "Originals", lastModified: new Date().toISOString() },
+            pdf,
+            opts
+          )
+        );
+
+      // A note whose invoice could not be read: nothing linked, sent for review.
+      expect(await reread()).toMatchObject({ outcome: "read", status: "NEEDS_REVIEW" });
+      const note = await db().creditNote.findFirstOrThrow({ where: { sourceItemId: "item-a-407950" } });
+      expect(note).toMatchObject({ tenantId: f.a.tenantId, invoiceNo: null, invoiceId: null, correctedFields: [] });
+
+      useSession(adminSession(f.a));
+      const opened = (await (await GET(req(`/api/credit-notes/${note.id}`), params({ id: note.id }))).json()).creditNote;
+      expect(opened.version).toEqual(expect.any(String));
+
+      // Another scope's ADMIN: 404, and nothing is written. A driver: 403.
+      useSession(adminSession(f.b));
+      expect((await put(note.id, { action: "correct", basedOn: opened.version, details: { invoiceNo: "384281" } })).status).toBe(404);
+      useSession(driverSession(f.a));
+      expect((await put(note.id, { action: "correct", basedOn: opened.version, details: { invoiceNo: "384281" } })).status).toBe(403);
+      expect(await db().creditNote.findUniqueOrThrow({ where: { id: note.id } })).toMatchObject({ invoiceNo: null, correctedFields: [] });
+
+      useSession(adminSession(f.a));
+      // Not a number Signex can key on.
+      expect((await put(note.id, { action: "correct", basedOn: opened.version, details: { invoiceNo: "ABC" } })).status).toBe(400);
+      // A credit number the caller's own signed note holds: refused, neither note rejected.
+      const dup = await put(note.id, { action: "correct", basedOn: opened.version, details: { creditNo: "CR-407712" } });
+      expect(dup.status).toBe(409);
+      expect((await dup.json()).code).toBe("DUPLICATE_CREDIT_NO");
+      expect(await db().creditNote.count({ where: { tenantId: f.a.tenantId, status: "REJECTED", sourceItemId: "item-a-407950" } })).toBe(0);
+
+      // The invoice typed in links the caller's own invoice row (B holds one with the same number).
+      const saved = await put(note.id, {
+        action: "correct",
+        basedOn: opened.version,
+        details: { invoiceNo: "IV-384281", deliverToName: "Helderberg Motor Spares", creditNo: "407950" },
+      });
+      expect(saved.status).toBe(200);
+      expect((await saved.json()).creditNote).toMatchObject({ invoiceNo: "IV-384281", correctedFields: ["invoiceNo", "deliverToName"] });
+      const corrected = await db().creditNote.findUniqueOrThrow({ where: { id: note.id }, include: { invoice: true } });
+      expect(corrected).toMatchObject({ invoiceNoNormalized: "384281", correctedBy: f.a.admin.name });
+      expect(corrected.invoice?.tenantId).toBe(f.a.tenantId);
+      expect(((corrected.issues as unknown as { code: string }[]) ?? []).map((i) => i.code)).not.toContain("INVOICE_NO_UNREAD");
+      const audit = await db().auditLog.findFirstOrThrow({ where: { action: "CREDIT_NOTE_CORRECT", entityId: note.id } });
+      expect(audit.tenantId).toBe(f.a.tenantId);
+
+      // A form (or a sign screen) opened before that save is refused, and told what is there now.
+      const stale = await put(note.id, { action: "correct", basedOn: opened.version, details: { accountNo: "X1" } });
+      expect(stale.status).toBe(409);
+      expect(await stale.json()).toMatchObject({ code: "NOTE_CHANGED", creditNote: { invoiceNo: "IV-384281" } });
+      const staleSign = await sign(note.id, { signedByName: "Thabo Mokoena", signatureImage: SIGNATURE_PNG, acknowledgement: "Checked by hand", version: opened.version });
+      expect(staleSign.status).toBe(409);
+      expect((await staleSign.json()).code).toBe("NOTE_CHANGED");
+      expect((await db().creditNote.findUniqueOrThrow({ where: { id: note.id } })).status).not.toBe("SIGNED");
+
+      // The file re-saved and read again: what was typed stays, the rest is the read's.
+      await reread();
+      expect(await db().creditNote.findUniqueOrThrow({ where: { id: note.id } })).toMatchObject({
+        invoiceNo: "IV-384281",
+        invoiceNoNormalized: "384281",
+        deliverToName: "Helderberg Motor Spares",
+        correctedFields: ["invoiceNo", "deliverToName"],
+      });
+
+      // Each field remembers who typed it: a colleague's later fix names only theirs.
+      const current = (await (await GET(req(`/api/credit-notes/${note.id}`), params({ id: note.id }))).json()).creditNote;
+      const { correctCreditNote } = await import("@/lib/credit-correction");
+      expect(await correctCreditNote(f.a.tenantId, note.id, { details: { accountNo: "C9" }, basedOn: current.version }, "Bob")).toMatchObject({
+        outcome: "saved",
+      });
+      expect((await db().creditNote.findUniqueOrThrow({ where: { id: note.id } })).correctedFieldBy).toEqual({
+        invoiceNo: f.a.admin.name,
+        deliverToName: f.a.admin.name,
+        accountNo: "Bob",
+      });
+
+      // The file re-saved as something that cannot be read: typed values kept,
+      // but the note is flagged — its lines came from the earlier copy.
+      const unreadable = (lastModified: string) =>
+        ingestCreditNote(
+          f.a.tenantId,
+          { itemId: "item-a-407950", filename: "CR-407950.pdf", subfolder: "Originals", lastModified },
+          Buffer.from("not a pdf at all")
+        );
+      const resavedAt = new Date(Date.now() + 60_000).toISOString();
+      expect(await unreadable(resavedAt)).toMatchObject({ outcome: "unread" });
+      const flagged = await db().creditNote.findUniqueOrThrow({ where: { id: note.id } });
+      expect(flagged).toMatchObject({ status: "NEEDS_REVIEW", invoiceNo: "IV-384281", accountNo: "C9" });
+      expect(flagged.readError).toEqual(expect.any(String));
+      const reopened = (await (await GET(req(`/api/credit-notes/${note.id}`), params({ id: note.id }))).json()).creditNote;
+      expect(reopened.version).not.toBe(current.version);
+      const blocked = await sign(note.id, { signedByName: "Thabo Mokoena", signatureImage: SIGNATURE_PNG, acknowledgement: "Checked by hand", version: reopened.version });
+      expect(blocked.status).toBe(400);
+      // The same file again (nothing re-saved): nothing more happens.
+      expect(await unreadable(resavedAt)).toMatchObject({ outcome: "unread" });
+      // The office confirms the details as they stand: the flag clears, nothing marked typed.
+      // Saving nothing without saying so is not a confirmation.
+      expect((await put(note.id, { action: "correct", basedOn: reopened.version, details: {} })).status).toBe(200);
+      expect((await db().creditNote.findUniqueOrThrow({ where: { id: note.id } })).readError).toEqual(expect.any(String));
+      expect((await put(note.id, { action: "correct", basedOn: reopened.version, details: {}, confirm: true })).status).toBe(200);
+      expect(await db().creditNote.findUniqueOrThrow({ where: { id: note.id } })).toMatchObject({
+        readError: null,
+        correctedFields: ["invoiceNo", "accountNo", "deliverToName"],
+      });
+
+      // "Read again", asked to replace what was typed: the read's values, nothing typed.
+      await reread({ discardCorrections: true });
+      expect(await db().creditNote.findUniqueOrThrow({ where: { id: note.id } })).toMatchObject({
+        invoiceNo: null,
+        invoiceId: null,
+        correctedFields: [],
+        correctedBy: null,
+        correctedFieldBy: null,
+        correctedAt: null,
+      });
+
+      // Out of the way of the backup's register below.
+      expect((await put(note.id, { action: "reject", reason: "Test note" })).status).toBe(200);
+    });
+
+    it("bulk correction: the caller's own live notes only, each row on its own version", async () => {
+      const bulk = await import("@/app/api/credit-notes/bulk/route");
+      const { ingestCreditNote } = await import("@/lib/credit-intake");
+      for (const creditNo of ["407960", "407961"]) {
+        await ingestCreditNote(
+          f.a.tenantId,
+          { itemId: `item-a-${creditNo}`, filename: `CR-${creditNo}.pdf`, subfolder: "Originals", lastModified: new Date().toISOString() },
+          await notePdf({ creditNo, invoiceNo: null })
+        );
+      }
+      const [n1, n2] = await Promise.all(
+        ["item-a-407960", "item-a-407961"].map((sourceItemId) => db().creditNote.findFirstOrThrow({ where: { sourceItemId } }))
+      );
+      const signedA = await db().creditNote.findFirstOrThrow({ where: { sourceItemId: "item-a-407712" } });
+      const post = (edits: object[]) => bulk.POST(req("/api/credit-notes/bulk", { method: "POST", body: { edits } }));
+
+      // B: A's notes are not there, and nothing is written.
+      useSession(adminSession(f.b));
+      expect((await (await bulk.GET(req(`/api/credit-notes/bulk?ids=${n1.id},${n2.id}`))).json()).rows).toEqual([]);
+      const needsReviewB = (await (await bulk.GET(req("/api/credit-notes/bulk?needsReview=1"))).json()).rows;
+      expect(needsReviewB.every((r: { id: string }) => r.id !== n1.id && r.id !== n2.id)).toBe(true);
+      const theirs = await (await post([{ id: n1.id, version: "x", changes: { invoiceNo: "384281" } }])).json();
+      expect(theirs.results).toEqual([expect.objectContaining({ outcome: "not_found" })]);
+      useSession(driverSession(f.a));
+      expect((await bulk.GET(req(`/api/credit-notes/bulk?ids=${n1.id}`))).status).toBe(403);
+
+      useSession(adminSession(f.a));
+      // A signed note is never offered.
+      const rows = (await (await bulk.GET(req(`/api/credit-notes/bulk?ids=${n1.id},${n2.id},${signedA.id}`))).json()).rows;
+      expect(rows.map((r: { id: string }) => r.id).sort()).toEqual([n1.id, n2.id].sort());
+      const row = (id: string) => rows.find((r: { id: string }) => r.id === id);
+      expect(row(n1.id).values.invoiceNo).toBe("");
+
+      // n2 is corrected on its own panel after the grid opened.
+      const { correctCreditNote } = await import("@/lib/credit-correction");
+      await correctCreditNote(f.a.tenantId, n2.id, { details: { accountNo: "C1" }, basedOn: row(n2.id).version }, "someone else");
+
+      const res = await post([
+        // A lines key is ignored: the grid never edits lines.
+        { id: n1.id, version: row(n1.id).version, changes: { invoiceNo: "IV-384281", deliverToName: "Helderberg Motor Spares", lines: [] } },
+        { id: n2.id, version: row(n2.id).version, changes: { invoiceNo: "384281" } },
+        { id: signedA.id, version: "x", changes: { invoiceNo: "1" } },
+      ]);
+      const { results } = await res.json();
+      expect(results.map((r: { outcome: string }) => r.outcome)).toEqual(["saved", "changed", "closed"]);
+      expect(results[1].values.accountNo).toBe("C1");
+
+      const saved = await db().creditNote.findUniqueOrThrow({ where: { id: n1.id }, include: { lines: true, invoice: true } });
+      expect(saved).toMatchObject({ invoiceNoNormalized: "384281", correctedFields: ["invoiceNo", "deliverToName"] });
+      expect(saved.invoice?.tenantId).toBe(f.a.tenantId);
+      expect(saved.lines.length).toBeGreaterThan(0);
+      expect(((saved.issues as unknown as { code: string }[]) ?? []).map((i) => i.code)).not.toContain("INVOICE_NO_UNREAD");
+      expect((await db().creditNote.findUniqueOrThrow({ where: { id: n2.id } })).invoiceNo).toBeNull();
+      expect((await db().creditNote.findUniqueOrThrow({ where: { id: signedA.id } })).status).toBe("SIGNED");
+
+      // A duplicate credit number is refused for its row only.
+      const dup = await (await post([{ id: n2.id, version: results[1].version, changes: { creditNo: "407960" } }])).json();
+      expect(dup.results).toEqual([expect.objectContaining({ outcome: "duplicate", field: "creditNo" })]);
+
+      // Out of the way of the backup's register below.
+      const { PUT } = await import("@/app/api/credit-notes/[id]/route");
+      for (const id of [n1.id, n2.id]) {
+        expect((await PUT(req(`/api/credit-notes/${id}`, { method: "PUT", body: { action: "reject", reason: "Test note" } }), params({ id }))).status).toBe(200);
+      }
+    });
+
     // ── Backups of signed credit notes ──
     it("a backup of signed credit notes reads the caller's own Signed/ and registers only the caller's notes", async () => {
       const mine = await db().creditNote.findFirstOrThrow({ where: { sourceItemId: "item-a-407712" } });

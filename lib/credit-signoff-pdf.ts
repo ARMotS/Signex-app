@@ -13,6 +13,7 @@
 import { PDFDocument, StandardFonts, rgb, type PDFFont, type PDFPage } from "pdf-lib";
 import { pdfText, wrapText } from "./collections";
 import { formatSaDate, formatSaDateTime } from "./sa-time";
+import { describeTypedByHand } from "./credit-note-input";
 
 const PAGE_WIDTH = 595.28;
 const PAGE_HEIGHT = 841.89;
@@ -102,6 +103,8 @@ export interface SignOffPageData {
   signedByName: string;
   signedByLogin: string;
   signedAt: Date;
+  /** Fields the office typed in by hand (CreditNote.correctedFields), and who. */
+  typedByHand?: { fields: string[]; by: string | null; byField?: Record<string, unknown> | null } | null;
 }
 
 const ink = rgb(0.06, 0.06, 0.06);
@@ -203,6 +206,12 @@ export async function buildSignedCreditNotePdf(
             .map((col) => `${col.collectionNo} (${col.status.toLowerCase()}${col.collectedAt ? `, ${formatSaDate(col.collectedAt)}` : ""})`)
             .join(", ")
         : "None recorded",
+    ],
+    [
+      "Typed in by hand",
+      data.typedByHand && data.typedByHand.fields.length > 0
+        ? describeTypedByHand(data.typedByHand.fields, data.typedByHand.byField, data.typedByHand.by)
+        : null,
     ],
   ]);
 

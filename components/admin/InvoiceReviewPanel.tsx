@@ -247,6 +247,13 @@ export default function InvoiceReviewPanel({
         }),
       });
       const json = await res.json();
+      if (res.status === 409 && json.code === "HEADER_CHANGED") {
+        // Read from the PDF while the form was open: show what is there now.
+        setDetails(null);
+        await load();
+        setNotice({ tone: "amber", text: json.error });
+        return;
+      }
       if (!res.ok) {
         setDetailsError(json.error || "The details were not saved");
         return;

@@ -4,6 +4,8 @@ import { withAuth } from "@/lib/api-handler";
 import { reassessCreditNote, rereadCreditNote } from "@/lib/credit-intake";
 import { finishSignedCreditNote, rejectCreditNote } from "@/lib/credit-signoff";
 import type { CreditIssue } from "@/lib/credit-note";
+import { correctCreditNote } from "@/lib/credit-correction";
+import { creditNoteVersion } from "@/lib/credit-note-input";
 
 /**
  * One credit note.
@@ -12,7 +14,13 @@ import type { CreditIssue } from "@/lib/credit-note";
  *         recorded against that invoice (information only: a note is linked
  *         to its invoice, never to a collection). A note waiting to be signed
  *         is checked again first, so the page never shows a stale verdict.
- *   PUT { action: "reread" } — read the file again.
+ *   PUT { action: "reread", discardCorrections? } — read the file again.
+ *       Details typed in by hand are kept unless discardCorrections.
+ *   PUT { action: "correct", details, basedOn } — type in what the reader
+ *       could not get off the PDF (lib/credit-correction.ts). 409
+ *       NOTE_CHANGED (with the note now) when it was read again or corrected
+ *       since the form opened; 409 DUPLICATE_CREDIT_NO for a number another
+ *       live note holds.
  *   PUT { action: "reject", reason } / { action: "file" } — see below.
  *
  * ADMIN only. An id from another scope is 404 through the scoped client.
@@ -76,6 +84,15 @@ async function detail(ctx: Ctx, id: string) {
     readSource: note.readSource,
     readAt: note.readAt?.toISOString() ?? null,
     readError: note.readError,
+    correctedFields: note.correctedFields,
+    correctedBy: note.correctedBy,
+    correctedFieldBy:
+      note.correctedFieldBy && typeof note.correctedFieldBy === "object" && !Array.isArray(note.correctedFieldBy)
+        ? note.correctedFieldBy
+        : null,
+    correctedAt: note.correctedAt?.toISOString() ?? null,
+    /** What a correction or a sign-off sends back as basedOn / version. */
+    version: creditNoteVersion(note.readAt, note.correctedAt),
     rejectReason: note.rejectReason,
     sourceFilename: note.sourceFilename,
     sourceFolder: note.sourceFolder,
@@ -143,13 +160,47 @@ export const PUT = withAuth(async (
   const body = await request.json().catch(() => ({}));
 
   if (body.action === "reread") {
-    const result = await rereadCreditNote(ctx.tenantId, id, ctx.name);
+    const result = await rereadCreditNote(ctx.tenantId, id, ctx.name, { discardCorrections: body.discardCorrections === true });
     if (result.outcome === "not_found") return NextResponse.json({ error: "Credit note not found" }, { status: 404 });
+    if (result.outcome === "unread") {
+      return NextResponse.json(
+        { error: `The PDF could not be read: ${result.error}. The details typed in by hand were kept.`, creditNote: await detail(ctx, id) },
+        { status: 502 }
+      );
+    }
     if (result.outcome === "closed") {
       return NextResponse.json({ error: "This credit note has been dealt with; it is no longer read again." }, { status: 409 });
     }
     if (result.outcome === "error") {
       return NextResponse.json({ error: `The file could not be fetched: ${result.error}` }, { status: 502 });
+    }
+  } else if (body.action === "correct") {
+    const result = await correctCreditNote(ctx.tenantId, id, { details: body.details, basedOn: body.basedOn, confirm: body.confirm === true }, ctx.name);
+    switch (result.outcome) {
+      case "not_found":
+        return NextResponse.json({ error: "Credit note not found" }, { status: 404 });
+      case "closed":
+        return NextResponse.json({ error: "This credit note has already been signed or rejected." }, { status: 409 });
+      case "invalid":
+        return NextResponse.json({ error: result.error, field: result.field, line: result.line }, { status: 400 });
+      case "changed":
+        return NextResponse.json(
+          {
+            code: "NOTE_CHANGED",
+            error: "This credit note was read again or corrected since you opened it. Check what it says now and type your changes again.",
+            creditNote: await detail(ctx, id),
+          },
+          { status: 409 }
+        );
+      case "duplicate":
+        return NextResponse.json(
+          {
+            code: "DUPLICATE_CREDIT_NO",
+            error: `Credit note ${result.creditNo} is already in the queue (${result.heldBy.sourceFilename}). Reject one of them instead.`,
+            field: "creditNo",
+          },
+          { status: 409 }
+        );
     }
   } else if (body.action === "reject") {
     const result = await rejectCreditNote(ctx.tenantId, id, body.reason, ctx.name);

@@ -9,6 +9,8 @@ import { applyFilter, toCsv, type FilterAccessors, type FilterState } from "@/li
 import { useRecordFilters } from "@/hooks/useRecordFilters";
 import { useLiveSync } from "@/hooks/useLiveSync";
 import Pager from "@/components/ui/Pager";
+import BulkEditDialog, { type BulkColumn, type BulkRow } from "@/components/admin/BulkEditDialog";
+import { MAX_BULK_ROWS, type BulkRowResult } from "@/lib/bulk-edit";
 
 interface InvoiceFile {
   name: string;
@@ -80,6 +82,38 @@ const INVOICE_FILTER: FilterAccessors<InvoiceFile> = {
   // prefix. The filename breaks ties between copies (IV-365-4, IV-365-5).
   number: (inv) => `${inv.invoiceNoNormalized || inv.invoiceNumber} ${inv.filename}`,
 };
+
+/**
+ * The header looks misread and nobody has corrected it: the read failed, read
+ * no date, or the PDF names a different customer than the trip sheet. An
+ * invoice not read yet is not here — the background read will get to it.
+ */
+function looksMisread(inv: InvoiceFile): boolean {
+  if (!inv.recordId || inv.headerSource === "MANUAL") return false;
+  return !!inv.headerError || inv.customerMismatch || (!!inv.headerSource && !inv.invoiceDate);
+}
+
+/** Registry ids of these files, once each (IV-365-4 and IV-365-5 share one), at most MAX_BULK_ROWS. */
+function recordIdsOf(invoices: InvoiceFile[]): string[] {
+  return [...new Set(invoices.map((i) => i.recordId).filter((id): id is string => !!id))].slice(0, MAX_BULK_ROWS);
+}
+
+/** The header fields the bulk grid edits — keys as lib/invoice-correction.ts INVOICE_HEADER_FIELDS. */
+const INVOICE_BULK_COLUMNS: BulkColumn[] = [
+  { key: "invoiceDate", label: "Invoice date", type: "date", width: "min-w-[10rem]" },
+  { key: "customerName", label: "Customer (trip sheet)", width: "min-w-[14rem]", maxLength: 200 },
+  { key: "deliverToName", label: "Deliver to", width: "min-w-[14rem]", maxLength: 200 },
+  { key: "billToName", label: "Invoice to", width: "min-w-[14rem]", maxLength: 200 },
+];
+
+interface InvoiceBulkRow {
+  id: string;
+  invoiceNo: string;
+  pdfFilename: string | null;
+  isStub: boolean;
+  note: string | null;
+  values: Record<string, string>;
+}
 
 /** The filters with no date range — what a range would otherwise let through. */
 const withoutDates = (f: FilterState): FilterState => ({ ...f, preset: "", from: "", to: "" });
@@ -161,6 +195,40 @@ export default function InvoicesPage() {
   const [deleteReason, setDeleteReason] = useState("");
   /** What the last delete took off live runs, shown once it is done. */
   const [deleteNotice, setDeleteNotice] = useState<string | null>(null);
+
+  // Correcting many invoices' headers at once (POST /api/invoice-records/bulk).
+  const [bulk, setBulk] = useState<BulkRow[] | null>(null);
+  const [bulkLoading, setBulkLoading] = useState(false);
+  const [bulkError, setBulkError] = useState<string | null>(null);
+  const openBulk = async (all: string[]) => {
+    // The grid holds MAX_BULK_ROWS; the ids go in the URL, so never more.
+    const ids = all.slice(0, MAX_BULK_ROWS);
+    if (ids.length === 0) return;
+    setBulkLoading(true);
+    setBulkError(null);
+    try {
+      const res = await fetch(`/api/invoice-records/bulk?ids=${encodeURIComponent(ids.join(","))}`);
+      const json = await res.json();
+      if (!res.ok) {
+        setBulkError(json.error || "The invoices could not be loaded");
+        return;
+      }
+      setBulk(
+        (json.rows as InvoiceBulkRow[]).map((r) => ({
+          id: r.id,
+          label: <DocChip kind="INV" number={r.invoiceNo} tone="idle" />,
+          sublabel: r.pdfFilename ?? (r.isStub ? "No PDF on file" : undefined),
+          note: r.note ?? undefined,
+          href: r.pdfFilename ? `/api/invoices/${encodeURIComponent(r.pdfFilename)}` : undefined,
+          values: r.values,
+        }))
+      );
+    } catch {
+      setBulkError("Failed to connect to server");
+    } finally {
+      setBulkLoading(false);
+    }
+  };
 
   // Hand correction of an invoice's date / customer (PATCH /api/invoice-records).
   const [editing, setEditing] = useState<{
@@ -464,6 +532,7 @@ export default function InvoicesPage() {
     () => (dateRangeOn ? applyFilter(statusFiltered, withoutDates(filters), INVOICE_FILTER).filter((i) => !i.invoiceDate).length : 0),
     [dateRangeOn, statusFiltered, filters]
   );
+  const misread = useMemo(() => [...new Set((data?.invoices ?? []).filter(looksMisread).map((i) => i.recordId!))], [data]);
   const customers = useMemo(
     () => [...new Set((data?.invoices ?? []).map((i) => i.customerName).filter((c): c is string => !!c))].sort((a, b) => a.localeCompare(b)),
     [data]
@@ -780,6 +849,24 @@ export default function InvoicesPage() {
           ))}
         </div>
       )}
+
+      {/* Invoices whose header looks misread — fixed together in one grid. */}
+      {misread.length > 0 && (
+        <div className="flex flex-wrap items-center gap-3 mb-4 px-4 py-2.5 bg-ink-amber-dim border border-ink-amber/20 rounded">
+          <p className="text-xs font-mono text-[color:var(--tone-amber-fg)] flex-1 min-w-[14rem]">
+            {misread.length} invoice{misread.length === 1 ? "" : "s"} look{misread.length === 1 ? "s" : ""} misread — no date read, the
+            read failed, or the PDF names a different customer than the trip sheet.
+          </p>
+          <button onClick={() => openBulk(misread)} disabled={bulkLoading} className="act act-amber">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M12 20h9" />
+              <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" />
+            </svg>
+            {bulkLoading ? "Loading…" : `Fix ${misread.length > MAX_BULK_ROWS ? `the first ${MAX_BULK_ROWS}` : misread.length === 1 ? "it" : "them"}`}
+          </button>
+        </div>
+      )}
+      {bulkError && <p className="mb-4 text-xs font-mono text-ink-red">{bulkError}</p>}
 
       {/* Duplicate warning banner */}
       {data?.duplicates && data.duplicates.length > 0 && (
@@ -1123,6 +1210,18 @@ export default function InvoicesPage() {
                   Clear
                 </button>
                 <button
+                  onClick={() => openBulk(recordIdsOf((data?.invoices ?? []).filter((i) => selectedInvoices.has(i.filename))))}
+                  disabled={bulkLoading || recordIdsOf((data?.invoices ?? []).filter((i) => selectedInvoices.has(i.filename))).length === 0}
+                  className="act"
+                  title="Correct the date and customer of the ticked invoices in one grid"
+                >
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <path d="M12 20h9" />
+                    <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" />
+                  </svg>
+                  {bulkLoading ? "Loading…" : "Edit ticked"}
+                </button>
+                <button
                   onClick={openDeleteConfirm}
                   className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-mono font-medium text-white bg-ink-red rounded hover:bg-red-600 transition-all"
                 >
@@ -1147,6 +1246,41 @@ export default function InvoicesPage() {
             }}
           />
         </div>
+      )}
+
+      {bulk && (
+        <BulkEditDialog
+          title={`Correct ${bulk.length} invoice${bulk.length === 1 ? "" : "s"}`}
+          description={
+            <>
+              Type in what was not read off each PDF — amber cells are empty. A corrected date, Deliver to or Invoice to
+              is kept as entered by hand; the customer is the trip sheet&apos;s, so a later sheet still sets it. Tick
+              &ldquo;Right as shown&rdquo; for an invoice that is correct as it stands.
+            </>
+          }
+          columns={INVOICE_BULK_COLUMNS}
+          rows={bulk}
+          confirmLabel="Right as shown"
+          onSave={async (edits) => {
+            const res = await fetch("/api/invoice-records/bulk", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                edits: edits.map((e) => ({ id: e.id, original: e.original, changes: e.changes, ...(e.confirm ? { confirm: true } : {}) })),
+              }),
+            });
+            const json = await res.json().catch(() => ({}));
+            if (!res.ok) throw new Error(json.error || "The changes could not be saved");
+            return json.results as BulkRowResult[];
+          }}
+          onClose={(saved) => {
+            setBulk(null);
+            if (saved) {
+              setSelectedInvoices(new Set());
+              fetchInvoices();
+            }
+          }}
+        />
       )}
 
       {/* Delete confirmation modal */}

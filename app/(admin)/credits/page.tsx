@@ -9,6 +9,17 @@ import { usePagedRecords, useRecordFilters } from "@/hooks/useRecordFilters";
 import Pager from "@/components/ui/Pager";
 import { isChainWarning, issuesNeedingReason } from "@/lib/credit-warnings";
 import { INVOICE_MISSING, type MissingInvoice } from "@/lib/missing-invoices";
+import ConfirmDialog from "@/components/ui/ConfirmDialog";
+import BulkEditDialog, { type BulkColumn, type BulkRow } from "@/components/admin/BulkEditDialog";
+import { MAX_BULK_ROWS, type BulkRowResult } from "@/lib/bulk-edit";
+import {
+  CREDIT_TEXT_LIMITS,
+  describeCreditFields,
+  describeTypedByHand,
+  readAmount,
+  readCreditDetails,
+  type CreditField,
+} from "@/lib/credit-note-input";
 
 /**
  * Credit notes from the accounting software, read off the branch's credits
@@ -82,6 +93,13 @@ interface CreditDetail {
   readSource: string | null;
   readAt: string | null;
   readError: string | null;
+  /** Fields the office typed in by hand; absent from a server on the previous bundle. */
+  correctedFields?: string[];
+  correctedBy?: string | null;
+  correctedFieldBy?: Record<string, string> | null;
+  correctedAt?: string | null;
+  /** What a correction (basedOn) and a sign-off send back. */
+  version?: string;
   rejectReason: string | null;
   sourceFilename: string;
   sourceFolder: string;
@@ -215,6 +233,36 @@ export default function CreditsPage() {
   const [uploading, setUploading] = useState(false);
   const [openId, setOpenId] = useState<string | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
+  /** Notes ticked for the bulk edit — live ones only (signed and rejected notes are records). */
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [bulk, setBulk] = useState<BulkRow[] | null>(null);
+  const [bulkLoading, setBulkLoading] = useState(false);
+  const isLive = (r: CreditRow) => r.status === "RECEIVED" || r.status === "NEEDS_REVIEW";
+  const liveOnPage = rows.filter(isLive);
+  const toggle = (id: string) =>
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else if (next.size < MAX_BULK_ROWS) next.add(id);
+      return next;
+    });
+
+  /** Open the bulk grid on the ticked notes, or on every note needing review. */
+  const openBulk = async (which: "selected" | "needsReview") => {
+    setBulkLoading(true);
+    try {
+      const query = which === "selected" ? `ids=${encodeURIComponent([...selected].join(","))}` : "needsReview=1";
+      const res = await fetch(`/api/credit-notes/bulk?${query}`);
+      const data = await res.json();
+      if (!res.ok) return flash(false, data.error || "The credit notes could not be loaded");
+      if (data.rows.length === 0) return flash(false, "None of those credit notes can be edited — signed and rejected notes are records.");
+      setBulk((data.rows as CreditBulkRow[]).map(creditBulkRow));
+    } catch {
+      flash(false, "Network error");
+    } finally {
+      setBulkLoading(false);
+    }
+  };
 
   // The tabs are the status filter's quick form: one status, or none.
   const tab: TabKey = filters.status.length === 1 ? (filters.status[0] as TabKey) : "";
@@ -410,6 +458,20 @@ export default function CreditsPage() {
             {tabCount(t.key) !== null && <span className="opacity-70">{tabCount(t.key)}</span>}
           </button>
         ))}
+        {counts && counts.NEEDS_REVIEW > 0 && (
+          <button
+            onClick={() => openBulk("needsReview")}
+            disabled={bulkLoading}
+            className="act act-amber ml-auto"
+            title="Type in what the reader missed on every note needing review, in one grid"
+          >
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M12 20h9" />
+              <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" />
+            </svg>
+            {bulkLoading ? "Loading…" : `Edit all needing review (${Math.min(counts.NEEDS_REVIEW, MAX_BULK_ROWS)})`}
+          </button>
+        )}
       </div>
       <RecordFilterBar
         state={filters}
@@ -456,6 +518,26 @@ export default function CreditsPage() {
           <table className="w-full text-sm">
             <thead>
               <tr className="text-left text-[11px] font-mono text-ink-muted uppercase tracking-wide border-b border-ink-border">
+                <th className="pl-4 pr-1 py-2.5 w-8">
+                  <input
+                    type="checkbox"
+                    checked={liveOnPage.length > 0 && liveOnPage.every((r) => selected.has(r.id))}
+                    disabled={liveOnPage.length === 0}
+                    onChange={(e) =>
+                      setSelected((prev) => {
+                        const next = new Set(prev);
+                        for (const r of liveOnPage) {
+                          if (!e.target.checked) next.delete(r.id);
+                          else if (next.size < MAX_BULK_ROWS) next.add(r.id);
+                        }
+                        return next;
+                      })
+                    }
+                    className="w-3.5 h-3.5 accent-[#00C07F] cursor-pointer"
+                    aria-label="Tick every credit note on this page still waiting to be signed"
+                    title="Tick every note on this page still waiting to be signed"
+                  />
+                </th>
                 <th className="px-4 py-2.5">Credit no</th>
                 <th className="px-4 py-2.5">Date</th>
                 <th className="px-4 py-2.5">Invoice</th>
@@ -470,8 +552,19 @@ export default function CreditsPage() {
                 <tr
                   key={r.id}
                   onClick={() => setOpenId(r.id)}
-                  className="border-b border-ink-border last:border-0 hover:bg-ink-surface cursor-pointer"
+                  className={`border-b border-ink-border last:border-0 hover:bg-ink-surface cursor-pointer ${selected.has(r.id) ? "bg-ink-green-dim/20" : ""}`}
                 >
+                  <td className="pl-4 pr-1 py-2.5 w-8" onClick={(e) => e.stopPropagation()}>
+                    {isLive(r) && (
+                      <input
+                        type="checkbox"
+                        checked={selected.has(r.id)}
+                        onChange={() => toggle(r.id)}
+                        className="w-3.5 h-3.5 accent-[#00C07F] cursor-pointer"
+                        aria-label={`Tick credit note ${r.creditNo ?? r.sourceFilename}`}
+                      />
+                    )}
+                  </td>
                   <td className="px-4 py-2.5 font-mono text-ink-black whitespace-nowrap">
                     {r.creditNo ? (
                       <DocChip kind="CN" number={r.creditNo} tone={creditNoteTone(r.status)} />
@@ -528,6 +621,26 @@ export default function CreditsPage() {
               ))}
             </tbody>
           </table>
+          {selected.size > 0 && (
+            <div className="flex items-center justify-between flex-wrap gap-2 px-4 py-2.5 border-t border-ink-border bg-ink-surface/50 animate-fade-in">
+              <p className="text-xs font-mono text-ink-muted">
+                {selected.size} credit note{selected.size === 1 ? "" : "s"} ticked
+                {selected.size >= MAX_BULK_ROWS ? ` (at most ${MAX_BULK_ROWS} at once)` : ""}
+              </p>
+              <div className="flex items-center gap-2">
+                <button onClick={() => setSelected(new Set())} className="act">
+                  Clear
+                </button>
+                <button onClick={() => openBulk("selected")} disabled={bulkLoading} className="act act-primary">
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <path d="M12 20h9" />
+                    <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" />
+                  </svg>
+                  {bulkLoading ? "Loading…" : "Edit ticked"}
+                </button>
+              </div>
+            </div>
+          )}
           {list.extra?.capped && (
             <p className="px-4 py-2 border-t border-ink-border text-[11px] font-mono text-ink-muted">
               Only the newest credit notes are searched here. Set a date range to reach older ones.
@@ -545,8 +658,80 @@ export default function CreditsPage() {
       )}
 
       {openId && <CreditDetailPanel id={openId} onClose={() => setOpenId(null)} onChanged={load} />}
+
+      {bulk && (
+        <BulkEditDialog
+          title={`Correct ${bulk.length} credit note${bulk.length === 1 ? "" : "s"}`}
+          description={
+            <>
+              Type in what was not read off each PDF — amber cells are empty. Each note is saved on its own and
+              marked as typed in by hand; lines are corrected on the note itself.
+            </>
+          }
+          columns={CREDIT_BULK_COLUMNS}
+          rows={bulk}
+          validate={(values) => {
+            const check = readCreditDetails(values);
+            return check.ok ? null : { error: check.error, field: check.field };
+          }}
+          onSave={async (edits) => {
+            const res = await fetch("/api/credit-notes/bulk", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ edits: edits.map((e) => ({ id: e.id, version: e.version, changes: e.changes })) }),
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) throw new Error(data.error || "The changes could not be saved");
+            return data.results as BulkRowResult[];
+          }}
+          onClose={(saved) => {
+            setBulk(null);
+            if (saved) {
+              setSelected(new Set());
+              load();
+            }
+          }}
+        />
+      )}
     </div>
   );
+}
+
+// ─── Many notes at once ─────────────────────────────────────────────────
+
+interface CreditBulkRow {
+  id: string;
+  creditNo: string | null;
+  sourceFilename: string;
+  status: Status;
+  reviewMessages: string[];
+  values: Record<string, string>;
+  version: string;
+}
+
+/** The header and totals — lines are corrected on the note itself. Keys as lib/credit-correction.ts CREDIT_BULK_FIELDS. */
+const CREDIT_BULK_COLUMNS: BulkColumn[] = [
+  { key: "creditNo", label: "Credit no", mono: true, width: "min-w-[8rem]", maxLength: CREDIT_TEXT_LIMITS.creditNo },
+  { key: "creditDate", label: "Credit date", type: "date", width: "min-w-[10rem]" },
+  { key: "invoiceNo", label: "Invoice no", mono: true, width: "min-w-[8rem]", maxLength: CREDIT_TEXT_LIMITS.invoiceNo },
+  { key: "deliverToName", label: "Deliver to (customer)", width: "min-w-[13rem]", maxLength: CREDIT_TEXT_LIMITS.deliverToName },
+  { key: "billToName", label: "Invoice to", width: "min-w-[12rem]", maxLength: CREDIT_TEXT_LIMITS.billToName },
+  { key: "accountNo", label: "Account no", mono: true, width: "min-w-[8rem]", maxLength: CREDIT_TEXT_LIMITS.accountNo },
+  { key: "subtotal", label: "Sub total", type: "amount", width: "min-w-[7rem]" },
+  { key: "vatAmount", label: "VAT", type: "amount", width: "min-w-[7rem]" },
+  { key: "total", label: "Total", type: "amount", width: "min-w-[7rem]" },
+];
+
+function creditBulkRow(r: CreditBulkRow): BulkRow {
+  return {
+    id: r.id,
+    label: r.creditNo ? <DocChip kind="CN" number={r.creditNo} tone={creditNoteTone(r.status)} /> : <span className="text-xs font-mono text-ink-muted">No credit no</span>,
+    sublabel: r.sourceFilename,
+    note: r.reviewMessages.slice(0, 2).join(" ") || undefined,
+    href: `/api/credit-notes/${r.id}/document`,
+    values: r.values,
+    version: r.version,
+  };
 }
 
 // ─── Invoices credited that never reached Signex ─────────────────────────
@@ -695,8 +880,11 @@ function CreditDetailPanel({ id, onClose, onChanged }: { id: string; onClose: ()
         body: JSON.stringify(body),
       });
       const data = await res.json();
-      if (!res.ok) setError(data.error || "That did not work");
-      else {
+      if (!res.ok) {
+        setError(data.error || "That did not work");
+        // A read that failed keeps what was typed in by hand, and says so.
+        if (data.creditNote) setNote(data.creditNote);
+      } else {
         setNote(data.creditNote);
         onChanged();
       }
@@ -708,6 +896,16 @@ function CreditDetailPanel({ id, onClose, onChanged }: { id: string; onClose: ()
   };
 
   const live = note && (note.status === "RECEIVED" || note.status === "NEEDS_REVIEW");
+  /** The correction form is open (live notes only, and only on a server that sends the version). */
+  const [editing, setEditing] = useState(false);
+  const [confirmReread, setConfirmReread] = useState(false);
+  const typed = note?.correctedFields ?? [];
+  const isTyped = (f: CreditField) => typed.includes(f);
+  const canCorrect = !!live && !!note?.version;
+  const reread = () => {
+    if (typed.length > 0) setConfirmReread(true);
+    else act("reread", { action: "reread" });
+  };
   const reviews = note?.issues.filter((i) => i.level === "review") ?? [];
   // The note's own notes, and what Signex knows about its invoice, apart.
   const warnings = note?.issues.filter((i) => i.level === "warning" && !isChainWarning(i)) ?? [];
@@ -745,10 +943,19 @@ function CreditDetailPanel({ id, onClose, onChanged }: { id: string; onClose: ()
             </svg>
             {note?.status === "SIGNED" ? "Open signed copy" : "Open PDF"}
           </a>
+          {canCorrect && !editing && (
+            <button onClick={() => setEditing(true)} disabled={!!busy} className="act" title="Type in what could not be read off the PDF, or put right what was misread">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M12 20h9" />
+                <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" />
+              </svg>
+              Correct details
+            </button>
+          )}
           {live && (
             <button
-              onClick={() => act("reread", { action: "reread" })}
-              disabled={!!busy}
+              onClick={reread}
+              disabled={!!busy || editing}
               className="act"
             >
               <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -770,6 +977,27 @@ function CreditDetailPanel({ id, onClose, onChanged }: { id: string; onClose: ()
           {error && <p className="text-sm font-mono text-ink-red">{error}</p>}
           {!note && !error && <p className="text-sm font-mono text-ink-muted">Loading…</p>}
 
+          {confirmReread && note && (
+            <ConfirmDialog
+              title="Read the PDF again?"
+              confirmLabel="Read again"
+              busyLabel="Reading…"
+              busy={busy === "reread"}
+              onCancel={() => setConfirmReread(false)}
+              onConfirm={async () => {
+                await act("reread", { action: "reread", discardCorrections: true });
+                setConfirmReread(false);
+              }}
+            >
+              <p>
+                {describeCreditFields(typed)} {typed.length === 1 ? "was" : "were"} typed in by hand
+                {note.correctedBy ? ` by ${note.correctedBy}` : ""}. Reading the PDF again replaces
+                {typed.length === 1 ? " it" : " them"} with what is read off the PDF.
+              </p>
+              <p className="mt-2 text-ink-muted">If the PDF cannot be read, what was typed is kept.</p>
+            </ConfirmDialog>
+          )}
+
           {note && (
             <>
               {/* Issues */}
@@ -785,6 +1013,11 @@ function CreditDetailPanel({ id, onClose, onChanged }: { id: string; onClose: ()
                   <ul className="text-sm text-ink-black list-disc pl-5 space-y-0.5">
                     {reviews.map((i, n) => <li key={n}>{i.message}</li>)}
                   </ul>
+                  {canCorrect && !editing && (
+                    <button onClick={() => setEditing(true)} disabled={!!busy} className="act act-amber mt-2">
+                      Fill in the details
+                    </button>
+                  )}
                 </div>
               )}
               {live && chainWarnings.length > 0 && (
@@ -819,11 +1052,31 @@ function CreditDetailPanel({ id, onClose, onChanged }: { id: string; onClose: ()
                 </Link>
               )}
 
+              {editing && note.version ? (
+                <CreditCorrectionForm
+                  id={id}
+                  note={note}
+                  onCancel={() => setEditing(false)}
+                  onSaved={(updated) => {
+                    setNote(updated);
+                    setEditing(false);
+                    setError(null);
+                    onChanged();
+                  }}
+                  onStale={(updated, message) => {
+                    if (updated) setNote(updated);
+                    setEditing(false);
+                    setError(message);
+                  }}
+                />
+              ) : (
+              <>
               {/* Header */}
               <dl className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-2 text-sm">
-                {[
-                  ["Credits invoice", note.invoiceNo ?? "—"],
-                  ...(note.collectionRef ? [["Names collection", note.collectionRef]] : []),
+                {([
+                  ["Credit note no", note.creditNo ?? "—", "creditNo"],
+                  ["Credits invoice", note.invoiceNo ?? "—", "invoiceNo"],
+                  ...(note.collectionRef || isTyped("collectionRef") ? [["Names collection", note.collectionRef ?? "—", "collectionRef"]] : []),
                   [
                     "Invoice on record",
                     note.invoice
@@ -832,26 +1085,45 @@ function CreditDetailPanel({ id, onClose, onChanged }: { id: string; onClose: ()
                           .join(" · ") || "yes"
                       : "not on record",
                   ],
-                  ["Credit date", formatDate(note.creditDate)],
-                  ["Account", note.accountNo ?? "—"],
-                  ["Deliver to", note.deliverToName ?? "—"],
-                  ["Invoice to", note.billToName ?? "—"],
+                  ["Credit date", formatDate(note.creditDate), "creditDate"],
+                  ["Account", note.accountNo ?? "—", "accountNo"],
+                  ["Deliver to", note.deliverToName ?? "—", "deliverToName"],
+                  ["Invoice to", note.billToName ?? "—", "billToName"],
                   [
                     "Received",
                     `${ago(note.receivedAt)}${note.uploadedBy ? ` · uploaded by ${note.uploadedBy}` : " · from the folder"}`,
                   ],
-                  ["Read", note.readError ? "could not be read" : note.readSource === "AI" ? "from a scan" : "from the PDF's text"],
-                ].map(([label, value]) => (
+                  [
+                    "Read",
+                    (note.readError
+                      ? "could not be read"
+                      : note.readSource === "MANUAL"
+                        ? "typed in by hand"
+                        : note.readSource === "AI"
+                          ? "from a scan"
+                          : "from the PDF's text") +
+                      (typed.length > 0 && note.readSource !== "MANUAL"
+                        ? ` · typed in by hand: ${describeTypedByHand(typed, note.correctedFieldBy, note.correctedBy ?? null)}`
+                        : note.readSource === "MANUAL" && note.correctedBy
+                          ? ` by ${note.correctedBy}`
+                          : ""),
+                  ],
+                ] as [string, string, CreditField?][]).map(([label, value, field]) => (
                   <div key={label} className="flex gap-2">
                     <dt className="w-36 shrink-0 text-[11px] font-mono text-ink-muted uppercase tracking-wide pt-0.5">{label}</dt>
-                    <dd className="text-ink-black">{value}</dd>
+                    <dd className="text-ink-black">
+                      {value}
+                      {field && isTyped(field) && <TypedMark />}
+                    </dd>
                   </div>
                 ))}
               </dl>
 
               {/* Lines */}
               <div>
-                <h3 className="font-mono text-xs text-ink-muted uppercase tracking-wide mb-2">Lines</h3>
+                <h3 className="font-mono text-xs text-ink-muted uppercase tracking-wide mb-2">
+                  Lines{isTyped("lines") && <TypedMark />}
+                </h3>
                 {note.lines.length === 0 ? (
                   <p className="text-sm text-ink-muted">No lines were read.</p>
                 ) : (
@@ -896,8 +1168,15 @@ function CreditDetailPanel({ id, onClose, onChanged }: { id: string; onClose: ()
                   <span className="font-medium">
                     <span className="text-ink-muted">Total</span> {money(note.total)}
                   </span>
+                  {(isTyped("subtotal") || isTyped("vatAmount") || isTyped("total")) && (
+                    <span className="text-[11px] text-ink-muted">
+                      {describeCreditFields(typed.filter((f) => f === "subtotal" || f === "vatAmount" || f === "total"))} typed in by hand
+                    </span>
+                  )}
                 </div>
               </div>
+              </>
+              )}
 
               {/* The credit returns against the invoice — for information. */}
               <div>
@@ -930,11 +1209,14 @@ function CreditDetailPanel({ id, onClose, onChanged }: { id: string; onClose: ()
               </div>
 
               {/* Sign-off: the form while the note waits, the record once signed. */}
-              {live && (
+              {live && !editing && (
                 <SignOffForm
                   id={id}
+                  version={note.version}
                   issues={note.issues}
                   canSign={!note.readError && !!note.creditNo}
+                  canCorrect={canCorrect}
+                  onCorrect={() => setEditing(true)}
                   onDone={() => {
                     setVersion((v) => v + 1);
                     onChanged();
@@ -1005,6 +1287,340 @@ function CreditDetailPanel({ id, onClose, onChanged }: { id: string; onClose: ()
             </>
           )}
         </div>
+      </div>
+    </div>
+  );
+}
+
+// ─── Typing in what was not read ────────────────────────────────────────
+
+/** "typed" beside a value the office typed in by hand. */
+function TypedMark() {
+  return (
+    <span
+      className="ml-1.5 align-middle inline-flex items-center px-1.5 rounded text-[10px] font-mono uppercase tracking-wide bg-ink-surface text-ink-muted border border-ink-border"
+      title="Typed in by hand — kept if the file is re-saved and read again"
+    >
+      typed
+    </span>
+  );
+}
+
+interface LineDraft {
+  key: number;
+  productCode: string;
+  description: string;
+  qty: string;
+  unitPrice: string;
+  discountPct: string;
+  nett: string;
+  /** Read off the PDF and not shown in the form: carried through unchanged. */
+  shortName: string | null;
+  bin: string | null;
+}
+
+type HeaderKey = "creditNo" | "invoiceNo" | "creditDate" | "accountNo" | "deliverToName" | "billToName" | "collectionRef" | "subtotal" | "vatAmount" | "total";
+type DetailsDraft = Record<HeaderKey, string> & { lines: LineDraft[] };
+
+const amountText = (n: number | null) => (n === null ? "" : n.toFixed(2));
+let lineKeys = 0;
+const blankLine = (): LineDraft => ({
+  key: ++lineKeys,
+  productCode: "",
+  description: "",
+  qty: "",
+  unitPrice: "",
+  discountPct: "",
+  nett: "",
+  shortName: null,
+  bin: null,
+});
+
+function draftOf(note: CreditDetail): DetailsDraft {
+  return {
+    creditNo: note.creditNo ?? "",
+    invoiceNo: note.invoiceNo ?? "",
+    creditDate: note.creditDate ?? "",
+    accountNo: note.accountNo ?? "",
+    deliverToName: note.deliverToName ?? "",
+    billToName: note.billToName ?? "",
+    collectionRef: note.collectionRef ?? "",
+    subtotal: amountText(note.subtotal),
+    vatAmount: amountText(note.vatAmount),
+    total: amountText(note.total),
+    lines:
+      note.lines.length > 0
+        ? note.lines.map((l) => ({
+            key: ++lineKeys,
+            productCode: l.productCode ?? "",
+            description: l.description,
+            qty: String(l.qty),
+            unitPrice: amountText(l.unitPrice),
+            discountPct: l.discountPct === null ? "" : String(l.discountPct),
+            nett: amountText(l.nett),
+            shortName: l.shortName,
+            bin: l.bin,
+          }))
+        : [blankLine()],
+  };
+}
+
+const HEADER_KEYS: HeaderKey[] = ["creditNo", "invoiceNo", "creditDate", "accountNo", "deliverToName", "billToName", "collectionRef", "subtotal", "vatAmount", "total"];
+const linesText = (lines: LineDraft[]) =>
+  JSON.stringify(
+    lines.map(({ key, ...l }) => {
+      void key;
+      return l;
+    })
+  );
+
+/**
+ * Only what the office edited, in the shape PUT { action: "correct" } reads.
+ * Untouched fields are left out — an absent key is "unchanged" — so a value
+ * the reader stored is never re-sent and marked typed, and lines go only when
+ * a line was edited (a read line the server would refuse never blocks saving
+ * an invoice number).
+ */
+function changesOfDraft(initial: DetailsDraft, draft: DetailsDraft): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const k of HEADER_KEYS) if (draft[k] !== initial[k]) out[k] = draft[k];
+  if (linesText(draft.lines) !== linesText(initial.lines)) out.lines = payloadOf(draft).lines;
+  return out;
+}
+
+/** The draft in the shape PUT { action: "correct" } reads (lib/credit-note-input.ts). */
+const payloadOf = (d: DetailsDraft) => ({
+  ...d,
+  lines: d.lines.map(({ key, ...l }) => {
+    void key;
+    return l;
+  }),
+});
+
+/**
+ * The office types in what the reader could not get off the PDF — or puts
+ * right what it misread. Blank fields that were not read are marked; Save is
+ * enabled exactly when the server will accept the details (the same rules,
+ * lib/credit-note-input.ts). Only what changed is saved, and recorded as
+ * typed in by hand.
+ */
+function CreditCorrectionForm({
+  id,
+  note,
+  onCancel,
+  onSaved,
+  onStale,
+}: {
+  id: string;
+  note: CreditDetail;
+  onCancel: () => void;
+  onSaved: (note: CreditDetail) => void;
+  /** Read again or corrected by someone else since the form opened. */
+  onStale: (note: CreditDetail | null, message: string) => void;
+}) {
+  /** The note as the form opened on it: what was read (or typed) before. */
+  const [initial] = useState<DetailsDraft>(() => draftOf(note));
+  const [draft, setDraft] = useState<DetailsDraft>(initial);
+  const [basedOn] = useState(note.version ?? "");
+  const [saving, setSaving] = useState(false);
+  const [serverError, setServerError] = useState<{ text: string; field?: string; line?: number } | null>(null);
+
+  const changes = changesOfDraft(initial, draft);
+  const dirty = Object.keys(changes).length > 0;
+  const check = readCreditDetails(changes);
+  // A note whose PDF could not be read is saved as it stands too: that is the
+  // office confirming the details shown are right.
+  const canSave = check.ok && (dirty || !!note.readError);
+  const problem = check.ok ? null : check;
+  const shown = serverError ?? (problem ? { text: problem.error, field: problem.field, line: problem.line } : null);
+
+  const set = (k: HeaderKey, v: string) => {
+    setServerError(null);
+    setDraft((d) => ({ ...d, [k]: v }));
+  };
+  const setLine = (key: number, patch: Partial<LineDraft>) => {
+    setServerError(null);
+    setDraft((d) => ({ ...d, lines: d.lines.map((l) => (l.key === key ? { ...l, ...patch } : l)) }));
+  };
+  const removeLine = (key: number) =>
+    setDraft((d) => {
+      const lines = d.lines.filter((l) => l.key !== key);
+      return { ...d, lines: lines.length > 0 ? lines : [blankLine()] };
+    });
+
+  const lineSum = draft.lines.reduce((sum, l) => {
+    const n = readAmount(l.nett);
+    return Number.isFinite(n) ? sum + n : sum;
+  }, 0);
+  const anyNett = draft.lines.some((l) => Number.isFinite(readAmount(l.nett)));
+
+  const save = async () => {
+    if (!canSave) return;
+    setSaving(true);
+    setServerError(null);
+    try {
+      const res = await fetch(`/api/credit-notes/${id}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "correct", basedOn, details: changes, ...(note.readError ? { confirm: true } : {}) }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) onSaved(data.creditNote);
+      else if (data.code === "NOTE_CHANGED") onStale(data.creditNote ?? null, data.error);
+      else setServerError({ text: data.error || "The details could not be saved", field: data.field, line: data.line });
+    } catch {
+      setServerError({ text: "Network error" });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const inputClass = (field: CreditField, value: string, wasRead: boolean) =>
+    `mt-1 w-full px-3 py-2 text-sm bg-ink-surface border rounded focus:outline-none focus:border-ink-green ${
+      shown?.field === field ? "border-ink-red" : !wasRead && !value.trim() ? "border-ink-amber" : "border-ink-border"
+    }`;
+
+  const field = (
+    k: HeaderKey,
+    label: string,
+    opts: { type?: string; max?: number; placeholder?: string; mono?: boolean; inputMode?: "decimal"; optional?: boolean } = {}
+  ) => {
+    // An optional field (most notes name no collection) is never "not read".
+    const original = opts.optional ? "-" : initial[k];
+    return (
+      <label className="block">
+        <span className="text-[11px] font-mono text-ink-muted uppercase tracking-wide">
+          {label}
+          {!original && <span className="ml-1 normal-case tracking-normal text-[color:var(--tone-amber-fg)]">· not read</span>}
+        </span>
+        <input
+          type={opts.type ?? "text"}
+          value={draft[k]}
+          onChange={(e) => set(k, e.target.value)}
+          maxLength={opts.max}
+          placeholder={opts.placeholder}
+          inputMode={opts.inputMode}
+          className={`${inputClass(k, draft[k], !!original)}${opts.mono ? " font-mono" : ""}`}
+        />
+      </label>
+    );
+  };
+
+  const L = CREDIT_TEXT_LIMITS;
+  const cell = "w-full px-2 py-1.5 text-sm bg-ink-surface border border-ink-border rounded focus:outline-none focus:border-ink-green";
+
+  return (
+    <div className="space-y-5 border border-ink-border rounded p-4">
+      <div>
+        <h3 className="font-mono text-xs text-ink-muted uppercase tracking-wide">Correct details</h3>
+        <p className="text-xs text-ink-muted mt-1">
+          Type in what could not be read off the PDF, or put right what was misread — open the PDF beside this to copy from
+          it. What you change is marked as typed in by hand, kept if the file is re-saved, and shown on the sign-off page.
+        </p>
+      </div>
+
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-3">
+        {field("creditNo", "Credit note no", { max: L.creditNo, placeholder: "e.g. 407712", mono: true })}
+        {field("creditDate", "Credit date", { type: "date" })}
+        {field("invoiceNo", "Invoice no (credited)", { max: L.invoiceNo, placeholder: "e.g. 384281", mono: true })}
+        {field("collectionRef", "Collection ref", { max: L.collectionRef, placeholder: "e.g. CRC-23328 (if printed)", mono: true, optional: true })}
+        {field("deliverToName", "Deliver to (customer)", { max: L.deliverToName })}
+        {field("billToName", "Invoice to", { max: L.billToName })}
+        {field("accountNo", "Account no", { max: L.accountNo, mono: true })}
+      </div>
+
+      {/* Lines */}
+      <div>
+        <h4 className="text-[11px] font-mono text-ink-muted uppercase tracking-wide mb-2">
+          Lines{note.lines.length === 0 && <span className="ml-1 normal-case tracking-normal text-[color:var(--tone-amber-fg)]">· none read</span>}
+        </h4>
+        <div className={`border rounded overflow-x-auto ${shown?.field === "lines" ? "border-ink-red" : "border-ink-border"}`}>
+          <table className="w-full text-sm min-w-[40rem]">
+            <thead>
+              <tr className="text-left text-[11px] font-mono text-ink-muted uppercase tracking-wide border-b border-ink-border">
+                <th className="px-2 py-2 w-28">Product</th>
+                <th className="px-2 py-2">Description</th>
+                <th className="px-2 py-2 w-20 text-right">Qty</th>
+                <th className="px-2 py-2 w-24 text-right">Unit price</th>
+                <th className="px-2 py-2 w-16 text-right">Disc %</th>
+                <th className="px-2 py-2 w-24 text-right">Nett</th>
+                <th className="px-1 py-2 w-8" />
+              </tr>
+            </thead>
+            <tbody>
+              {draft.lines.map((l, i) => (
+                <tr
+                  key={l.key}
+                  className={`border-b border-ink-border last:border-0 align-top ${shown?.line === i + 1 ? "bg-ink-red-dim" : ""}`}
+                >
+                  <td className="px-2 py-1.5">
+                    <input value={l.productCode} onChange={(e) => setLine(l.key, { productCode: e.target.value })} maxLength={L.productCode} className={`${cell} font-mono`} aria-label={`Line ${i + 1} product`} />
+                  </td>
+                  <td className="px-2 py-1.5">
+                    <input value={l.description} onChange={(e) => setLine(l.key, { description: e.target.value })} maxLength={L.description} className={cell} aria-label={`Line ${i + 1} description`} />
+                  </td>
+                  <td className="px-2 py-1.5">
+                    <input value={l.qty} onChange={(e) => setLine(l.key, { qty: e.target.value })} inputMode="decimal" className={`${cell} font-mono text-right`} aria-label={`Line ${i + 1} quantity`} />
+                  </td>
+                  <td className="px-2 py-1.5">
+                    <input value={l.unitPrice} onChange={(e) => setLine(l.key, { unitPrice: e.target.value })} inputMode="decimal" className={`${cell} font-mono text-right`} aria-label={`Line ${i + 1} unit price`} />
+                  </td>
+                  <td className="px-2 py-1.5">
+                    <input value={l.discountPct} onChange={(e) => setLine(l.key, { discountPct: e.target.value })} inputMode="decimal" className={`${cell} font-mono text-right`} aria-label={`Line ${i + 1} discount`} />
+                  </td>
+                  <td className="px-2 py-1.5">
+                    <input value={l.nett} onChange={(e) => setLine(l.key, { nett: e.target.value })} inputMode="decimal" className={`${cell} font-mono text-right`} aria-label={`Line ${i + 1} nett`} />
+                  </td>
+                  <td className="px-1 py-1.5 text-center">
+                    <button onClick={() => removeLine(l.key)} className="act act-icon" aria-label={`Remove line ${i + 1}`} title="Remove line">
+                      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                        <line x1="18" y1="6" x2="6" y2="18" />
+                        <line x1="6" y1="6" x2="18" y2="18" />
+                      </svg>
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        <div className="mt-2 flex flex-wrap items-center gap-2">
+          <button onClick={() => setDraft((d) => ({ ...d, lines: [...d.lines, blankLine()] }))} className="act">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <line x1="12" y1="5" x2="12" y2="19" />
+              <line x1="5" y1="12" x2="19" y2="12" />
+            </svg>
+            Add line
+          </button>
+          <span className="text-[11px] text-ink-muted">Prices are optional — a line without them is not checked against the totals.</span>
+        </div>
+      </div>
+
+      {/* Totals */}
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-x-4 gap-y-3">
+        {field("subtotal", "Sub total", { inputMode: "decimal", mono: true, placeholder: "0.00" })}
+        {field("vatAmount", "VAT", { inputMode: "decimal", mono: true, placeholder: "0.00" })}
+        {field("total", "Total", { inputMode: "decimal", mono: true, placeholder: "0.00" })}
+      </div>
+      {anyNett && (
+        <p className="text-[11px] text-ink-muted font-mono -mt-2 flex flex-wrap items-center gap-2">
+          The lines&apos; nett add up to {money(Math.round(lineSum * 100) / 100)}
+          {!(Math.abs(readAmount(draft.subtotal) - lineSum) <= 0.005) && (
+            <button onClick={() => set("subtotal", (Math.round(lineSum * 100) / 100).toFixed(2))} className="act">
+              Use as sub total
+            </button>
+          )}
+        </p>
+      )}
+
+      {shown && <p className="text-xs font-mono text-ink-red">{shown.text}</p>}
+      <div className="flex flex-wrap items-center gap-2">
+        <button onClick={save} disabled={!canSave || saving} className="act act-primary">
+          {saving ? "Saving…" : !dirty && note.readError ? "These details are right" : "Save details"}
+        </button>
+        <button onClick={onCancel} disabled={saving} className="act">
+          Cancel
+        </button>
       </div>
     </div>
   );
@@ -1090,16 +1706,23 @@ function CustomerEmail({ id, note, onSent }: { id: string; note: CreditDetail; o
  */
 function SignOffForm({
   id,
+  version,
   issues,
   canSign,
+  canCorrect,
+  onCorrect,
   onDone,
   onReject,
   busy,
   onStale,
 }: {
   id: string;
+  /** The note's version this screen shows; a re-read or a correction since is 409 NOTE_CHANGED. */
+  version?: string;
   issues: Issue[];
   canSign: boolean;
+  canCorrect?: boolean;
+  onCorrect?: () => void;
   onDone: () => void;
   onReject: (reason: string) => void;
   busy: boolean;
@@ -1140,12 +1763,13 @@ function SignOffForm({
           // What this screen listed: a warning that appeared since is shown
           // before it is recorded as acknowledged (409 WARNINGS_CHANGED).
           shownWarnings: chainWarnings.map((w) => w.message),
+          ...(version ? { version } : {}),
         }),
       });
       const data = await res.json();
       if (!res.ok) {
         setError(data.error || "The credit note could not be signed");
-        if (data.code === "WARNINGS_CHANGED") onStale?.();
+        if (data.code === "WARNINGS_CHANGED" || data.code === "NOTE_CHANGED") onStale?.();
       } else onDone();
     } catch {
       setError("Network error");
@@ -1158,9 +1782,18 @@ function SignOffForm({
     <div className="border-t border-ink-border pt-4 space-y-3">
       <h3 className="font-mono text-xs text-ink-muted uppercase tracking-wide">Sign off</h3>
       {!canSign ? (
-        <p className="text-sm text-ink-amber">
-          This note was not read properly, so it cannot be signed. Read it again, or reject it.
-        </p>
+        <div className="text-sm text-ink-amber space-y-2">
+          <p>
+            {canCorrect
+              ? "This note was not read properly, so it cannot be signed yet. Type in its credit note number (and whatever else is missing), read it again, or reject it."
+              : "This note was not read properly, so it cannot be signed. Read it again, or reject it."}
+          </p>
+          {canCorrect && onCorrect && (
+            <button onClick={onCorrect} disabled={busy} className="act act-amber">
+              Fill in the details
+            </button>
+          )}
+        </div>
       ) : (
         <>
           {chainWarnings.length > 0 && (
