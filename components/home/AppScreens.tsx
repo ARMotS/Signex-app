@@ -145,7 +145,7 @@ export function DashboardScreen() {
             <div className="w-3 h-3 rounded-sm bg-white/10" />
             <span className="text-[7px] font-semibold text-white">Signex</span>
           </div>
-          {["Dashboard", "Drivers", "Trip Sheet", "Invoices"].map((n, i) => (
+          {["Dashboard", "Drivers", "Trip", "Invoices"].map((n, i) => (
             <div key={n} className={`text-[6.5px] rounded px-1 py-0.5 ${i === 0 ? "bg-white/10 text-white" : "text-white/50"}`}>
               {n}
             </div>

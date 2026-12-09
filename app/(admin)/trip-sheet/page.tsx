@@ -1796,7 +1796,7 @@ export default function TripSheetPage() {
       <div className="flex items-start justify-between mb-8 gap-4">
         <div>
           <h1 className="font-mono text-2xl font-medium text-ink-black tracking-tight">
-            Trip Sheet
+            Trip
           </h1>
           <p className="text-sm text-ink-muted mt-1">
             Manage trip sheets and deploy stops to drivers
