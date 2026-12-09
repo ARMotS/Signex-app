@@ -37,6 +37,7 @@ import {
 } from "./microsoft-graph";
 import { mapWithConcurrency } from "./concurrency";
 import { logAudit } from "./audit";
+import { isCreditField, type CreditField } from "./credit-note-input";
 
 /** Minimum gap between automatic looks at one scope's credits folder. */
 export const CREDITS_RECHECK_MS = 60 * 1000;
@@ -56,6 +57,8 @@ export interface CreditFile {
 
 export type IngestResult =
   | { outcome: "read"; id: string; status: CreditNoteStatus; issues: CreditIssue[] }
+  /** The PDF could not be read, and the note holds details typed by hand: those were kept, nothing else changed. */
+  | { outcome: "unread"; id: string; error: string }
   | { outcome: "duplicate"; id: string; duplicateOf: string }
   | { outcome: "closed"; id: string };
 
@@ -69,20 +72,43 @@ function isUniqueViolation(err: unknown): boolean {
  * Read one credit note PDF into its row, and check it.
  *
  * Re-reading a file already held replaces its header and lines — unless the
- * note has been signed or rejected, which settles it.
+ * note has been signed or rejected, which settles it. Fields the office typed
+ * in by hand (correctedFields) keep their values, unless `discardCorrections`
+ * ("Read again", which the panel confirms first). A read that fails never
+ * costs them — but when the file itself changed (re-saved), the note is
+ * flagged as not read until the office confirms its details: its lines and
+ * totals came from the earlier copy, and filing would attach the new one.
  */
 export async function ingestCreditNote(
   tenantId: string,
   file: CreditFile,
   buffer: Buffer,
-  { uploadedBy, by }: { uploadedBy?: string; by?: string } = {}
+  { uploadedBy, by, discardCorrections = false }: { uploadedBy?: string; by?: string; discardCorrections?: boolean } = {}
 ): Promise<IngestResult> {
   const db = scopedPrisma(tenantId);
   const existing = await db.creditNote.findFirst({
     where: { sourceItemId: file.itemId },
-    select: { id: true, status: true },
+    select: {
+      id: true,
+      status: true,
+      correctedFields: true,
+      sourceModifiedAt: true,
+      creditNo: true,
+      creditNoNormalized: true,
+      invoiceNo: true,
+      invoiceNoNormalized: true,
+      collectionRef: true,
+      creditDate: true,
+      accountNo: true,
+      deliverToName: true,
+      billToName: true,
+      subtotal: true,
+      vatAmount: true,
+      total: true,
+    },
   });
   if (existing && !LIVE.includes(existing.status)) return { outcome: "closed", id: existing.id };
+  const typed = (existing?.correctedFields ?? []).filter(isCreditField);
 
   let note: ParsedCreditNote | null = null;
   let source: "TEXT" | "AI" | null = null;
@@ -93,21 +119,68 @@ export async function ingestCreditNote(
     readError = err instanceof Error ? err.message : String(err);
   }
 
+  // Nothing read, and the office has typed details in: keep them all. The
+  // file's timestamp moves, so the same file is not read again and again.
+  // A file that CHANGED is a different document from the one the details
+  // were read off: it is marked not read (signing blocked, the version moved
+  // so an open sign screen is refused) until the office confirms or corrects
+  // them — or reads it again.
+  if (readError && existing && typed.length > 0) {
+    const modifiedAt = file.lastModified ? new Date(file.lastModified) : null;
+    const fileChanged = (modifiedAt?.getTime() ?? null) !== (existing.sourceModifiedAt?.getTime() ?? null);
+    const flagged: CreditIssue[] = [
+      {
+        code: "READ_FAILED",
+        level: "review",
+        message: `The PDF was saved again and could not be read (${readError}). What is shown is from the earlier copy and what was typed in — check it against the PDF, then save it with Correct details, or read it again.`,
+      },
+    ];
+    await db.creditNote.updateMany({
+      where: { id: existing.id, status: { in: LIVE } },
+      data: {
+        sourceFilename: file.filename,
+        sourceFolder: file.subfolder,
+        sourceModifiedAt: modifiedAt,
+        ...(fileChanged
+          ? {
+              readError,
+              readAt: new Date(),
+              status: "NEEDS_REVIEW",
+              issues: flagged as unknown as Prisma.InputJsonValue,
+            }
+          : {}),
+      },
+    });
+    return { outcome: "unread", id: existing.id, error: readError };
+  }
+
   const pattern = await readInvoiceNoPattern(tenantId);
-  const creditNoNormalized = note?.creditNo ? normalizeInvoiceNo(note.creditNo) || null : null;
+  /** Typed in by hand and kept over this read. */
+  const kept = new Set<CreditField>(existing && !discardCorrections ? typed : []);
+  const keep = <T,>(field: CreditField, typedValue: T, readValue: T): T => (kept.has(field) ? typedValue : readValue);
+  const creditNoNormalized = keep(
+    "creditNo",
+    existing?.creditNoNormalized ?? null,
+    note?.creditNo ? normalizeInvoiceNo(note.creditNo) || null : null
+  );
   const fields = {
-    creditNo: note?.creditNo ?? null,
+    creditNo: keep("creditNo", existing?.creditNo ?? null, note?.creditNo ?? null),
     creditNoNormalized,
     invoiceNo: note?.invoiceNo ?? null,
     invoiceNoNormalized: normalizedInvoiceNoOrNull(note?.invoiceNo, pattern),
-    collectionRef: note?.collectionRef ?? null,
-    creditDate: note?.creditDate ? new Date(`${note.creditDate}T00:00:00Z`) : null,
-    accountNo: note?.accountNo ?? null,
-    deliverToName: note?.deliverToName ?? null,
-    billToName: note?.billToName ?? null,
-    subtotal: note?.subtotal ?? null,
-    vatAmount: note?.vatAmount ?? null,
-    total: note?.total ?? null,
+    collectionRef: keep("collectionRef", existing?.collectionRef ?? null, note?.collectionRef ?? null),
+    creditDate: keep(
+      "creditDate",
+      existing?.creditDate ?? null,
+      note?.creditDate ? new Date(`${note.creditDate}T00:00:00Z`) : null
+    ),
+    accountNo: keep("accountNo", existing?.accountNo ?? null, note?.accountNo ?? null),
+    deliverToName: keep("deliverToName", existing?.deliverToName ?? null, note?.deliverToName ?? null),
+    billToName: keep("billToName", existing?.billToName ?? null, note?.billToName ?? null),
+    subtotal: keep<number | Prisma.Decimal | null>("subtotal", existing?.subtotal ?? null, note?.subtotal ?? null),
+    vatAmount: keep<number | Prisma.Decimal | null>("vatAmount", existing?.vatAmount ?? null, note?.vatAmount ?? null),
+    total: keep<number | Prisma.Decimal | null>("total", existing?.total ?? null, note?.total ?? null),
+    ...(discardCorrections ? { correctedFields: [], correctedBy: null, correctedFieldBy: Prisma.DbNull, correctedAt: null } : {}),
     readSource: source,
     readAt: new Date(),
     readError,
@@ -117,6 +190,10 @@ export async function ingestCreditNote(
     sourceModifiedAt: file.lastModified ? new Date(file.lastModified) : null,
     fileError: null,
   };
+  if (kept.has("invoiceNo")) {
+    fields.invoiceNo = existing?.invoiceNo ?? null;
+    fields.invoiceNoNormalized = existing?.invoiceNoNormalized ?? null;
+  }
   const readFailed: CreditIssue[] = readError
     ? [{ code: "READ_FAILED", level: "review", message: `The credit note could not be read: ${readError}` }]
     : [];
@@ -155,6 +232,8 @@ export async function ingestCreditNote(
         });
         id = row.id;
       }
+      // Lines typed in by hand stay as they are.
+      if (kept.has("lines")) return id;
       await tx.creditNoteLine.deleteMany({ where: { creditNoteId: id } });
       if (note && note.lines.length > 0) {
         await tx.creditNoteLine.createMany({
@@ -176,7 +255,8 @@ export async function ingestCreditNote(
     });
 
   const rejectAsDuplicate = async (holder: { id: string; creditNo: string | null; sourceFilename: string }) => {
-    const message = `Credit note ${note?.creditNo ?? holder.creditNo} was already received (${holder.sourceFilename}).`;
+    // The number that clashed: a typed one kept over this read, else the read's.
+    const message = `Credit note ${fields.creditNo ?? holder.creditNo} was already received (${holder.sourceFilename}).`;
     const id = await write(null, {
       status: "REJECTED",
       issues: [{ code: "DUPLICATE", level: "review", message }],
@@ -215,7 +295,14 @@ export async function ingestCreditNote(
     entity: "credit_note",
     entityId: id,
     userName: by ?? uploadedBy ?? "system",
-    details: JSON.stringify({ event: existing ? "credit_note_reread" : "credit_note_received", creditNo: fields.creditNo, invoiceNo: fields.invoiceNo, file: file.filename }),
+    details: JSON.stringify({
+      event: existing ? "credit_note_reread" : "credit_note_received",
+      creditNo: fields.creditNo,
+      invoiceNo: fields.invoiceNo,
+      file: file.filename,
+      ...(kept.size > 0 ? { keptTyped: [...kept] } : {}),
+      ...(discardCorrections && typed.length > 0 ? { replacedTyped: typed } : {}),
+    }),
     tenantId,
   });
 
@@ -558,8 +645,17 @@ export async function uploadCreditNote(
   );
 }
 
-/** Read a note's file again, whether or not it changed. */
-export async function rereadCreditNote(tenantId: string, creditNoteId: string, by: string): Promise<IngestResult | { outcome: "not_found" } | { outcome: "error"; error: string }> {
+/**
+ * Read a note's file again, whether or not it changed. `discardCorrections`
+ * replaces what the office typed in by hand with what is read (the panel asks
+ * first); without it those fields are kept.
+ */
+export async function rereadCreditNote(
+  tenantId: string,
+  creditNoteId: string,
+  by: string,
+  { discardCorrections = false }: { discardCorrections?: boolean } = {}
+): Promise<IngestResult | { outcome: "not_found" } | { outcome: "error"; error: string }> {
   const db = scopedPrisma(tenantId);
   const note = await db.creditNote.findFirst({
     where: { id: creditNoteId },
@@ -583,6 +679,6 @@ export async function rereadCreditNote(tenantId: string, creditNoteId: string, b
       lastModified: note.sourceModifiedAt?.toISOString() ?? null,
     },
     buffer,
-    { by }
+    { by, discardCorrections }
   );
 }

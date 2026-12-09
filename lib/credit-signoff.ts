@@ -29,6 +29,7 @@ import { fileAway, reassessCreditNote, syncCreditsFolder } from "./credit-intake
 import { collectionsAsAtSigning, type CreditIssue } from "./credit-note";
 export { collectionsAsAtSigning } from "./credit-note";
 import { issuesNeedingReason, sameChainWarnings } from "./credit-warnings";
+import { creditNoteVersion } from "./credit-note-input";
 import {
   buildSignedCreditNotePdf,
   signedCreditFilename,
@@ -53,7 +54,9 @@ export type SignResult =
   | { outcome: "not_found" | "closed" }
   | { outcome: "invalid"; error: string; issues?: CreditIssue[] }
   /** The invoice warnings changed since the sign screen loaded: show them first. */
-  | { outcome: "warnings_changed"; issues: CreditIssue[] };
+  | { outcome: "warnings_changed"; issues: CreditIssue[] }
+  /** The note was read again or corrected since the sign screen loaded. */
+  | { outcome: "note_changed" };
 
 export async function signCreditNote(
   tenantId: string,
@@ -64,18 +67,34 @@ export async function signCreditNote(
      * from a screen on the previous bundle, which is then not checked.
      */
     shownWarnings?: unknown;
+    /**
+     * The note's version the sign screen showed (creditNoteVersion). Absent
+     * from a screen on the previous bundle, which is then not checked.
+     */
+    version?: unknown;
   },
   by: { name: string; userId: string }
 ): Promise<SignResult> {
   const db = scopedPrisma(tenantId);
   const note = await db.creditNote.findFirst({
     where: { id: creditNoteId },
-    select: { id: true, status: true, creditNo: true, readError: true },
+    select: { id: true, status: true, creditNo: true, readError: true, readAt: true, correctedAt: true },
   });
   if (!note) return { outcome: "not_found" };
   if (!LIVE.includes(note.status)) return { outcome: "closed" };
-  if (note.readError || !note.creditNo) {
-    return { outcome: "invalid", error: "This credit note was not read properly — read it again, or reject it." };
+  // The details the dispatcher looked at are the ones signed: a re-read or a
+  // colleague's correction since is shown before anything is signed.
+  if (typeof input.version === "string" && input.version !== creditNoteVersion(note.readAt, note.correctedAt)) {
+    return { outcome: "note_changed" };
+  }
+  if (note.readError) {
+    return {
+      outcome: "invalid",
+      error: "This credit note was not read properly — type in its details with Correct details, read it again, or reject it.",
+    };
+  }
+  if (!note.creditNo) {
+    return { outcome: "invalid", error: "This credit note has no credit note number — type it in with Correct details first." };
   }
 
   // Checked again now, so the dispatcher signs against what is true at this
@@ -95,7 +114,9 @@ export async function signCreditNote(
 
   const signedAt = new Date();
   const res = await db.creditNote.updateMany({
-    where: { id: creditNoteId, status: { in: LIVE } },
+    // Still the details checked above: a correction landing meanwhile loses
+    // the race here, rather than being printed on a page nobody looked at.
+    where: { id: creditNoteId, status: { in: LIVE }, readAt: note.readAt, correctedAt: note.correctedAt },
     data: {
       status: "SIGNED",
       signedByName: check.signedByName,
@@ -110,7 +131,11 @@ export async function signCreditNote(
       issues: evaluation.issues as unknown as Prisma.InputJsonValue,
     },
   });
-  if (res.count === 0) return { outcome: "closed" }; // signed or rejected by someone else just now
+  if (res.count === 0) {
+    // Signed or rejected by someone else just now — or read again / corrected.
+    const now = await db.creditNote.findFirst({ where: { id: creditNoteId }, select: { status: true } });
+    return now && LIVE.includes(now.status) ? { outcome: "note_changed" } : { outcome: "closed" };
+  }
 
   await logAudit({
     action: "SIGN",
@@ -225,6 +250,17 @@ export async function fileSignedCreditNote(tenantId: string, creditNoteId: strin
             signedByName: note.signedByName ?? "",
             signedByLogin: note.signedByLogin ?? "",
             signedAt: note.signedAt,
+            typedByHand:
+              note.correctedFields.length > 0
+                ? {
+                    fields: note.correctedFields,
+                    by: note.correctedBy,
+                    byField:
+                      note.correctedFieldBy && typeof note.correctedFieldBy === "object" && !Array.isArray(note.correctedFieldBy)
+                        ? (note.correctedFieldBy as Record<string, unknown>)
+                        : null,
+                  }
+                : null,
           },
           Uint8Array.from(Buffer.from(note.signature.replace(/^data:image\/png;base64,/, ""), "base64"))
         );

@@ -100,6 +100,21 @@ describe("the signed copy", () => {
     expect(last).toContain("Second unit collected by rep");
   });
 
+  it("says which details were typed in by hand, and by whom — and nothing when none were", async () => {
+    const typed = await buildSignedCreditNotePdf(
+      await creditNotePdf(),
+      pageData({ typedByHand: { fields: ["invoiceNo", "deliverToName"], by: "dispatch" } }),
+      signatureBytes()
+    );
+    const last = await textOf(typed.pdf, (await PDFDocument.load(typed.pdf)).getPageCount() - 1);
+    expect(last).toContain("TYPED IN BY HAND");
+    expect(last).toContain("Invoice no and Deliver to");
+    expect(last).toContain("dispatch");
+
+    const plain = await buildSignedCreditNotePdf(await creditNotePdf(), pageData(), signatureBytes());
+    expect(await textOf(plain.pdf, (await PDFDocument.load(plain.pdf)).getPageCount() - 1)).not.toContain("TYPED IN BY HAND");
+  });
+
   it("stands alone, and says so, when the original cannot be read", async () => {
     const { pdf, includesSource } = await buildSignedCreditNotePdf(Buffer.from("not a pdf"), pageData(), signatureBytes());
     expect(includesSource).toBe(false);

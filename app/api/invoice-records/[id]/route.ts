@@ -1,8 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getScope, requireOffice } from "@/lib/tenant";
 import { withAuth } from "@/lib/api-handler";
-import { logAudit } from "@/lib/audit";
-import { parseInvoiceDate } from "@/lib/invoice-header";
+import { INVOICE_HEADER_FIELDS, correctInvoiceHeader } from "@/lib/invoice-correction";
 import { CHAIN_STATUS_LABEL, loadInvoiceChain } from "@/lib/invoice-chain";
 
 const day = (d: Date | null | undefined) => (d ? d.toISOString().slice(0, 10) : null);
@@ -100,13 +99,15 @@ export const GET = withAuth(async (
 
 /**
  * Correct an invoice's date, customer, Deliver to or Invoice to by hand — for a scan nobody could
- * read, or a PDF whose header was read wrong.
+ * read, or a PDF whose header was read wrong (lib/invoice-correction.ts, shared
+ * with the Invoices tab's bulk edit).
  *
  * ADMIN only, and addressed by the registry row's id (the Invoices page has it
  * as `recordId`); an id from another scope is 404 through the scoped client.
  * A corrected date, Deliver to or Invoice to (the fields read off the PDF)
- * marks the header MANUAL, so a background read finishing later never
- * overwrites what a person decided. The customer is the trip sheet's, so a
+ * marks the header MANUAL — sent unchanged too, since the person confirmed
+ * it — so a background read finishing later never overwrites what a person
+ * decided. The customer is the trip sheet's, so a
  * later sheet naming it differently still wins, as before.
  */
 export const PATCH = withAuth(async (
@@ -117,69 +118,28 @@ export const PATCH = withAuth(async (
   requireOffice(ctx);
   const { id } = await params;
 
-  const existing = await ctx.db.invoice.findFirst({
-    where: { id },
-    select: { id: true, invoiceNo: true, invoiceDate: true, customerName: true, deliverToName: true, billToName: true },
-  });
-  if (!existing) {
-    return NextResponse.json({ error: "Invoice not found" }, { status: 404 });
-  }
-
   const body = await request.json().catch(() => ({}));
-  const data: {
-    invoiceDate?: Date | null;
-    customerName?: string | null;
-    deliverToName?: string | null;
-    billToName?: string | null;
-    headerSource?: string;
-  } = {};
-
-  if (body.invoiceDate !== undefined) {
-    if (body.invoiceDate === null || body.invoiceDate === "") {
-      data.invoiceDate = null;
-    } else {
-      const parsed = parseInvoiceDate(String(body.invoiceDate));
-      if (!parsed) {
-        return NextResponse.json({ error: "Invoice date must be a real date, e.g. 2026-10-14" }, { status: 400 });
-      }
-      data.invoiceDate = parsed;
-    }
-    data.headerSource = "MANUAL";
-  }
-
-  if (body.customerName !== undefined) {
-    const name = String(body.customerName ?? "").trim().slice(0, 200);
-    data.customerName = name || null;
-  }
-
-  for (const key of ["deliverToName", "billToName"] as const) {
-    if (body[key] === undefined) continue;
-    const name = String(body[key] ?? "").replace(/\s+/g, " ").trim().slice(0, 200);
-    data[key] = name || null;
-    data.headerSource = "MANUAL";
-  }
-
-  if (Object.keys(data).length === 0) {
+  const values = Object.fromEntries(
+    INVOICE_HEADER_FIELDS.filter((k) => body?.[k] !== undefined).map((k) => [k, body[k]])
+  );
+  if (Object.keys(values).length === 0) {
     return NextResponse.json({ error: "Nothing to change" }, { status: 400 });
   }
 
-  const updated = await ctx.db.invoice.update({ where: { id }, data });
-
-  const changes = [
-    data.invoiceDate !== undefined &&
-      `date ${existing.invoiceDate?.toISOString().slice(0, 10) ?? "—"} → ${updated.invoiceDate?.toISOString().slice(0, 10) ?? "—"}`,
-    data.customerName !== undefined && `customer "${existing.customerName ?? ""}" → "${updated.customerName ?? ""}"`,
-    data.deliverToName !== undefined && `deliver to "${existing.deliverToName ?? ""}" → "${updated.deliverToName ?? ""}"`,
-    data.billToName !== undefined && `invoice to "${existing.billToName ?? ""}" → "${updated.billToName ?? ""}"`,
-  ].filter(Boolean);
-  await logAudit({
-    action: "STATUS_CHANGE",
-    entity: "invoice",
-    entityId: id,
-    userName: ctx.name,
-    details: `Invoice ${existing.invoiceNo} corrected by hand: ${changes.join("; ")}`,
-    tenantId: ctx.tenantId,
-  });
+  const result = await correctInvoiceHeader(ctx.tenantId, id, { values }, ctx.name, { confirmRead: true });
+  if (result.outcome === "not_found") return NextResponse.json({ error: "Invoice not found" }, { status: 404 });
+  if (result.outcome === "invalid") return NextResponse.json({ error: result.error }, { status: 400 });
+  if (result.outcome === "changed") {
+    // The PDF's header was read while the form was open: nothing written.
+    return NextResponse.json(
+      {
+        error: "The invoice's header was read from the PDF while you were editing — nothing was saved. Check what it says now, then save again.",
+        code: "HEADER_CHANGED",
+      },
+      { status: 409 }
+    );
+  }
+  const updated = result.invoice;
 
   return NextResponse.json({
     success: true,

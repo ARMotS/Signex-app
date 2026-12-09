@@ -1592,6 +1592,7 @@ enum AuditAction {
   TRIP_DRAFT_CREATE
   TRIP_DRAFT_DELETE
   TRIP_EDIT
+  CREDIT_NOTE_CORRECT
 }
 
 // Append-only: a trigger in the migration (20261025090000_audit_log_actor)
@@ -1864,6 +1865,20 @@ model CreditNote {
   fileError           String?          @db.Text
   /// Who uploaded it through Signex. Null when it was picked up from the folder.
   uploadedBy          String?
+
+  // ── Typed in by the office (lib/credit-correction.ts) ──
+  /// The fields the office typed in by hand, as keys of CREDIT_FIELDS
+  /// (lib/credit-note-input.ts: "invoiceNo", "lines", …). A re-read of a
+  /// re-saved file keeps their values; "Read again" replaces them (the panel
+  /// asks first). Printed on the sign-off page.
+  correctedFields     String[]         @default([])
+  /// Who last corrected the note (the panel's "typed in by hand by …").
+  correctedBy         String?
+  /// Who typed each field: { "invoiceNo": "Alice", "vatAmount": "Bob" }.
+  /// The sign-off page names each field's own typist, not the last one.
+  correctedFieldBy    Json?
+  /// With readAt, the version a correction or a sign-off is conditional on.
+  correctedAt         DateTime?
 
   // ── Sign-off (lib/credit-signoff.ts) ──
   /// The name the dispatcher typed.
