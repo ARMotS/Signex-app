@@ -28,6 +28,7 @@ import {
   stopForCollection,
   type OfficeEdit,
 } from "@/lib/trip-edit-rules";
+import TripSheetOutputs from "./TripSheetOutputs";
 
 export interface EditableTrip {
   id: string;
@@ -776,10 +777,13 @@ export default function LiveTripEdit({ trip, onChanged }: { trip: EditableTrip; 
           </svg>
           Change vehicle
         </button>
+        <span className="flex items-center gap-2 flex-wrap ml-auto">
+          <TripSheetOutputs id={trip.id} />
+        </span>
         {edits.length > 0 && (
           <button
             type="button"
-            className="act ml-auto"
+            className="act"
             onClick={() => setShowEdits(!showEdits)}
             aria-expanded={showEdits}
           >

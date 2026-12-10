@@ -10695,6 +10695,164 @@ suite("cross-ADMIN isolation", () => {
       });
     });
   });
+  // ── The printed trip sheet and the Excel export (session 10) ────────
+  //
+  // Both read one trip by id — live or completed — so another scope's id
+  // must be 404 for both. The acceptance round trip: a manual trip
+  // deployed in one scope, exported, and uploaded in another reads back
+  // as the same stops, jobs, grouping and order (its DATA lines aside).
+  describe("trip sheet print and Excel export (session 10)", () => {
+    const exportGet = async (id: string, query: string) => {
+      const { GET } = await import("@/app/api/trip-sheet/export/[id]/route");
+      return GET(req(`/api/trip-sheet/export/${id}?${query}`), params({ id }));
+    };
+    const line = (description: string, qty: number) => ({
+      lineNo: 1,
+      itemCode: "A1",
+      shortName: null,
+      description,
+      qtyListed: qty,
+      reasonCode: null,
+      type: "CREDIT_RETURN" as const,
+    });
+
+    it("another scope's trip is 404 for print and Excel, live or completed; the round trip keeps the stops", async () => {
+      const { saveTripSheet } = await import("@/lib/trip-data");
+      const { parseTripSheet } = await import("@/lib/trip-parser");
+      const trip = await saveTripSheet(f.a.tenantId, {
+        driverId: f.a.driver.id,
+        driverName: f.a.driver.name,
+        regNo: "REG-S10",
+        uploadedBy: f.a.admin.id,
+        sourceFilename: "SX-T1-261210-01",
+        source: "MANUAL",
+        stops: [
+          {
+            stopNumber: 1,
+            invoiceNumber: "IV-9301",
+            customerName: "Acme Trading",
+            address: "",
+            nop: 2,
+            status: "PENDING",
+            collections: [
+              {
+                id: "unused-1",
+                collectionNo: "SX-T1-261210-01-C1",
+                type: "CREDIT_RETURN",
+                collectionSource: "DATA",
+                originalInvoiceNo: "IV-9200",
+                status: "PENDING",
+                expectedQty: 3,
+                lines: [line("Widget", 3)],
+              },
+            ],
+          },
+          {
+            stopNumber: 2,
+            invoiceNumber: "",
+            customerName: "Beta Stores",
+            address: "",
+            nop: 0,
+            status: "PENDING",
+            collections: [
+              {
+                id: "unused-2",
+                collectionNo: "SX-T1-261210-01-C2",
+                type: "NON_CREDIT_UPLIFT",
+                upliftSubtype: "EQUIPMENT_OR_CRATES",
+                collectionSource: "DATA",
+                status: "PENDING",
+                expectedQty: 6,
+                lines: [{ ...line("Empty crates", 6), type: "NON_CREDIT_UPLIFT" as const }],
+              },
+            ],
+          },
+          { stopNumber: 3, invoiceNumber: "IV-9302", customerName: "Cape Fittings", address: "", nop: 1, status: "PENDING" },
+        ],
+      });
+      const archived = await db().completedTripSheet.create({
+        data: {
+          tenantId: f.a.tenantId,
+          tripSheetId: "gone-trip",
+          driverId: f.a.driver.id,
+          driverName: f.a.driver.name,
+          regNo: "REG-OLD",
+          sourceFilename: "ts-555777-p5.xls",
+          uploadedAt: new Date("2026-12-08T06:00:00Z"),
+          uploadedBy: f.a.admin.id,
+          totalStops: 1,
+          signedStops: 1,
+          stops: [{ stopNumber: 1, invoiceNumber: "IV-9303", customerName: "Delta Ltd", address: "", nop: 4, signedAt: null, emailStatus: "SENT" }],
+          collections: [],
+        },
+      });
+
+      try {
+        // Another scope: not found, live or archived, print or Excel.
+        useSession(adminSession(f.b));
+        expect((await exportGet(trip.id, "format=json")).status).toBe(404);
+        expect((await exportGet(trip.id, "format=xlsx")).status).toBe(404);
+        expect((await exportGet(archived.id, "format=json&from=completed")).status).toBe(404);
+        expect((await exportGet(archived.id, "format=xlsx&from=completed")).status).toBe(404);
+        // A live id is not an archive id, nor the other way round.
+        useSession(adminSession(f.a));
+        expect((await exportGet(trip.id, "format=json&from=completed")).status).toBe(404);
+        expect((await exportGet(archived.id, "format=json")).status).toBe(404);
+
+        // The office's own: the print view's trip, and the archived one as frozen.
+        const live = await (await exportGet(trip.id, "format=json")).json();
+        expect(live.trip).toMatchObject({ name: "SX-T1-261210-01", manual: true, regNo: "REG-S10", completed: false });
+        expect(live.trip.stops.map((s: { stopNumber: number; collections: unknown[] }) => [s.stopNumber, s.collections.length])).toEqual([
+          [1, 1],
+          [2, 1],
+          [3, 0],
+        ]);
+        const old = await (await exportGet(archived.id, "format=json&from=completed")).json();
+        expect(old.trip).toMatchObject({ name: "ts-555777-p5", manual: false, completed: true, regNo: "REG-OLD" });
+
+        // The Excel export downloads, named so the courier import never takes it for a sheet number.
+        const res = await exportGet(trip.id, "format=xlsx");
+        expect(res.status).toBe(200);
+        expect(res.headers.get("Content-Type")).toContain("spreadsheetml");
+        expect(res.headers.get("Content-Disposition")).toContain("Trip%20sheet%20SX-T1-261210-01.xlsx");
+        expect(res.headers.get("Cache-Control")).toBe("no-store");
+        const buffer = Buffer.from(await res.arrayBuffer());
+        const audit = await db().auditLog.findFirst({
+          where: { tenantId: f.a.tenantId, action: "EXPORT", entity: "trip_sheet", entityId: trip.id },
+        });
+        expect(audit?.details).toContain("SX-T1-261210-01");
+
+        // Uploaded again in another scope (the "test tenant"): same stops,
+        // jobs, grouping and order, under that scope's own driver of the
+        // same name. Its collections come back as sheet collections.
+        const back = await parseTripSheet(f.b.tenantId, buffer, "Trip sheet SX-T1-261210-01.xlsx");
+        expect(back.success).toBe(true);
+        expect(back.driverResults).toHaveLength(1);
+        const [group] = back.driverResults;
+        expect(group.driverId).toBe(f.b.driver.id);
+        expect(group.regNo).toBe("REG-S10");
+        expect(
+          group.stops.map((s) => ({
+            n: s.stopNumber,
+            customer: s.customerName,
+            invoice: s.invoiceNumber,
+            nop: s.nop,
+            collections: (s.collections ?? []).map((c) => [c.collectionNo, c.type, c.upliftSubtype ?? null, c.originalInvoiceNo ?? null, c.expectedQty ?? null]),
+          }))
+        ).toEqual([
+          { n: 1, customer: "Acme Trading", invoice: "IV-9301", nop: 2, collections: [["SX-T1-261210-01-C1", "CREDIT_RETURN", null, "IV-9200", 3]] },
+          { n: 2, customer: "Beta Stores", invoice: "", nop: 0, collections: [["SX-T1-261210-01-C2", "NON_CREDIT_UPLIFT", "EQUIPMENT_OR_CRATES", null, 6]] },
+          { n: 3, customer: "Cape Fittings", invoice: "IV-9302", nop: 1, collections: [] },
+        ]);
+        expect(back.dataCollections).toBeUndefined();
+      } finally {
+        await db().tripSheet.delete({ where: { id: trip.id } });
+        await db().completedTripSheet.delete({ where: { id: archived.id } });
+        await db().invoice.deleteMany({ where: { tenantId: f.a.tenantId, invoiceNoNormalized: { in: ["9301", "9302", "9200"] } } });
+      }
+    });
+  });
+
   // ── Editing a live trip (session 9) ─────────────────────────────────
   //
   // Adding invoices, reordering and changing the vehicle after a run went
