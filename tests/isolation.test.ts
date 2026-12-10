@@ -6180,6 +6180,8 @@ suite("cross-ADMIN isolation", () => {
      * bytes that are no PDF, or nothing), and the receipt uploaded to Signed/
      * is kept so its text can be read.
      */
+    /** What signingOnGraph has filed into Collections/Signed, by name. */
+    const filedOnGraph = new Map<string, Buffer>();
     async function signingOnGraph<T>(sheet: Buffer | "missing", run: () => Promise<T>) {
       const receipts: Buffer[] = [];
       const fetchMock = vi.mocked(fetch);
@@ -6197,8 +6199,18 @@ suite("cross-ADMIN isolation", () => {
             headers: { "Content-Type": "application/json" },
           });
         }
+        // A filed document read back by name (the slip route serves the filed copy).
+        const filedName = (init?.method ?? "GET") === "GET" ? /\/Signed\/([^/:]+):\/content/i.exec(u)?.[1] : undefined;
+        if (filedName) {
+          const filed = filedOnGraph.get(decodeURIComponent(filedName));
+          return filed
+            ? new Response(new Uint8Array(filed), { status: 200, headers: { "Content-Type": "application/pdf" } })
+            : new Response("{}", { status: 404 });
+        }
         if (init?.method === "PUT" && u.includes("Signed-folder")) {
           receipts.push(Buffer.from(init.body as Uint8Array));
+          const uploadedAs = /Signed-folder:\/([^/:]+):\/content/i.exec(u)?.[1];
+          if (uploadedAs) filedOnGraph.set(decodeURIComponent(uploadedAs), Buffer.from(init.body as Uint8Array));
           return new Response(JSON.stringify({ id: "signed-receipt", name: "receipt.pdf" }), {
             status: 200,
             headers: { "Content-Type": "application/json" },
@@ -6519,6 +6531,115 @@ suite("cross-ADMIN isolation", () => {
       });
       expect(tooMany.status).toBe(400);
       expect((await put(withoutLines.id, { mode: "AS_LISTED", signedByName: "J", signatureImage: SIGNATURE })).status).toBe(400);
+    });
+
+    // ── The Signex collection slip (session 11) ──
+    const slipOf = async (id: string) => {
+      const { GET } = await import("@/app/api/collections/[id]/slip/route");
+      return GET(req(`/api/collections/${id}/slip`), params({ id }));
+    };
+
+    it("a builder collection's slip is built for the office and its own driver only; an Excel collection has none", async () => {
+      const mine = await collectionWithLines(f.a, "1905");
+      const excel = await liveCollection(f.a, "1906");
+      const colleague = await db().driver.create({ data: { tenantId: f.a.tenantId, name: "Slip Colleague" } });
+      try {
+        useSession(adminSession(f.a));
+        const office = await slipOf(mine.id);
+        expect(office.status).toBe(200);
+        expect(office.headers.get("Content-Type")).toBe("application/pdf");
+        expect(office.headers.get("Cache-Control")).toBe("no-store");
+        const text = await receiptText(Buffer.from(await office.arrayBuffer()));
+        expect(text).toContain("Collection Slip");
+        expect(text).toContain("1905");
+        expect(text).toContain("TO COLLECT");
+        expect(text).toContain("12V HYBRID REG");
+        expect(text).not.toContain("Signed by");
+
+        const sheet = await slipOf(excel.id);
+        expect(sheet.status).toBe(404);
+        expect(await sheet.text()).toContain("office's collection sheet");
+
+        useSession(driverSession(f.a));
+        expect((await slipOf(mine.id)).status).toBe(200);
+        // Another driver of the same branch: not their run.
+        useSession({ ...driverSession(f.a), id: colleague.id, name: colleague.name });
+        expect((await slipOf(mine.id)).status).toBe(404);
+
+        // Another scope: not found, never forbidden.
+        useSession(adminSession(f.b));
+        const foreign = await slipOf(mine.id);
+        expect(foreign.status).toBe(404);
+        expect(await foreign.text()).toBe("Collection not found.");
+      } finally {
+        await db().driver.delete({ where: { id: colleague.id } });
+      }
+    });
+
+    it("confirming a builder collection files the signed slip, and the slip then shows what came back", async () => {
+      const collection = await collectionWithLines(f.a, "1907");
+      useSession(driverSession(f.a));
+      const { result: res, receipts } = await signingOnGraph("missing", () =>
+        put(collection.id, {
+          mode: "NOT_AS_LISTED",
+          lines: [{ lineNo: 3, qtyCollected: 1, diffReason: "DAMAGED", diffNote: "one cracked" }],
+          signedByName: "J Smith",
+          signatureImage: SIGNATURE,
+        })
+      );
+      expect(res.status).toBe(200);
+      expect((await res.json()).documentError).toBeNull();
+      expect(receipts).toHaveLength(1);
+      const filed = await receiptText(receipts[0]);
+      expect(filed).toContain("Collection Slip");
+      expect(filed).toContain("PARTIALLY COLLECTED");
+      expect(filed).toContain("Expected 2 · Collected 1 · Damaged — one cracked");
+      expect(filed).toContain("Signed by J Smith");
+      expect(filed).toContain("Generated by Signex");
+      const row = await db().collection.findUniqueOrThrow({ where: { id: collection.id } });
+      expect(row).toMatchObject({ signedFilePath: "1907_PARTIAL.pdf", signedIncludesSource: false });
+
+      // Once filed, the slip route serves the filed copy itself — a rebuild
+      // after completion (signature cleared, run detached) would not match it.
+      useSession(adminSession(f.a));
+      const { result: served } = await signingOnGraph("missing", () => slipOf(collection.id));
+      expect(served.status).toBe(200);
+      expect(Buffer.from(await served.arrayBuffer()).equals(receipts[0])).toBe(true);
+    });
+
+    it("an outcome given as a box count prints that count on the slip, not counts an earlier record left on the lines", async () => {
+      const collection = await collectionWithLines(f.a, "1908");
+      await db().collection.update({ where: { id: collection.id }, data: { expectedQty: 5 } });
+      useSession(driverSession(f.a));
+      await signingOnGraph("missing", () =>
+        put(collection.id, {
+          mode: "NOT_AS_LISTED",
+          lines: [{ lineNo: 3, qtyCollected: 1, diffReason: "DAMAGED" }],
+          extras: [{ description: "Plastic crate", qty: 1 }],
+          signedByName: "J Smith",
+          signatureImage: SIGNATURE,
+        })
+      );
+
+      // The office re-records it the direct way (as a phone on the old screen does).
+      useSession(adminSession(f.a));
+      const { result: res, receipts } = await signingOnGraph("missing", () =>
+        put(collection.id, {
+          status: "PARTIAL",
+          collectedQty: 3,
+          exceptionReason: "Two boxes not ready",
+          signedByName: "J Smith",
+          signatureImage: SIGNATURE,
+        })
+      );
+      expect(res.status).toBe(200);
+      const lines = await db().collectionLine.findMany({ where: { collectionId: collection.id } });
+      expect(lines.every((l) => !l.isExtra && l.qtyCollected === null && l.diffReason === null)).toBe(true);
+      const filed = await receiptText(receipts[0]);
+      expect(filed).toContain("BOXES COLLECTED");
+      expect(filed).toContain("3 of 5");
+      expect(filed).not.toContain("Expected 2 · Collected 1");
+      expect(filed).not.toContain("Plastic crate");
     });
 
     // ── Removing a collection from the run ──
@@ -11401,6 +11522,111 @@ suite("cross-ADMIN isolation", () => {
           await db().tripSheet.delete({ where: { id: trip.id } });
           await db().tripDraft.deleteMany({ where: { id: draft.id } });
           await db().invoice.deleteMany({ where: { id: { in: [inv.id, invB.id] } } });
+        }
+      });
+
+      // ── Changing what a custom collection is (session 11) ──
+      const retype = async (tripId: string, body: unknown) => {
+        const { PATCH } = await import("@/app/api/trip-sheet/live/[id]/collections/route");
+        return PATCH(req(`/api/trip-sheet/live/${tripId}/collections`, { method: "PATCH", body }), params({ id: tripId }));
+      };
+
+      it("changes a pending custom collection's type, its lines with it, and tells the driver; another scope is 404", async () => {
+        const trip = await deploy(f.a, [{ invoice: "IV-9731", customer: "Acme Trading" }], "SX-261210-01");
+        try {
+          useSession(adminSession(f.a));
+          const added = (await (await addCollection(trip.id, { customerName: "Acme Trading", collection: crates() })).json()).added;
+          // A return reason from when it was a credit return goes with the type.
+          await db().collectionLine.updateMany({ where: { collectionId: added.collectionId }, data: { reasonCode: "Damaged" } });
+
+          useSession(adminSession(f.b));
+          expect((await retype(trip.id, { collectionId: added.collectionId, kind: "COMPANY_PARCEL" })).status).toBe(404);
+          useSession(driverSession(f.a));
+          expect((await retype(trip.id, { collectionId: added.collectionId, kind: "COMPANY_PARCEL" })).status).toBe(403);
+          expect((await db().collection.findUniqueOrThrow({ where: { id: added.collectionId } })).upliftSubtype).toBe("EQUIPMENT_OR_CRATES");
+
+          useSession(adminSession(f.a));
+          const bad = await retype(trip.id, { collectionId: added.collectionId, kind: "PALLETS" });
+          expect(bad.status).toBe(400);
+          // A special request needs notes.
+          const noNotes = await retype(trip.id, { collectionId: added.collectionId, kind: "SPECIAL_REQUEST", notes: "" });
+          expect(noNotes.status).toBe(400);
+          expect((await noNotes.json()).code).toBe("NEEDS_NOTES");
+
+          const ok = await retype(trip.id, { collectionId: added.collectionId, kind: "COMPANY_PARCEL" });
+          expect(ok.status).toBe(200);
+          expect(await ok.json()).toMatchObject({ changed: true, collectionNo: added.collectionNo });
+          const row = await db().collection.findUniqueOrThrow({ where: { id: added.collectionId }, include: { lines: true } });
+          expect(row).toMatchObject({ type: "NON_CREDIT_UPLIFT", upliftSubtype: "COMPANY_PARCEL", notes: "Behind the loading bay" });
+          expect(row.lines.map((l) => [l.type, l.reasonCode])).toEqual([["NON_CREDIT_UPLIFT", null]]);
+          // The same again changes nothing and tells nobody.
+          expect(await (await retype(trip.id, { collectionId: added.collectionId, kind: "COMPANY_PARCEL" })).json()).toMatchObject({ changed: false });
+
+          const toCredit = await retype(trip.id, { collectionId: added.collectionId, kind: "CREDIT_RETURN", notes: "Two boxes" });
+          expect(toCredit.status).toBe(200);
+          expect(await db().collection.findUniqueOrThrow({ where: { id: added.collectionId } })).toMatchObject({
+            type: "CREDIT_RETURN",
+            upliftSubtype: null,
+            notes: "Two boxes",
+          });
+
+          const edits = (await editsOf(trip.id)).map((e) => e.text);
+          expect(edits.slice(-2)).toEqual([
+            `Collection ${added.collectionNo} at stop 1 (Acme Trading) is now Parcel, not Crates / equipment`,
+            `Collection ${added.collectionNo} at stop 1 (Acme Trading) is now Credit return, not Parcel`,
+          ]);
+          expect(
+            await db().auditLog.count({ where: { action: "TRIP_EDIT", entityId: trip.id, tenantId: f.a.tenantId, details: { contains: "→" } } })
+          ).toBe(2);
+
+          // Done: the driver recorded it, so it stays what it was.
+          await db().collection.update({ where: { id: added.collectionId }, data: { status: "NOT_AVAILABLE", exceptionReason: "Closed" } });
+          const done = await retype(trip.id, { collectionId: added.collectionId, kind: "DOCUMENTS" });
+          expect(done.status).toBe(409);
+          expect((await done.json()).code).toBe("COLLECTION_DONE");
+        } finally {
+          await db().tripSheet.delete({ where: { id: trip.id } });
+        }
+      });
+
+      it("never changes one booked against an invoice, nor one from the trip sheet, nor another run's", async () => {
+        const trip = await deploy(f.a, [{ invoice: "IV-9741", customer: "Acme Trading" }], "SX-261210-02");
+        const other = await deploy(f.a, [{ invoice: "IV-9743", customer: "Beta Stores" }], "SX-261210-03");
+        const inv = await invoiceWithLines(f.a, "IV-9742", "OK", 5);
+        try {
+          useSession(adminSession(f.a));
+          const credit = (await (await addCollection(trip.id, { customerName: "Acme Trading", collection: against("IV-9742", 1) })).json()).added;
+          const onOther = (await (await addCollection(other.id, { customerName: "Beta Stores", collection: crates() })).json()).added;
+          const [stop] = await stopsOf(trip.id);
+          const excel = await db().collection.create({
+            data: {
+              tenantId: f.a.tenantId,
+              collectionNo: "1950",
+              type: "CREDIT_RETURN",
+              tripSheetId: trip.id,
+              stopId: stop.id,
+              customerName: "Acme Trading",
+            },
+          });
+
+          const onInvoice = await retype(trip.id, { collectionId: credit.collectionId, kind: "COMPANY_PARCEL" });
+          expect(onInvoice.status).toBe(409);
+          expect((await onInvoice.json()).code).toBe("AGAINST_INVOICE");
+          const fromSheet = await retype(trip.id, { collectionId: excel.id, kind: "COMPANY_PARCEL" });
+          expect(fromSheet.status).toBe(409);
+          expect((await fromSheet.json()).code).toBe("SHEET_COLLECTION");
+          // Addressed through a run it is not on.
+          expect((await retype(trip.id, { collectionId: onOther.collectionId, kind: "COMPANY_PARCEL" })).status).toBe(404);
+
+          expect(
+            (await db().collection.findMany({ where: { id: { in: [credit.collectionId, excel.id, onOther.collectionId] } }, select: { type: true } })).map(
+              (c) => c.type
+            ).sort()
+          ).toEqual(["CREDIT_RETURN", "CREDIT_RETURN", "NON_CREDIT_UPLIFT"]);
+          expect((await editsOf(trip.id)).map((e) => e.text).some((t) => t.includes("is now"))).toBe(false);
+        } finally {
+          await db().tripSheet.deleteMany({ where: { id: { in: [trip.id, other.id] } } });
+          await db().invoice.deleteMany({ where: { id: inv.id } });
         }
       });
     });

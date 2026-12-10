@@ -49,7 +49,16 @@ import {
   type AddDeliveryInput,
   type EditStop,
 } from "./trip-edit-rules";
-import { collectionIssues, readCollection, returnReasonText, type DraftCollectionInput } from "./trip-draft-input";
+import {
+  COLLECT_KINDS,
+  DRAFT_LIMITS,
+  collectKindLabel,
+  collectionIssues,
+  readCollection,
+  returnReasonText,
+  type CollectKind,
+  type DraftCollectionInput,
+} from "./trip-draft-input";
 
 export type EditResult<T> = ({ ok: true } & T) | { ok: false; status: number; body: { error: string; code: string; [k: string]: unknown } };
 
@@ -702,4 +711,149 @@ export async function changeTripVehicle(
     tenantId,
   });
   return { ok: true, changed: true, regNo: vehicle.registration };
+}
+
+// ─── Change a collection's type (session 11) ─────────────────────────────
+
+export interface RetypeCollectionInput {
+  collectionId: string;
+  kind: CollectKind;
+  /** Given: the notes replace the stored ones (a special request needs some). Absent: kept. */
+  notes?: string | null;
+}
+
+/** The change as the trip card sends it: `{ collectionId, kind, notes? }`. */
+export function readRetypeCollection(
+  body: unknown
+): { ok: true; value: RetypeCollectionInput } | { ok: false; error: string } {
+  const b = (body ?? {}) as Record<string, unknown>;
+  const collectionId = typeof b.collectionId === "string" ? b.collectionId.trim() : "";
+  if (!collectionId) return { ok: false, error: "Say which collection to change." };
+  const kind = COLLECT_KINDS.find((k) => k.value === b.kind)?.value;
+  if (!kind) return { ok: false, error: "Choose what is being collected." };
+  if (b.notes === undefined) return { ok: true, value: { collectionId, kind } };
+  if (b.notes !== null && typeof b.notes !== "string") return { ok: false, error: "The notes must be text." };
+  const notes = typeof b.notes === "string" ? b.notes.trim() : "";
+  if (notes.length > DRAFT_LIMITS.notes) return { ok: false, error: "The notes are too long." };
+  return { ok: true, value: { collectionId, kind, notes: notes || null } };
+}
+
+/** The builder's kind, from what is stored. */
+const storedKind = (type: string, upliftSubtype: string | null): CollectKind =>
+  type === "CREDIT_RETURN" ? "CREDIT_RETURN" : ((upliftSubtype ?? "COMPANY_PARCEL") as CollectKind);
+
+/**
+ * The office says what a collection entered in Signex really is — Crates,
+ * not a Parcel — while it is still to do (user decision 2026-12-10). Only a
+ * custom one: a collection against an invoice is booked from that invoice's
+ * lines and is always a credit return, and an Excel collection's type is the
+ * sheet's. Its lines take the new type; a return reason belongs to a credit
+ * return only, so it goes when the collection stops being one. The driver
+ * is told, as for every office edit.
+ */
+export async function retypeTripCollection(
+  tenantId: string,
+  tripSheetId: string,
+  input: RetypeCollectionInput,
+  by: string
+): Promise<EditResult<{ changed: boolean; collectionNo: string }>> {
+  const db = scopedPrisma(tenantId);
+  const trip = await db.tripSheet.findFirst({
+    where: { id: tripSheetId },
+    select: { id: true, sourceFilename: true },
+  });
+  if (!trip) return TRIP_NOT_FOUND;
+  const typing = typingOf(input.kind);
+
+  let done: { changed: boolean; collectionNo: string; from: CollectKind; stopNumber: number | null; customerName: string };
+  try {
+    done = await db.$transaction(async (tx) => {
+      if (!(await lockTrip(tenantId, tx, trip.id))) throw new EditRefused(TRIP_NOT_FOUND);
+      const c = await tx.collection.findFirst({
+        where: { id: input.collectionId, tripSheetId: trip.id },
+        select: {
+          id: true,
+          collectionNo: true,
+          collectionSource: true,
+          status: true,
+          originalInvoiceNo: true,
+          invoiceId: true,
+          type: true,
+          upliftSubtype: true,
+          notes: true,
+          customerName: true,
+          stop: { select: { stopNumber: true, customerName: true } },
+        },
+      });
+      if (!c) {
+        throw new EditRefused(refuse(404, "COLLECTION_NOT_FOUND", "That collection is not on this run any more — it may have been removed."));
+      }
+      if (c.collectionSource !== "DATA") {
+        throw new EditRefused(
+          refuse(409, "SHEET_COLLECTION", `${c.collectionNo} was booked on the trip sheet; its type is the sheet's.`)
+        );
+      }
+      if (c.originalInvoiceNo || c.invoiceId) {
+        throw new EditRefused(
+          refuse(
+            409,
+            "AGAINST_INVOICE",
+            `${c.collectionNo} is booked against ${c.originalInvoiceNo ? `invoice ${c.originalInvoiceNo}` : "an invoice"}, so it is a credit return: its lines are the invoice's.`
+          )
+        );
+      }
+      if (c.status !== "PENDING") {
+        throw new EditRefused(
+          refuse(409, "COLLECTION_DONE", `The driver has already recorded ${c.collectionNo} — its type can no longer change.`)
+        );
+      }
+      const notes = input.notes !== undefined ? input.notes : c.notes;
+      if (input.kind === "SPECIAL_REQUEST" && !notes?.trim()) {
+        throw new EditRefused(refuse(400, "NEEDS_NOTES", "A special request needs notes saying what to collect."));
+      }
+
+      const from = storedKind(c.type, c.upliftSubtype);
+      const base = { collectionNo: c.collectionNo, from, stopNumber: c.stop?.stopNumber ?? null, customerName: c.stop?.customerName ?? c.customerName ?? "" };
+      if (from === input.kind && (notes ?? null) === (c.notes ?? null)) return { changed: false, ...base };
+
+      // Conditional on what was checked, so a driver confirming at this
+      // moment leaves it as they recorded it.
+      const res = await tx.collection.updateMany({
+        where: { id: c.id, tripSheetId: trip.id, status: "PENDING", collectionSource: "DATA", originalInvoiceNo: null, invoiceId: null },
+        data: { type: typing.type, upliftSubtype: typing.upliftSubtype, notes: notes ?? null },
+      });
+      if (res.count !== 1) throw new EditRefused(TRIP_CHANGED);
+      await tx.collectionLine.updateMany({
+        where: { collectionId: c.id },
+        data: { type: typing.type, ...(typing.type === "CREDIT_RETURN" ? {} : { reasonCode: null }) },
+      });
+
+      const where = base.stopNumber != null ? ` at stop ${base.stopNumber} (${base.customerName})` : "";
+      const what =
+        from === input.kind
+          ? `Collection ${c.collectionNo}${where}: notes changed`
+          : `Collection ${c.collectionNo}${where} is now ${collectKindLabel(input.kind)}, not ${collectKindLabel(from)}`;
+      await noteOfficeEdit(tenantId, tx, trip.id, what);
+      return { changed: true, ...base };
+    });
+  } catch (err) {
+    if (err instanceof EditRefused) return err.result;
+    throw err;
+  }
+
+  if (done.changed) {
+    await logAudit({
+      action: "TRIP_EDIT",
+      entity: "trip_sheet",
+      entityId: trip.id,
+      userName: by,
+      details:
+        done.from === input.kind
+          ? `Collection ${done.collectionNo} on ${trip.sourceFilename}: notes changed`
+          : `Collection ${done.collectionNo} on ${trip.sourceFilename}: ${collectKindLabel(done.from)} → ${collectKindLabel(input.kind)}`,
+      metadata: { edit: "collection_type", collectionNo: done.collectionNo, from: done.from, to: input.kind, notesChanged: input.notes !== undefined },
+      tenantId,
+    });
+  }
+  return { ok: true, changed: done.changed, collectionNo: done.collectionNo };
 }

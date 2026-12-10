@@ -12,6 +12,7 @@ import { FilterSearch } from "@/components/admin/FilterSearch";
 import { matchesTokens, tokenizeQuery } from "@/lib/search-match";
 import CollectionSheetPanel, { type SheetCollection } from "@/components/admin/CollectionSheetPanel";
 import RemoveCollectionButton from "@/components/admin/RemoveCollectionButton";
+import ChangeCollectionType from "@/components/admin/ChangeCollectionType";
 import LiveTripEdit from "@/components/admin/LiveTripEdit";
 import TripSheetOutputs from "@/components/admin/TripSheetOutputs";
 import type { OfficeEdit } from "@/lib/trip-edit-rules";
@@ -97,6 +98,7 @@ interface TripCollection {
   collectionNo: string;
   type: "CREDIT_RETURN" | "NON_CREDIT_UPLIFT";
   upliftSubtype?: string | null;
+  notes?: string | null;
   originalInvoiceNo?: string | null;
   /** Preview only: the credited invoice's PDF in the invoice folder, if found. */
   originalInvoiceFile?: string | null;
@@ -3744,6 +3746,10 @@ export default function TripSheetPage() {
                                     {c.exceptionReason && (
                                       <p className="mt-1 text-[color:var(--tone-amber-fg)]">{c.exceptionReason}</p>
                                     )}
+                                    {/* A builder collection's notes are the driver's instructions. */}
+                                    {c.collectionSource === "DATA" && c.notes && (
+                                      <p className="mt-1 text-ink-muted">{c.notes}</p>
+                                    )}
 
                                     {/* The paperwork, and the office's actions. */}
                                     <div className="mt-2 flex items-center gap-2 flex-wrap">
@@ -3751,6 +3757,30 @@ export default function TripSheetPage() {
                                           booked on the Excel sheet, attaching the
                                           office's sheet while it is still to do. */}
                                       <CollectionSheetPanel collection={c} onChanged={fetchTripSheets} />
+                                      {/* Entered in Signex: its own slip, built on demand —
+                                          what to collect while pending; once recorded the
+                                          filed copy (Signed receipt) is the one to open,
+                                          so the slip shows only if filing failed. */}
+                                      {c.collectionSource === "DATA" && (c.status === "PENDING" || !c.signedFilePath) && (
+                                        <a
+                                          href={`/api/collections/${c.id}/slip`}
+                                          target="_blank"
+                                          rel="noreferrer"
+                                          onClick={(e) => e.stopPropagation()}
+                                          className="act"
+                                          title={c.status === "PENDING" ? "What to collect — print it or send it to the driver" : "The signed slip, built from the record: it could not be filed"}
+                                        >
+                                          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                                            <polyline points="6 9 6 2 18 2 18 9" />
+                                            <path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2" />
+                                            <rect x="6" y="14" width="12" height="8" />
+                                          </svg>
+                                          Collection slip
+                                        </a>
+                                      )}
+                                      {c.collectionSource === "DATA" && c.status === "PENDING" && !c.originalInvoiceNo && (
+                                        <ChangeCollectionType tripId={trip.id} collection={c} onChanged={fetchTripSheets} />
+                                      )}
                                       {/* Only when there is one to open. By id, not
                                           filename: finds a document the office
                                           added after this sheet was imported. */}

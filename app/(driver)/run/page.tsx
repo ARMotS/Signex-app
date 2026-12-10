@@ -42,7 +42,13 @@ interface TripCollection {
   collectedQty?: number | null;
   exceptionReason?: string | null;
   sourceFilePath?: string | null;
+  /** DATA: entered in Signex — its items are listed here, no office sheet. */
+  collectionSource?: "PDF" | "DATA";
+  lines?: { lineNo: number; description: string; qtyListed: number; isExtra?: boolean }[];
 }
+
+/** How many of a builder collection's items the run sheet lists before "+ N more". */
+const ITEMS_SHOWN = 4;
 
 interface TripStop {
   id: string;
@@ -558,6 +564,29 @@ export default function RunPage() {
                                   </>
                                 )}
                               </p>
+                            )}
+                            {/* Entered in Signex: what to bring back, so the
+                                driver knows before the door. An Excel
+                                collection's items are on the office's sheet. */}
+                            {c.collectionSource === "DATA" && !isCollectionDone(c) && (() => {
+                              const items = (c.lines ?? []).filter((l) => !l.isExtra);
+                              if (items.length === 0) return null;
+                              return (
+                                <ul className="mt-1.5 space-y-0.5 rounded bg-ink-violet-dim/40 px-2 py-1.5">
+                                  {items.slice(0, ITEMS_SHOWN).map((l) => (
+                                    <li key={l.lineNo} className="flex items-baseline justify-between gap-2 text-[12px]">
+                                      <span className="text-ink-black truncate">{l.description}</span>
+                                      <span className="font-mono text-ink-muted shrink-0">×{l.qtyListed}</span>
+                                    </li>
+                                  ))}
+                                  {items.length > ITEMS_SHOWN && (
+                                    <li className="text-[11px] font-mono text-ink-muted">+ {items.length - ITEMS_SHOWN} more</li>
+                                  )}
+                                </ul>
+                              );
+                            })()}
+                            {c.collectionSource === "DATA" && c.notes && !isCollectionDone(c) && (
+                              <p className="text-[11px] text-ink-muted mt-1">{c.notes}</p>
                             )}
                             {isCollectionDone(c) && (
                               <p className="text-[10px] font-mono mt-0.5 text-ink-muted">

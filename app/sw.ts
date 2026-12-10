@@ -37,6 +37,12 @@ const serwist = new Serwist({
       matcher: ({ url }) => url.pathname.startsWith("/api/trip-sheet/export/"),
       handler: new NetworkOnly(),
     },
+    // A collection slip — never from a cache: it is the collection as it
+    // stands, and an old copy would send a driver for items since changed.
+    {
+      matcher: ({ url }) => /^\/api\/collections\/[^/]+\/slip$/.test(url.pathname),
+      handler: new NetworkOnly(),
+    },
     // The office's lists — network first with NO timeout. Slow is not offline:
     // with the 10s timeout below, a big invoice folder that took 11s to list
     // was answered from the cache instead — a copy up to a day old, shown as
@@ -115,14 +121,14 @@ const serwist = new Serwist({
     // to have deployed at all. v3: the signature screen lost its send-email
     // button when confirmations became automatic, and drivers kept seeing — and
     // pressing — the old one. v4: "Switch Driver" (a link to the retired /select)
-    // became Sign out.
+    // became Sign out. v5: the run sheet lists a builder collection's items and notes.
     {
       matcher: ({ url }) =>
         /^\/(dashboard|run|sign|drivers|contacts|invoices|settings|trip-sheet|backups|users)/.test(
           url.pathname
         ),
       handler: new StaleWhileRevalidate({
-        cacheName: "signex-pages-v4",
+        cacheName: "signex-pages-v5",
         plugins: [
           new ExpirationPlugin({
             maxEntries: 30,
@@ -153,7 +159,7 @@ const EXPECTED_RUNTIME_CACHES = new Set([
   "signex-api-cache",
   "signex-static-assets",
   "signex-entry-v3",
-  "signex-pages-v4",
+  "signex-pages-v5",
 ]);
 
 self.addEventListener("activate", (event) => {
