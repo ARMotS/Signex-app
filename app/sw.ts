@@ -31,6 +31,12 @@ const serwist = new Serwist({
       matcher: ({ url }) => /^\/(api\/public\/)?delivery\//.test(url.pathname),
       handler: new NetworkOnly(),
     },
+    // A printed or exported trip sheet — never from a cache: a copy up to a
+    // day old printed as the run the driver takes out is worse than no sheet.
+    {
+      matcher: ({ url }) => url.pathname.startsWith("/api/trip-sheet/export/"),
+      handler: new NetworkOnly(),
+    },
     // The office's lists — network first with NO timeout. Slow is not offline:
     // with the 10s timeout below, a big invoice folder that took 11s to list
     // was answered from the cache instead — a copy up to a day old, shown as

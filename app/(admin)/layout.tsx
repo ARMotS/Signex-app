@@ -303,7 +303,7 @@ export default function AdminLayout({
   return (
     <div className="flex min-h-dvh">
       {/* ─── Sidebar ─────────────────────────────────────────────────── */}
-      <aside className="hidden md:flex w-56 flex-col bg-sidebar-bg border-r border-white/5 shrink-0 fixed top-0 left-0 h-dvh z-40">
+      <aside className="hidden md:flex print:hidden w-56 flex-col bg-sidebar-bg border-r border-white/5 shrink-0 fixed top-0 left-0 h-dvh z-40">
         {/* Logo — deliberately NOT a link. Inside the app the way out is Log out,
             which ends the session; a logo leading to the public home page would
             leave a signed-in session behind it. */}
@@ -393,8 +393,8 @@ export default function AdminLayout({
       </aside>
 
       {/* ─── Mobile Header ───────────────────────────────────────────── */}
-      <div className="flex flex-1 flex-col min-w-0 md:ml-56">
-        <header className="md:hidden flex items-center justify-between px-4 py-3 bg-ink-card border-b border-ink-border">
+      <div className="flex flex-1 flex-col min-w-0 md:ml-56 print:ml-0">
+        <header className="md:hidden print:hidden flex items-center justify-between px-4 py-3 bg-ink-card border-b border-ink-border">
           {/* Not a link — see the sidebar logo. */}
           <div className="flex items-center gap-2">
             <LogoMark size={28} />
@@ -419,7 +419,7 @@ export default function AdminLayout({
         </header>
 
         {/* Mobile bottom nav */}
-        <div className="md:hidden fixed bottom-0 left-0 right-0 bg-ink-card border-t border-ink-border z-50 safe-bottom">
+        <div className="md:hidden print:hidden fixed bottom-0 left-0 right-0 bg-ink-card border-t border-ink-border z-50 safe-bottom">
           {/* Eight or nine destinations cannot share a phone's width without
               clipping their labels, so the bar scrolls sideways instead. */}
           <nav className="flex items-center gap-1 px-1 py-2 overflow-x-auto [scrollbar-width:none]">
@@ -450,14 +450,16 @@ export default function AdminLayout({
 
         {/* Whose data is on screen: a SUPER_ADMIN in another scope, a
             COMPANY_ADMIN in one of its branches */}
-        <ScopeBanner role={role} data={scopes} />
+        <div className="print:hidden">
+          <ScopeBanner role={role} data={scopes} />
+        </div>
 
         {/* ─── Content ─────────────────────────────────────────────────── */}
         {/* 16px gutter on a phone: 24px either side left too little room for
             the trip cards and invoice tables. */}
         {/* The page scrolls, not <main>: clip (not auto) so <main> is no scroll
             container and 'sticky' inside a page sticks to the window. */}
-        <main className="flex-1 p-4 sm:p-6 md:p-8 pb-24 md:pb-8 overflow-x-clip bg-ink-surface">
+        <main className="flex-1 p-4 sm:p-6 md:p-8 pb-24 md:pb-8 overflow-x-clip bg-ink-surface print:p-0 print:bg-white">
           <LiveSyncProvider onAuthProblem={checkSession} onBadges={setBadges}>
             {needsBranch ? <ChooseBranch data={scopes} /> : children}
           </LiveSyncProvider>

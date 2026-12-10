@@ -428,3 +428,18 @@ body {
 .safe-top {
   padding-top: max(16px, env(safe-area-inset-top));
 }
+
+/* Printing (the trip sheet print page, session 10): A4 with a plain margin,
+   and colours kept as shown rather than dropped by the browser. */
+@media print {
+  @page {
+    size: A4;
+    margin: 12mm;
+  }
+  html,
+  body {
+    background: #fff;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+}

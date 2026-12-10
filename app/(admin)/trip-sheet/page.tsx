@@ -13,6 +13,7 @@ import { matchesTokens, tokenizeQuery } from "@/lib/search-match";
 import CollectionSheetPanel, { type SheetCollection } from "@/components/admin/CollectionSheetPanel";
 import RemoveCollectionButton from "@/components/admin/RemoveCollectionButton";
 import LiveTripEdit from "@/components/admin/LiveTripEdit";
+import TripSheetOutputs from "@/components/admin/TripSheetOutputs";
 import type { OfficeEdit } from "@/lib/trip-edit-rules";
 import { DocChip, StatusBadge, TripSourceBadge, collectionKind, collectionTone, invoiceTone } from "@/components/ui/Chips";
 import { officeSheetDiscarded } from "@/lib/collection-confirm";
@@ -4201,6 +4202,11 @@ export default function TripSheetPage() {
 
                         {isExpanded && (
                           <div className="border-t border-ink-border divide-y divide-ink-border animate-fade-in">
+                            {/* The sheet as it was when the run closed, on demand (session 10). */}
+                            <div className="px-3 sm:px-4 py-2.5 bg-ink-surface/30 flex items-center gap-2 flex-wrap">
+                              <span className="text-[11px] font-mono text-ink-muted uppercase tracking-wide mr-1">Trip sheet</span>
+                              <TripSheetOutputs id={sheet.id} completed />
+                            </div>
                             <div className="grid grid-cols-[2rem_minmax(0,1fr)_auto] sm:grid-cols-[2rem_1fr_1fr_auto] gap-2 px-3 sm:px-4 py-2 text-[11px] font-mono text-ink-muted uppercase tracking-wide bg-ink-surface/50">
                               <div>#</div>
                               <div>Document<span className="sm:hidden"> · Customer</span></div>
