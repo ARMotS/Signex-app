@@ -14,8 +14,8 @@
  *
  * Everything about the office's sheet lives here and in the driver's sheet
  * view, so dropping sheets later (collections only through the trip builder)
- * is deleting this file and its callers. Builder (DATA) collections keep their
- * own receipt, buildSignedCollectionPdf in lib/collections.ts.
+ * is deleting this file and its callers. Builder (DATA) collections have their
+ * own document, the Signex collection slip (lib/collection-slip.ts).
  */
 
 import { PDFDocument, rgb, StandardFonts, type PDFPage } from "pdf-lib";

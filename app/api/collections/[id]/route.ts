@@ -1,7 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import type { CollectionStatus, CollectionType, UpliftSubtype } from "@prisma/client";
 import {
-  buildSignedCollectionPdf,
   readCollectionDocument,
   resolveCollectionSource,
   saveSignedCollection,
@@ -9,10 +8,9 @@ import {
   validateCollectionOutcome,
   validateCollectionType,
   isTerminalStatus,
-  type ReceiptLine,
 } from "@/lib/collections";
+import { buildCollectionSlipPdf, readCollectionSlip, signatureBytesOf } from "@/lib/collection-slip";
 import {
-  DIFF_REASON_LABEL,
   resolveConfirmation,
   type Confirmation,
   type ConfirmInput,
@@ -220,11 +218,18 @@ export const PUT = withAuth(async (
   const collectedAt = new Date();
 
   // 1. The record first, lines and all, in one transaction. Everything below
-  //    can fail without costing a signature.
+  //    can fail without costing a signature. Conditional on the trip it was
+  //    loaded on (and, for a driver, on it still being PENDING), as the Excel
+  //    path is: the office removing it meanwhile, or a second submit, is a
+  //    clean 409 rather than a server error or a second filing.
   const lineType = listedLines[0]?.type ?? "CREDIT_RETURN";
-  const updated = await ctx.db.$transaction(async (tx) => {
-    const row = await tx.collection.update({
-      where: { id },
+  const recorded = await ctx.db.$transaction(async (tx) => {
+    const res = await tx.collection.updateMany({
+      where: {
+        id,
+        tripSheetId: collection.tripSheetId,
+        ...(ctx.role === "DRIVER" ? { status: "PENDING" as const } : {}),
+      },
       data: {
         status,
         exceptionReason,
@@ -237,6 +242,7 @@ export const PUT = withAuth(async (
         failReason: confirmation?.failReason ?? null,
       },
     });
+    if (res.count === 0) return res;
     if (confirmation) {
       for (const u of confirmation.lineUpdates) {
         await tx.collectionLine.updateMany({
@@ -260,99 +266,40 @@ export const PUT = withAuth(async (
           })),
         });
       }
+    } else {
+      // The direct path gives a box count, not line counts. Counts an earlier
+      // line-by-line record left would otherwise print beside it on the slip.
+      await tx.collectionLine.updateMany({
+        where: { collectionId: id, isExtra: false },
+        data: { qtyCollected: null, diffReason: null, diffNote: null },
+      });
+      await tx.collectionLine.deleteMany({ where: { collectionId: id, isExtra: true } });
     }
-    return row;
+    return res;
   });
+  if (recorded.count === 0) {
+    return NextResponse.json(
+      { error: "This collection has already been completed, or is no longer on this run." },
+      { status: 409 }
+    );
+  }
 
-  // For the receipt only: the load above is also what a driver is sent, and it
-  // has no need of this. On the sheet path, one read.
-  const sheetReasons = new Map(
-    confirmation
-      ? (
-          await ctx.db.collectionLine.findMany({
-            where: { collectionId: id, isExtra: false },
-            select: { lineNo: true, reasonCode: true },
-          })
-        ).map((l) => [l.lineNo, l.reasonCode] as const)
-      : []
-  );
-  // The receipt's item table, straight from what was just recorded.
-  const receiptLines: ReceiptLine[] | undefined = confirmation
-    ? [
-        ...listedLines.map((l) => {
-          const u = confirmation!.lineUpdates.find((x) => x.lineNo === l.lineNo)!;
-          return {
-            itemCode: l.itemCode,
-            description: l.description,
-            qtyListed: l.qtyListed,
-            qtyCollected: u.qtyCollected,
-            diffReason: u.diffReason ? DIFF_REASON_LABEL[u.diffReason] : null,
-            diffNote: u.diffNote,
-            isExtra: false,
-            reasonCode: sheetReasons.get(l.lineNo) ?? null,
-          };
-        }),
-        ...confirmation.extras.map((e) => ({
-          itemCode: null,
-          description: e.description,
-          qtyListed: 0,
-          qtyCollected: e.qty,
-          diffReason: null,
-          diffNote: null,
-          isExtra: true,
-        })),
-      ]
-    : undefined;
-
-  // 2. The document. A NOT_AVAILABLE or REFUSED collection still produces one —
-  //    "we went and it was not there" is a result accounts needs on paper too.
+  // 2. The signed Signex collection slip (lib/collection-slip.ts), built from
+  //    what was just recorded — the same document the slip route builds on
+  //    demand. A NOT_AVAILABLE or REFUSED collection still files one: "we went
+  //    and it was not there" is a result accounts needs on paper too. A
+  //    builder collection has no office sheet, so nothing is appended to it.
   let signedFilePath: string | null = null;
   let documentError: string | null = null;
 
   try {
-    // Re-checked rather than trusted from import: the office may have added
-    // the document since, and the receipt belongs on it when it exists.
-    const sourceName = await resolveCollectionSource(ctx.tenantId, collection);
+    const slip = await readCollectionSlip(ctx.tenantId, id);
+    if (!slip.ok) throw new Error(`Could not read collection ${id} for its slip (${slip.reason})`);
 
-    const outputName = signedCollectionFilename(
-      sourceName,
-      collection.collectionNo,
-      status
-    );
-    if (!outputName) throw new Error("Could not derive a filename for the receipt");
+    const outputName = signedCollectionFilename(null, collection.collectionNo, status);
+    if (!outputName) throw new Error("Could not derive a filename for the slip");
 
-    const sourcePdf = sourceName
-      ? await readCollectionDocument(ctx.tenantId, sourceName)
-      : null;
-
-    const signatureBytes = signatureImage
-      ? Uint8Array.from(
-          Buffer.from(signatureImage.replace(/^data:image\/png;base64,/, ""), "base64")
-        )
-      : null;
-
-    const pdf = await buildSignedCollectionPdf(
-      sourcePdf,
-      {
-        collectionNo: collection.collectionNo,
-        type: collection.type,
-        upliftSubtype: collection.upliftSubtype,
-        originalInvoiceNo: collection.originalInvoiceNo,
-        status,
-        expectedQty: collection.expectedQty,
-        collectedQty,
-        exceptionReason,
-        notes: collection.notes,
-        customerName: collection.stop?.customerName ?? collection.customerName ?? "Unknown",
-        signedByName: signedByName?.trim() || null,
-        driverName: driver?.name ?? null,
-        collectedAt,
-        lines: receiptLines,
-        declaration: await readCollectionDeclaration(ctx.tenantId),
-      },
-      signatureBytes
-    );
-
+    const pdf = await buildCollectionSlipPdf(slip.data, signatureBytesOf(signatureImage));
     const saved = await saveSignedCollection(ctx.tenantId, outputName, pdf);
 
     // The FILENAME, not saved.filePath: it is the key both the OneDrive reader
@@ -365,15 +312,13 @@ export const PUT = withAuth(async (
       data: {
         signedFilePath: outputName,
         signedFileId: saved.fileId ?? null,
-        // Whether the office's original pages are inside this PDF. Only then
-        // may the original be cleared out of Pending/ when the trip completes.
-        signedIncludesSource: sourcePdf !== null,
+        signedIncludesSource: false,
       },
     });
   } catch (err) {
-    console.error(`Failed to write the signed document for collection ${id}:`, err);
+    console.error(`Failed to write the signed slip for collection ${id}:`, err);
     documentError =
-      "The collection is recorded, but its document could not be written to the collections folder.";
+      "The collection is recorded, but its signed slip could not be written to the collections folder.";
   }
 
   await logAudit({
@@ -400,7 +345,7 @@ export const PUT = withAuth(async (
 
   return NextResponse.json({
     success: true,
-    status: updated.status,
+    status,
     signedFilePath,
     // Surfaced rather than swallowed: the driver has finished, but the office
     // has a document to produce by hand.

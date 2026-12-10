@@ -841,8 +841,8 @@ async function detectAlreadySignedInvoices(
  * invoice for it to be missing. The rule is about DELIVERIES — a stop that
  * claims to deliver an invoice must have that invoice's PDF, because the
  * signature is embedded on it. Nothing is being delivered at a collection-only
- * stop, and its own paperwork is produced at signing time by
- * buildSignedCollectionPdf. This is not an override: the exemption keys on the
+ * stop, and its own paperwork is produced at signing time (the Collection
+ * Receipt, or a builder collection's signed slip). This is not an override: the exemption keys on the
  * stop having no invoice number at all, and a row with a blank invoice cell and
  * no collection number never became a stop in the first place.
  */

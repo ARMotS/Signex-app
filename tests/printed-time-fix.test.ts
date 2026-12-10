@@ -9,7 +9,7 @@ import { describe, it, expect } from "vitest";
 import { PDFDocument, StandardFonts } from "pdf-lib";
 import { correctPrintedTimes, formatUtcStamp, signedInstantOf } from "@/lib/printed-time-fix";
 import { extractPageItems } from "@/lib/invoice-header";
-import { buildSignedCollectionPdf } from "@/lib/collections";
+import { buildCollectionSlipPdf } from "@/lib/collection-slip";
 
 /** 09:35 SAST on 19 Nov 2026 — printed by the old code as 07:35. */
 const SIGNED = new Date("2026-11-19T07:35:12.345Z");
@@ -111,23 +111,20 @@ describe("correctPrintedTimes", () => {
   });
 
   it("finds today's receipts already right", async () => {
-    const receipt = await buildSignedCollectionPdf(null, {
-      collectionNo: "1797",
+    const receipt = await buildCollectionSlipPdf({
+      brand: { name: "Example Branch" },
+      collectionNo: "SX-P5-261119-01-C1",
       type: "CREDIT_RETURN",
-      upliftSubtype: null,
-      originalInvoiceNo: "644690",
       status: "NOT_AVAILABLE",
-      expectedQty: 2,
-      collectedQty: null,
-      exceptionReason: "Shop closed",
-      notes: null,
-      customerName: "Example Customer",
-      signedByName: null,
+      deployedAt: SIGNED,
+      customer: { name: "Example Customer" },
+      againstInvoiceNo: "644690",
+      items: [],
+      boxes: 2,
+      outcomeReason: "Shop closed",
       driverName: "Driver One",
       collectedAt: SIGNED,
-      lines: [],
-      declaration: "",
-    } as Parameters<typeof buildSignedCollectionPdf>[1]);
+    });
     const r = await correctPrintedTimes(receipt, [SIGNED]);
     expect(r.pdf).toBeNull();
     expect(r.alreadyRight).toBeGreaterThanOrEqual(1);

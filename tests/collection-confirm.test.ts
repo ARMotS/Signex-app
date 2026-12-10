@@ -12,8 +12,6 @@ import {
   type ListedLine,
 } from "@/lib/collection-confirm";
 import { collectionLifecycle, collectionReasonLines, collectionReasonText, misreadSheetLine, type ReasonLineInput } from "@/lib/collection-confirm";
-import { buildSignedCollectionPdf } from "@/lib/collections";
-import { extractPageItems } from "@/lib/invoice-header";
 
 const SHEET: ListedLine[] = [
   { lineNo: 1, description: "0.75MM 7COR CABLE P/30MR", qtyListed: 1 },
@@ -121,124 +119,6 @@ describe("the declaration", () => {
       DEFAULT_COLLECTION_DECLARATION.replace("{companyName}", "Electro City")
     );
     expect(collectionDeclaration("Received by {companyName}.", "Electro City")).toBe("Received by Electro City.");
-  });
-});
-
-describe("the signed receipt", () => {
-  const text = async (pdf: Buffer) =>
-    (await extractPageItems(pdf)).map((page) => page.map((i) => i.str).join(" ").replace(/\s+/g, " "));
-
-  it("lists the sheet against what came back, spells out the variance, and carries the declaration", async () => {
-    const pdf = await buildSignedCollectionPdf(null, {
-      collectionNo: "001797",
-      type: "CREDIT_RETURN",
-      status: "PARTIAL",
-      customerName: "VISA AUTO ELECTRICAL",
-      collectedAt: new Date("2026-10-18T09:00:00Z"),
-      signedByName: "J Smith",
-      declaration: collectionDeclaration("", "Electro City"),
-      lines: [
-        { itemCode: "REG", description: "12V HYBRID REG (MONARK)", qtyListed: 1, qtyCollected: 1, diffReason: null, diffNote: null, isExtra: false },
-        { itemCode: "RELAY", description: "12V 5PIN 30A BOSCH RELAY", qtyListed: 2, qtyCollected: 1, diffReason: "Damaged", diffNote: null, isExtra: false },
-        { itemCode: null, description: "Plastic crate", qtyListed: 0, qtyCollected: 2, diffReason: null, diffNote: null, isExtra: true },
-      ],
-    });
-    const [page] = await text(pdf);
-    expect(page).toContain("Listed 2 · Collected 1 · Damaged");
-    expect(page).toContain("Extra — not on the sheet · Collected 2");
-    expect(page).toContain("4 item(s) collected of 3 listed");
-    expect(page).toContain("approval by Electro City");
-  });
-
-  it("gives the office's typed reason its own column, kept clear of the quantities", async () => {
-    const line = { itemCode: "REG 24", description: "12V HYBRID REG (MONARK)", qtyListed: 2, qtyCollected: 2, diffReason: null, diffNote: null, isExtra: false };
-    const pdf = await buildSignedCollectionPdf(null, {
-      collectionNo: "900328",
-      type: "CREDIT_RETURN",
-      status: "COLLECTED",
-      customerName: "A CUSTOMER",
-      collectedAt: new Date("2026-11-05T10:39:00Z"),
-      lines: [
-        { ...line, reasonCode: "ORDERED ON THE WRONG ACCOUNT AND THE CUSTOMER ASKED FOR IT TO BE COLLECTED" },
-        { ...line, reasonCode: null },
-      ],
-    });
-    const [items] = await extractPageItems(pdf);
-    const at = (s: string) => items.find((i) => i.str === s)!;
-    const listed = at("LISTED").x;
-    const reasonX = at("REASON").x;
-    expect(reasonX).toBeLessThan(listed);
-    const reasonRuns = items.filter((i) => i.x === reasonX && i.str.trim() && i.str !== "REASON");
-    // Wrapped, not run into the quantities.
-    expect(reasonRuns.length).toBeGreaterThan(1);
-    expect(reasonRuns.map((i) => i.str.trim()).join(" ")).toContain("ORDERED ON THE WRONG");
-    for (const run of reasonRuns) expect(run.x + run.width).toBeLessThan(listed);
-    expect((await text(pdf))[0]).toContain("12V HYBRID REG");
-  });
-
-  it("has no Reason column when no line has one", async () => {
-    const pdf = await buildSignedCollectionPdf(null, {
-      collectionNo: "900329",
-      type: "CREDIT_RETURN",
-      status: "COLLECTED",
-      customerName: "A CUSTOMER",
-      collectedAt: new Date("2026-11-05T10:39:00Z"),
-      lines: [{ itemCode: "REG", description: "12V REG", qtyListed: 1, qtyCollected: 1, diffReason: null, diffNote: null, isExtra: false }],
-    });
-    expect((await extractPageItems(pdf))[0].some((i) => i.str === "REASON")).toBe(false);
-  });
-
-  it("carries a long sheet onto further pages instead of off the bottom", async () => {
-    const lines = Array.from({ length: 45 }, (_, i) => ({
-      itemCode: `IT${i}`,
-      description: `ITEM NUMBER ${i}`,
-      qtyListed: 1,
-      qtyCollected: 1,
-      diffReason: null,
-      diffNote: null,
-      isExtra: false,
-    }));
-    const pdf = await buildSignedCollectionPdf(null, {
-      collectionNo: "1",
-      type: "CREDIT_RETURN",
-      status: "COLLECTED",
-      customerName: "X",
-      collectedAt: new Date(),
-      lines,
-    });
-    const pages = await text(pdf);
-    expect(pages.length).toBeGreaterThan(1);
-    expect(pages.join(" ")).toContain("ITEM NUMBER 44");
-  });
-
-  it("still files when a driver types something the font cannot draw", async () => {
-    const pdf = await buildSignedCollectionPdf(null, {
-      collectionNo: "1",
-      type: "CREDIT_RETURN",
-      status: "PARTIAL",
-      customerName: "X",
-      collectedAt: new Date(),
-      signedByName: "Thandi 👍",
-      exceptionReason: "Crate 📦 cracked",
-      lines: [
-        { itemCode: "REG", description: "REG", qtyListed: 2, qtyCollected: 1, diffReason: "Damaged", diffNote: "lid 🔧 broken", isExtra: false },
-      ],
-    });
-    const [page] = await text(pdf);
-    expect(page).toContain("Damaged — lid broken");
-    expect(page).toContain("Signed by Thandi");
-  });
-
-  it("prints no declaration where nothing changed hands", async () => {
-    const pdf = await buildSignedCollectionPdf(null, {
-      collectionNo: "1",
-      type: "CREDIT_RETURN",
-      status: "REFUSED",
-      customerName: "X",
-      collectedAt: new Date(),
-      declaration: "DECLARATION TEXT",
-    });
-    expect((await text(pdf))[0]).not.toContain("DECLARATION TEXT");
   });
 });
 

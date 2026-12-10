@@ -416,7 +416,26 @@ export default function CollectPage() {
 
         {/* Source document — collapsed by default. A driver wants the outcome
             buttons first; the paperwork is there to check against, not to read. */}
-        {collection?.sourceFilePath ? (
+        {collection?.collectionSource === "DATA" ? (
+          // Entered in Signex: its own slip, built now from what the office
+          // booked — the same page the customer's signed copy is.
+          <div className="border-b border-ink-border">
+            <button
+              onClick={() => setShowDocument((v) => !v)}
+              className="w-full px-4 py-2.5 flex items-center justify-between text-xs font-mono text-ink-muted hover:text-ink-black transition-colors"
+            >
+              <span>{showDocument ? "Hide" : "View"} collection slip</span>
+              <span>{showDocument ? "▲" : "▼"}</span>
+            </button>
+            {showDocument && (
+              <PdfViewer
+                src={`/api/collections/${collection.id}/slip`}
+                title={`Collection slip ${collection.collectionNo}`}
+                className="h-[45vh]"
+              />
+            )}
+          </div>
+        ) : collection?.sourceFilePath ? (
           <div className="border-b border-ink-border">
             <button
               onClick={() => setShowDocument((v) => !v)}
@@ -455,7 +474,7 @@ export default function CollectPage() {
               <p className={`font-mono text-base font-medium ${mode === "AS_LISTED" ? "text-ink-green" : "text-ink-black"}`}>
                 Collected as listed
               </p>
-              <p className="text-[11px] text-ink-muted mt-0.5">Everything on the sheet came back</p>
+              <p className="text-[11px] text-ink-muted mt-0.5">Everything listed came back</p>
             </button>
             <div className="grid grid-cols-2 gap-2">
               {(["NOT_AS_LISTED", "FAILED"] as const).map((m) => (
@@ -556,7 +575,7 @@ export default function CollectPage() {
                         setExtras((xs) => xs.map((x, j) => (j === i ? { ...x, description: e.target.value } : x)))
                       }
                       maxLength={120}
-                      placeholder="Item not on the sheet"
+                      placeholder="Item not on the list"
                       className="flex-1 min-w-0 px-2.5 py-2 bg-white border border-ink-border rounded font-mono text-xs focus:border-ink-green outline-none"
                     />
                     <input
@@ -581,7 +600,7 @@ export default function CollectPage() {
                   onClick={() => setExtras((xs) => [...xs, { description: "", qty: "1" }])}
                   className="text-xs font-mono text-ink-blue hover:underline"
                 >
-                  + Item handed over that is not on the sheet
+                  + Item handed over that is not on the list
                 </button>
 
                 {confirmation && !confirmation.ok && (
