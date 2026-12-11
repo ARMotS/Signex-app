@@ -5,6 +5,10 @@
  * it, and the fix beside each problem — upload the missing PDF, take an
  * invoice off the sheet, link or create the customer's contact. The courier's
  * details, the invoices, the original Excel and the history follow.
+ *
+ * A manual dispatch (source MANUAL, lib/courier-dispatch.ts) is the same
+ * sheet with no original file; arriving from New courier dispatch
+ * (?sign=1) opens Collect & Sign at once.
  */
 
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -13,6 +17,7 @@ import { useParams, useRouter } from "next/navigation";
 import CourierStatusBadge, { formatSheetDate, type CourierStatus } from "@/components/admin/courier/CourierStatusBadge";
 import CollectAndSign from "@/components/admin/courier/CollectAndSign";
 import { BackIcon } from "@/components/ui/ActIcons";
+import { TripSourceBadge } from "@/components/ui/Chips";
 
 interface Issue {
   code: string;
@@ -26,6 +31,8 @@ interface Sheet {
   courierSheetNo: string;
   sheetDate: string;
   courierCompany: string | null;
+  /** Absent from a server on the previous deploy. */
+  source?: "EXCEL" | "MANUAL";
   customerName: string;
   customerEmail: string | null;
   parcels: number | null;
@@ -117,6 +124,8 @@ export default function CourierSheetPage() {
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [signer, setSigner] = useState({ dispatcherName: "", dispatchCompany: "" });
   const [collecting, setCollecting] = useState(false);
+  // Arrived from New courier dispatch: Collect & Sign opens once, by itself.
+  const signOnArrival = useRef(true);
 
   const load = useCallback(
     () =>
@@ -140,6 +149,16 @@ export default function CourierSheetPage() {
   useEffect(() => {
     void load();
   }, [load]);
+
+  useEffect(() => {
+    if (!sheet || !signOnArrival.current) return;
+    signOnArrival.current = false;
+    const url = new URL(window.location.href);
+    if (url.searchParams.get("sign") !== "1") return;
+    url.searchParams.delete("sign");
+    window.history.replaceState(window.history.state, "", url.toString());
+    if (sheet.status === "AWAITING_COLLECTION") setCollecting(true);
+  }, [sheet]);
 
   /** Run an action on the sheet; the answer is the sheet as it now stands. */
   const act = async (label: string, body: Record<string, unknown>, done?: string) => {
@@ -236,6 +255,7 @@ export default function CourierSheetPage() {
   }
 
   const open = OPEN.includes(sheet.status);
+  const manual = sheet.source === "MANUAL";
   const completed = sheet.status === "COLLECTED" || sheet.status === "DELIVERED";
   const blocks = sheet.issues.filter((i) => i.level === "block");
   const warnings = sheet.issues.filter((i) => i.level === "warning");
@@ -256,7 +276,10 @@ export default function CourierSheetPage() {
       <div className="flex flex-wrap items-start gap-3">
         <div className="flex-1 min-w-[16rem]">
           <div className="flex flex-wrap items-center gap-2">
-            <h1 className="font-mono text-lg font-medium text-ink-black">Courier trip sheet {sheet.courierSheetNo}</h1>
+            <h1 className="font-mono text-lg font-medium text-ink-black">
+              {manual ? "Courier dispatch" : "Courier trip sheet"} {sheet.courierSheetNo}
+            </h1>
+            {manual && <TripSourceBadge source="MANUAL" />}
             <CourierStatusBadge status={sheet.status} />
           </div>
           <p className="text-sm text-ink-muted mt-1">
@@ -499,7 +522,21 @@ export default function CourierSheetPage() {
       </section>
 
       <div className="grid gap-5 lg:grid-cols-2">
-        {/* The original */}
+        {/* The original — a manual dispatch has none */}
+        {manual ? (
+          <section className="bg-ink-card border border-ink-border rounded overflow-hidden">
+            <h2 className="px-5 py-3 border-b border-ink-border font-mono text-sm font-medium text-ink-black uppercase tracking-wide">
+              Built in Signex
+            </h2>
+            <div className="px-5 py-4 space-y-2 text-sm">
+              <p className="text-ink-black">
+                Manual courier dispatch, created {fmtTime(sheet.createdAt)}
+                {sheet.importedByName ? ` by ${sheet.importedByName}` : ""}.
+              </p>
+              <p className="text-xs text-ink-muted">No Trip application sheet — the invoices were picked from the invoice folder.</p>
+            </div>
+          </section>
+        ) : (
         <section className="bg-ink-card border border-ink-border rounded overflow-hidden">
           <h2 className="px-5 py-3 border-b border-ink-border font-mono text-sm font-medium text-ink-black uppercase tracking-wide">
             Original sheet
@@ -529,6 +566,7 @@ export default function CourierSheetPage() {
             </div>
           </div>
         </section>
+        )}
 
         {/* History */}
         <section className="bg-ink-card border border-ink-border rounded overflow-hidden">
@@ -567,10 +605,13 @@ export default function CourierSheetPage() {
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 animate-fade-in" onClick={() => busy === null && setConfirmDelete(false)}>
           <div className="bg-white rounded-lg shadow-xl max-w-md w-full mx-4 overflow-hidden" onClick={(e) => e.stopPropagation()}>
             <div className="px-6 py-5">
-              <h3 className="font-mono text-sm font-medium text-ink-black">Delete courier trip sheet {sheet.courierSheetNo}?</h3>
+              <h3 className="font-mono text-sm font-medium text-ink-black">
+                Delete {manual ? "courier dispatch" : "courier trip sheet"} {sheet.courierSheetNo}?
+              </h3>
               <p className="text-sm text-ink-muted mt-2">
-                For a sheet imported by mistake. Its invoices are free to go on another sheet; the original Excel stays in
-                its folder.
+                {manual
+                  ? "For a dispatch created by mistake, or one the courier did not collect. Its invoices are free again."
+                  : "For a sheet imported by mistake. Its invoices are free to go on another sheet; the original Excel stays in its folder."}
               </p>
             </div>
             <div className="flex justify-end gap-2 px-6 py-4 border-t border-ink-border bg-ink-surface/50">

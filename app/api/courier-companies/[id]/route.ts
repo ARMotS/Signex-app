@@ -41,14 +41,15 @@ export const PUT = withAuth(async (request: NextRequest, { params }: Ctx) => {
   return NextResponse.json({ courierCompany: result.courierCompany });
 });
 
-/** DELETE /api/courier-companies/[id] */
+/**
+ * DELETE /api/courier-companies/[id]
+ * Dispatches that name the company keep its name; the panel warns first.
+ */
 export const DELETE = withAuth(async (_request: NextRequest, { params }: Ctx) => {
   const ctx = await getScope();
   requireOffice(ctx);
 
   const result = await deleteCourierCompany(ctx.tenantId, (await params).id);
-  if (!result.success) {
-    return NextResponse.json({ error: result.error, code: result.code }, { status: 404 });
-  }
-  return NextResponse.json({ success: true });
+  if (!result.success) return NextResponse.json({ error: result.error, code: result.code }, { status: 404 });
+  return NextResponse.json({ success: true, detachedDispatches: result.detachedDispatches });
 });

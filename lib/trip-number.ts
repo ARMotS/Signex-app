@@ -8,7 +8,7 @@
 import { Prisma } from "@prisma/client";
 import { scopedPrisma } from "./db-scoped";
 import { saDayKey } from "./sa-time";
-import { formatManualTripNumber, readBranchCode } from "./trip-number-format";
+import { COURIER_DISPATCH_PREFIX, MANUAL_TRIP_PREFIX, formatManualTripNumber, readBranchCode } from "./trip-number-format";
 
 /**
  * This scope's branch code (Settings → Trip Numbers), or "" for none.
@@ -36,7 +36,11 @@ const isUniqueViolation = (err: unknown) =>
  * is never issued again after its trip is completed (and deleted). A number
  * issued and then not used (a draft thrown away) is simply skipped.
  */
-export async function issueManualTripNumber(tenantId: string, at: Date = new Date()): Promise<string> {
+export async function issueManualTripNumber(
+  tenantId: string,
+  at: Date = new Date(),
+  prefix: string = MANUAL_TRIP_PREFIX
+): Promise<string> {
   const db = scopedPrisma(tenantId);
   const day = saDayKey(at);
   const code = await readBranchCodeSetting(tenantId);
@@ -59,5 +63,14 @@ export async function issueManualTripNumber(tenantId: string, at: Date = new Dat
     counter = await bump();
   }
 
-  return formatManualTripNumber(code, day, counter.value);
+  return formatManualTripNumber(code, day, counter.value, prefix);
+}
+
+/**
+ * A manual courier dispatch's number, SGX-{CODE}-{YYMMDD}-{NN}: the trips'
+ * counter, so the two never collide. Never readable as a Trip program courier
+ * number — those come from a filename (cts-200189-p5) and are digits only.
+ */
+export function issueCourierDispatchNumber(tenantId: string, at: Date = new Date()): Promise<string> {
+  return issueManualTripNumber(tenantId, at, COURIER_DISPATCH_PREFIX);
 }

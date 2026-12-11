@@ -21,6 +21,8 @@ interface CourierCompany {
   accountNumber: string | null;
   notes: string | null;
   isActive: boolean;
+  /** Courier dispatches that name it (absent from a server on the previous bundle). */
+  dispatchCount?: number;
 }
 
 interface Draft {
@@ -243,7 +245,12 @@ export default function CourierCompaniesPanel() {
         if (data.code === "NOT_FOUND") fetchCompanies();
         return;
       }
-      setNotice(`${deleting.name} deleted.`);
+      const kept = typeof data.detachedDispatches === "number" ? data.detachedDispatches : 0;
+      setNotice(
+        kept > 0
+          ? `${deleting.name} deleted. ${kept} courier dispatch${kept === 1 ? "" : "es"} still show${kept === 1 ? "s" : ""} its name.`
+          : `${deleting.name} deleted.`
+      );
       setDeleting(null);
       fetchCompanies();
     } catch {
@@ -477,6 +484,13 @@ export default function CourierCompaniesPanel() {
           onCancel={() => setDeleting(null)}
           onConfirm={confirmDelete}
         >
+          {(deleting.dispatchCount ?? 0) > 0 && (
+            <p className="px-3 py-2 mb-3 bg-ink-amber-dim rounded border border-ink-amber/30 text-ink-black">
+              {deleting.name} is named on {deleting.dispatchCount} courier dispatch
+              {deleting.dispatchCount === 1 ? "" : "es"}. They keep its name, but it can no longer be chosen for a
+              new one. Deactivate it instead if you may use it again.
+            </p>
+          )}
           <p>It is removed from your courier companies. This cannot be undone.</p>
         </ConfirmDialog>
       )}

@@ -4,12 +4,14 @@
  * Kept apart from Contact on purpose: every customer email finds its
  * recipient by matching Contact.companyName, and a courier company must never
  * be that match. Signex never emails a courier company; the address here is
- * for the office to read. Manual courier dispatch (a later session) picks
- * from this list.
+ * for the office to read. A manual courier dispatch (lib/courier-dispatch.ts)
+ * picks from this list. Deleting one a dispatch names detaches it: the
+ * dispatch keeps the company's name as text (CourierTripSheet.courierCompany).
  */
 import { Prisma } from "@prisma/client";
 import { scopedPrisma } from "./db-scoped";
 import { logAudit } from "./audit";
+import { isForeignKeyBlock } from "./db-errors";
 import type { CourierCompanyInput } from "./courier-company-input";
 
 export interface CourierCompanyRow {
@@ -22,6 +24,8 @@ export interface CourierCompanyRow {
   notes: string | null;
   isActive: boolean;
   createdAt: string;
+  /** Courier dispatches that name it — the Contacts panel warns before a delete. */
+  dispatchCount: number;
 }
 
 export type CourierCompanyResult =
@@ -29,7 +33,7 @@ export type CourierCompanyResult =
   | { success: false; code: "NOT_FOUND" | "DUPLICATE"; error: string };
 
 export type CourierCompanyDeleteResult =
-  | { success: true }
+  | { success: true; detachedDispatches: number }
   | { success: false; code: "NOT_FOUND"; error: string };
 
 const SELECT = {
@@ -42,11 +46,16 @@ const SELECT = {
   notes: true,
   isActive: true,
   createdAt: true,
+  _count: { select: { courierTripSheets: true } },
 } as const;
 
 type Record_ = Prisma.CourierCompanyGetPayload<{ select: typeof SELECT }>;
 
-const toRow = (c: Record_): CourierCompanyRow => ({ ...c, createdAt: c.createdAt.toISOString() });
+const toRow = ({ _count, ...c }: Record_): CourierCompanyRow => ({
+  ...c,
+  createdAt: c.createdAt.toISOString(),
+  dispatchCount: _count.courierTripSheets,
+});
 
 const isUniqueViolation = (err: unknown) =>
   err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002";
@@ -131,24 +140,45 @@ export async function updateCourierCompany(
 }
 
 /**
- * Delete a courier company. Nothing refers to one yet; once courier
- * dispatches name them, one that has been used will only deactivate.
+ * Delete a courier company. Dispatches that name it are detached first, in
+ * the same transaction: each keeps the name it was dispatched with (the
+ * text column the stamp, the email and the sheet page read), only the link
+ * goes. The FK stays RESTRICT, so nothing else can drop that link by accident.
  */
 export async function deleteCourierCompany(tenantId: string, id: string): Promise<CourierCompanyDeleteResult> {
   const db = scopedPrisma(tenantId);
   const company = await db.courierCompany.findFirst({ where: { id }, select: { name: true } });
   if (!company) return notFound;
 
-  // deleteMany: deleted by someone else meanwhile is a 404, not a throw.
-  const { count } = await db.courierCompany.deleteMany({ where: { id } });
-  if (count === 0) return notFound;
+  // A dispatch created between the detach and the delete makes the delete
+  // fail on the FK; detaching again picks it up.
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const result = await db.$transaction(async (tx) => {
+        const { count: detached } = await tx.courierTripSheet.updateMany({
+          where: { courierCompanyId: id },
+          data: { courierCompanyId: null },
+        });
+        // deleteMany: deleted by someone else meanwhile is a 404, not a throw.
+        const { count } = await tx.courierCompany.deleteMany({ where: { id } });
+        return { detached, count };
+      });
+      if (result.count === 0) return notFound;
 
-  await logAudit({
-    action: "COURIER_COMPANY_DELETE",
-    entity: "courierCompany",
-    entityId: id,
-    details: `Courier company deleted: ${company.name}`,
-    tenantId,
-  });
-  return { success: true };
+      await logAudit({
+        action: "COURIER_COMPANY_DELETE",
+        entity: "courierCompany",
+        entityId: id,
+        details:
+          `Courier company deleted: ${company.name}` +
+          (result.detached > 0
+            ? ` (named on ${result.detached} courier dispatch${result.detached === 1 ? "" : "es"}, which keep the name)`
+            : ""),
+        tenantId,
+      });
+      return { success: true, detachedDispatches: result.detached };
+    } catch (err) {
+      if (!isForeignKeyBlock(err) || attempt >= 3) throw err;
+    }
+  }
 }

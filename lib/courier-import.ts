@@ -70,7 +70,7 @@ interface ContactMatch {
   email: string | null;
 }
 
-interface CustomerRef {
+export interface CustomerRef {
   key: string;
   name: string;
   /** Linked by hand (or found before) — it stands. */
@@ -81,9 +81,10 @@ interface CustomerRef {
  * What the scope knows about these invoices and these customers: the PDFs,
  * whether one of our drivers has them, whether another courier sheet does,
  * and each customer's contact (by key). `excludeSheetId` keeps a sheet from
- * flagging itself.
+ * flagging itself. Shared with the manual dispatch (lib/courier-dispatch.ts),
+ * so a dispatch is checked exactly as an imported sheet is.
  */
-async function gatherFacts(
+export async function gatherFacts(
   tenantId: string,
   lines: { invoiceNo: string; invoiceNoNormalized: string | null }[],
   customers: CustomerRef[],
@@ -155,7 +156,7 @@ async function gatherFacts(
 }
 
 /** assessCourierSheet's view of each customer's contact. */
-const contactFacts = (customers: CustomerRef[], contacts: Map<string, ContactMatch | null>) =>
+export const contactFacts = (customers: CustomerRef[], contacts: Map<string, ContactMatch | null>) =>
   customers.map((c) => {
     const contact = contacts.get(c.key) ?? null;
     return { name: c.name, key: c.key, found: !!contact, email: contact?.email?.trim() || null };
@@ -758,6 +759,8 @@ export interface CourierSheetSummary {
   invoiceNos: string[];
   parcels: number | null;
   courierCompany: string | null;
+  /** EXCEL (imported) or MANUAL (built in Signex, lib/courier-dispatch.ts). */
+  source: "EXCEL" | "MANUAL";
   status: CourierStatus;
   blockCount: number;
   warningCount: number;
@@ -775,6 +778,7 @@ const SUMMARY_SELECT = {
   waybills: true,
   parcels: true,
   courierCompany: true,
+  source: true,
   status: true,
   issues: true,
   customerEmail: true,
@@ -800,6 +804,7 @@ function toSummary(r: SummaryRow): CourierSheetSummary {
     invoiceNos: r.invoices.map((i) => i.invoiceNo),
     parcels: r.parcels,
     courierCompany: r.courierCompany,
+    source: r.source,
     status: r.status,
     blockCount: issues.filter((i) => i.level === "block").length,
     warningCount: issues.filter((i) => i.level === "warning").length,
@@ -939,6 +944,7 @@ export async function getCourierSheet(tenantId: string, id: string) {
       courierCompany: true,
       courierService: true,
       courierContact: true,
+      source: true,
       customerName: true,
       customerEmail: true,
       parcels: true,

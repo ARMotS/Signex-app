@@ -9,6 +9,10 @@
  *
  *   SX-P5-261125-01   branch code P5, 25 Nov 2026, the first that day
  *   SX-261125-01      the same, before a branch code is set in Settings
+ *   SGX-P5-261125-02  a manual courier dispatch (lib/courier-dispatch.ts):
+ *                     its own prefix (user decision, 2026-12-11), the same
+ *                     daily counter, so a trip and a dispatch never share a
+ *                     number — each series simply skips the other's.
  *
  * The date is the Johannesburg day the number was issued; the sequence comes
  * from TripNumberCounter (lib/trip-number.ts) and is kept per scope per day,
@@ -20,6 +24,8 @@
 import { saDayKey } from "./sa-time";
 
 export const MANUAL_TRIP_PREFIX = "SX";
+/** A manual courier dispatch's number: SGX-{CODE}-{YYMMDD}-{NN}. */
+export const COURIER_DISPATCH_PREFIX = "SGX";
 export const BRANCH_CODE_MAX = 6;
 
 const BRANCH_CODE = /^[A-Z0-9]+$/;
@@ -45,8 +51,13 @@ export function readBranchCode(
 }
 
 /** "SX-P5-261125-01". `seq` is 1-based; past 99 it simply grows (…-100). */
-export function formatManualTripNumber(code: string | null | undefined, day: string, seq: number): string {
-  const parts = [MANUAL_TRIP_PREFIX];
+export function formatManualTripNumber(
+  code: string | null | undefined,
+  day: string,
+  seq: number,
+  prefix: string = MANUAL_TRIP_PREFIX
+): string {
+  const parts = [prefix];
   if (code) parts.push(code);
   parts.push(day, String(seq).padStart(2, "0"));
   return parts.join("-");
