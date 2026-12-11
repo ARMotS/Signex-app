@@ -11632,4 +11632,232 @@ suite("cross-ADMIN isolation", () => {
     });
   });
 
+
+  // ── Manual courier dispatch (session 12) ─────────────────────────────
+  //
+  // A courier sheet built in Signex: the creator's own scope's courier
+  // company, invoices and contacts only, refused (never flagged) when an
+  // invoice is not free, and then an ordinary courier sheet.
+  describe("manual courier dispatch", () => {
+    /** Scope A's invoice folder over Graph, holding these PDFs (no signed copies). */
+    const withFolderA = async <T>(files: string[], run: () => Promise<T>): Promise<T> => {
+      const fetchMock = vi.mocked(fetch);
+      const original = fetchMock.getMockImplementation()!;
+      fetchMock.mockImplementation(async (url: any, init: any) => {
+        const u = String(url);
+        const json = (body: unknown, status = 200) =>
+          new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+        if ((init?.method ?? "GET") === "GET") {
+          if (u.includes("/items/invoice-folder-A/children")) {
+            graphCalls.push({ url: u, token: null });
+            return json({
+              value: files.map((name) => ({ id: `item-${name}`, name, size: 900, file: {}, lastModifiedDateTime: "2026-12-10T08:00:00Z" })),
+            });
+          }
+          if (u.toLowerCase().endsWith("/items/invoice-folder-a:/signed")) {
+            return json({ id: "signed-A", name: "signed", size: 0, folder: { childCount: 0 } });
+          }
+          if (u.includes("/items/signed-A/children")) return json({ value: [] });
+        }
+        return original(url, init);
+      });
+      try {
+        return await run();
+      } finally {
+        fetchMock.mockImplementation(original);
+      }
+    };
+    const companyIn = (fx: typeof f.a, name: string) =>
+      db().courierCompany.create({
+        data: { tenantId: fx.tenantId, name, nameKey: name.toLowerCase() },
+        select: { id: true, name: true },
+      });
+    const dispatch = async (fx: typeof f.a | null, body: unknown, driver = false) => {
+      const { POST } = await import("@/app/api/courier/dispatch/route");
+      useSession(driver ? driverSession(f.a) : fx ? adminSession(fx) : null);
+      const res = await POST(req("/api/courier/dispatch", { method: "POST", body }));
+      return { status: res.status, body: await res.json() };
+    };
+    const lines = (...rows: [string, string, string, string][]) =>
+      rows.map(([invoiceNo, customerName, waybillNo, parcels]) => ({ invoiceNo, customerName, waybillNo, parcels }));
+
+    let mine: { id: string; name: string };
+    let theirs: { id: string; name: string };
+    beforeAll(async () => {
+      mine = await companyIn(f.a, "Dawn Wing");
+      theirs = await companyIn(f.b, "Skynet");
+    });
+    afterAll(async () => {
+      await db().courierTripSheet.deleteMany({ where: { source: "MANUAL" } });
+      await db().courierCompany.deleteMany({ where: { id: { in: [mine.id, theirs.id] } } });
+    });
+
+    it("is the creator's own: an SGX number, MANUAL, its own company and contacts — 404 to another scope", async () => {
+      const made = await withFolderA(["IV-9101.pdf", "IV-9102.pdf"], () =>
+        dispatch(f.a, {
+          courierCompanyId: mine.id,
+          lines: lines(["IV-9101", "Acme Trading", "w901", "2"], ["IV-9102", "Nobody Ltd", "W902", ""]),
+        })
+      );
+      expect(made.status).toBe(201);
+      expect(made.body.courierSheetNo).toMatch(/^SGX-(?:[A-Z0-9]+-)?\d{6}-\d{2,}$/);
+
+      const row = await db().courierTripSheet.findUniqueOrThrow({
+        where: { id: made.body.id },
+        include: { customers: { orderBy: { position: "asc" } }, invoices: { orderBy: { lineNo: "asc" } } },
+      });
+      expect(row).toMatchObject({
+        tenantId: f.a.tenantId,
+        source: "MANUAL",
+        status: "AWAITING_COLLECTION",
+        courierCompany: "Dawn Wing",
+        courierCompanyId: mine.id,
+        customerName: "Acme Trading + 1 more",
+        contactId: null,
+        parcels: 2,
+        waybills: ["W901", "W902"],
+        sourceFileName: "",
+      });
+      // Each customer is its own, with a contact from A's own scope only.
+      expect(row.customers.map((c) => [c.customerName, c.contactId])).toEqual([
+        ["Acme Trading", f.a.contact.id],
+        ["Nobody Ltd", null],
+      ]);
+      expect(row.invoices.map((i) => [i.invoiceNo, i.invoiceNoNormalized, i.invoiceFile, i.waybillNo, i.parcels])).toEqual([
+        ["IV-9101", "9101", "IV-9101.pdf", "W901", 2],
+        ["IV-9102", "9102", "IV-9102.pdf", "W902", null],
+      ]);
+      expect(row.invoices.every((i) => i.customerId && row.customers.some((c) => c.id === i.customerId))).toBe(true);
+      // Registered in A's invoice registry, not B's.
+      expect(await db().invoice.count({ where: { tenantId: f.a.tenantId, invoiceNoNormalized: "9101" } })).toBe(1);
+      expect(await db().invoice.count({ where: { tenantId: f.b.tenantId, invoiceNoNormalized: "9101" } })).toBe(0);
+
+      const { GET } = await import("@/app/api/courier/[id]/route");
+      useSession(adminSession(f.b));
+      expect((await GET(req(`/api/courier/${row.id}`), params({ id: row.id }))).status).toBe(404);
+      useSession(adminSession(f.a));
+      const read = await (await GET(req(`/api/courier/${row.id}`), params({ id: row.id }))).json();
+      expect(read.sheet).toMatchObject({ source: "MANUAL", courierSheetNo: row.courierSheetNo });
+
+      // Held in A only.
+      const { readInvoiceAllocations } = await import("@/lib/invoice-allocation");
+      expect((await readInvoiceAllocations(f.a.tenantId, ["9101"])).get("9101")?.state).toBe("ON_COURIER_SHEET");
+      expect((await readInvoiceAllocations(f.b.tenantId, ["9101"])).get("9101")?.state).toBe("AVAILABLE");
+
+      const { listCourierSheetsPage } = await import("@/lib/courier-import");
+      expect((await listCourierSheetsPage(f.a.tenantId, { q: row.courierSheetNo })).sheets.map((s) => [s.id, s.source])).toEqual([
+        [row.id, "MANUAL"],
+      ]);
+      expect((await listCourierSheetsPage(f.b.tenantId, { q: row.courierSheetNo })).total).toBe(0);
+    });
+
+    it("another scope's courier company is not found, and nothing is saved", async () => {
+      const before = await db().courierTripSheet.count();
+      const res = await withFolderA(["IV-9111.pdf"], () =>
+        dispatch(f.a, { courierCompanyId: theirs.id, lines: lines(["IV-9111", "Acme Trading", "W911", "1"]) })
+      );
+      expect(res.status).toBe(404);
+      expect(res.body.code).toBe("COURIER_COMPANY_NOT_FOUND");
+      expect(await db().courierTripSheet.count()).toBe(before);
+    });
+
+    it("office only: a driver and a signed-out caller are turned away", async () => {
+      const body = { courierCompanyId: mine.id, lines: lines(["IV-9121", "Acme Trading", "W921", "1"]) };
+      expect((await dispatch(null, body, true)).status).toBe(403);
+      expect((await dispatch(null, body)).status).toBe(401);
+    });
+
+    it("refuses — never flags — an invoice that is not free: taken, on a draft, or with no PDF", async () => {
+      // Taken by the first test's dispatch.
+      const again = await withFolderA(["IV-9101.pdf"], () =>
+        dispatch(f.a, { courierCompanyId: mine.id, lines: lines(["IV-9101", "Acme Trading", "W931", "1"]) })
+      );
+      expect(again.status).toBe(409);
+      expect(again.body.code).toBe("INVOICE_NOT_AVAILABLE");
+
+      // On a draft manual trip.
+      const { POST: newDraft } = await import("@/app/api/trip-drafts/route");
+      const { PUT: putDraft } = await import("@/app/api/trip-drafts/[id]/route");
+      useSession(adminSession(f.a));
+      const draft = (await (await newDraft(req("/api/trip-drafts", { method: "POST" }))).json()).draft;
+      try {
+        await withFolderA(["IV-9131.pdf"], async () => {
+          useSession(adminSession(f.a));
+          const saved = await putDraft(
+            req(`/api/trip-drafts/${draft.id}`, {
+              method: "PUT",
+              body: {
+                tripDate: "2026-12-11",
+                stops: [{ customerName: "Acme Trading", deliveries: [{ invoiceNo: "IV-9131", pdfFilename: "IV-9131.pdf", nop: 1 }] }],
+                basedOn: draft.updatedAt,
+              },
+            }),
+            params({ id: draft.id })
+          );
+          expect(saved.status).toBe(200);
+          const onDraft = await dispatch(f.a, { courierCompanyId: mine.id, lines: lines(["IV-9131", "Acme Trading", "W932", "1"]) });
+          expect(onDraft.status).toBe(409);
+          expect(onDraft.body.invoices).toEqual([expect.objectContaining({ invoiceNo: "IV-9131", state: "ON_DRAFT" })]);
+        });
+      } finally {
+        await db().tripDraft.deleteMany({ where: { id: draft.id } });
+      }
+
+      // B has no PDF for it: an import would flag NEEDS_ATTENTION, a dispatch refuses.
+      const noPdf = await dispatch(f.b, { courierCompanyId: theirs.id, lines: lines(["IV-9101", "Acme Trading", "W933", "1"]) });
+      expect(noPdf.status).toBe(409);
+      expect(noPdf.body.code).toBe("NEEDS_ATTENTION");
+      expect(noPdf.body.issues).toEqual([expect.objectContaining({ code: "INVOICE_NOT_FOUND", level: "block" })]);
+      expect(await db().courierTripSheet.count({ where: { tenantId: f.b.tenantId, source: "MANUAL" } })).toBe(0);
+    });
+
+    it("a deactivated courier company cannot be chosen; one named on a dispatch is deleted and the dispatch keeps its name", async () => {
+      const spare = await companyIn(f.a, "Fastway Spare");
+      try {
+        await db().courierCompany.update({ where: { id: spare.id }, data: { isActive: false } });
+        const res = await withFolderA(["IV-9141.pdf"], () =>
+          dispatch(f.a, { courierCompanyId: spare.id, lines: lines(["IV-9141", "Acme Trading", "W941", "1"]) })
+        );
+        expect(res.status).toBe(409);
+        expect(res.body.code).toBe("COURIER_COMPANY_INACTIVE");
+      } finally {
+        await db().courierCompany.delete({ where: { id: spare.id } });
+      }
+
+      // A company a dispatch names can still be deleted: the list says how
+      // many name it (the panel warns), and the dispatch keeps the name.
+      const list = await import("@/app/api/courier-companies/route");
+      const { DELETE } = await import("@/app/api/courier-companies/[id]/route");
+      useSession(adminSession(f.a));
+      const listed = await (await list.GET(req("/api/courier-companies"))).json();
+      const used = listed.courierCompanies.find((c: { id: string }) => c.id === mine.id);
+      expect(used.dispatchCount).toBeGreaterThan(0);
+      const deleted = await DELETE(req(`/api/courier-companies/${mine.id}`, { method: "DELETE" }), params({ id: mine.id }));
+      expect(deleted.status).toBe(200);
+      expect((await deleted.json()).detachedDispatches).toBe(used.dispatchCount);
+      expect(await db().courierCompany.count({ where: { id: mine.id } })).toBe(0);
+      const kept = await db().courierTripSheet.findMany({ where: { tenantId: f.a.tenantId, source: "MANUAL" } });
+      expect(kept.length).toBeGreaterThan(0);
+      for (const sheet of kept) {
+        expect(sheet.courierCompanyId).toBeNull();
+        expect(sheet.courierCompany).toBe(mine.name);
+      }
+    });
+
+    it("is then an ordinary courier sheet: re-checked, and deleted to free its invoices", async () => {
+      const sheet = await db().courierTripSheet.findFirstOrThrow({ where: { tenantId: f.a.tenantId, source: "MANUAL" } });
+      const route = await import("@/app/api/courier/[id]/route");
+      await withFolderA(["IV-9101.pdf", "IV-9102.pdf"], async () => {
+        useSession(adminSession(f.a));
+        const checked = await route.PUT(req(`/api/courier/${sheet.id}`, { method: "PUT", body: { action: "recheck" } }), params({ id: sheet.id }));
+        expect(checked.status).toBe(200);
+      });
+      expect((await db().courierTripSheet.findUniqueOrThrow({ where: { id: sheet.id } })).status).toBe("AWAITING_COLLECTION");
+
+      useSession(adminSession(f.a));
+      expect((await route.DELETE(req(`/api/courier/${sheet.id}`, { method: "DELETE" }), params({ id: sheet.id }))).status).toBe(200);
+      const { readInvoiceAllocations } = await import("@/lib/invoice-allocation");
+      expect((await readInvoiceAllocations(f.a.tenantId, ["9101"])).get("9101")?.state).toBe("AVAILABLE");
+    });
+  });
 });

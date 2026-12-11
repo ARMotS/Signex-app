@@ -5,7 +5,8 @@
  * One sheet per customer, imported from the Trip application's export; the
  * courier driver signs for it at the office, which completes it, and the
  * customer is emailed the signed copies.
- * See lib/courier-import.ts.
+ * See lib/courier-import.ts. A sheet can also be built here, without an
+ * export (New courier dispatch, lib/courier-dispatch.ts).
  */
 
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -24,9 +25,11 @@ import ConfirmDialog from "@/components/ui/ConfirmDialog";
 import StatusTabs from "@/components/ui/StatusTabs";
 import CourierUpload from "@/components/admin/courier/CourierUpload";
 import CourierInbox, { type InboxState } from "@/components/admin/courier/CourierInbox";
+import NewCourierDispatch from "@/components/admin/courier/NewCourierDispatch";
+import { TripSourceBadge } from "@/components/ui/Chips";
 import Pager from "@/components/ui/Pager";
 import PageHeader from "@/components/ui/PageHeader";
-import { CloseIcon, UploadIcon } from "@/components/ui/ActIcons";
+import { CloseIcon, PlusIcon, UploadIcon } from "@/components/ui/ActIcons";
 import CourierStatusBadge, {
   COURIER_STATUS,
   COURIER_STATUS_ORDER,
@@ -46,6 +49,8 @@ interface SheetSummary {
   invoiceNos: string[];
   parcels: number | null;
   courierCompany: string | null;
+  /** Absent from a server on the previous deploy. */
+  source?: "EXCEL" | "MANUAL";
   status: CourierStatus;
   blockCount: number;
   warningCount: number;
@@ -118,6 +123,7 @@ export default function CourierPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [showUpload, setShowUpload] = useState(false);
+  const [dispatching, setDispatching] = useState(false);
   // What the list shows. Typing goes to `typed` first and reaches the view
   // after a pause, so each keystroke is not a request.
   const [view, setView] = useState<ListView | null>(null);
@@ -247,18 +253,32 @@ export default function CourierPage() {
         title="Courier"
         description="Invoices sent with a courier. The courier driver signs for the sheet here, which completes it; the customer is emailed the signed copies."
         actions={
-          <button
-            type="button"
-            onClick={() => setShowUpload((v) => !v)}
-            className={showUpload ? "act" : "act act-primary"}
-          >
-            {showUpload ? <CloseIcon /> : <UploadIcon />}
-            {showUpload ? "Close" : "Upload courier sheet"}
-          </button>
+          <>
+            <button type="button" onClick={() => setDispatching(true)} className="act">
+              <PlusIcon />
+              New courier dispatch
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowUpload((v) => !v)}
+              className={showUpload ? "act" : "act act-primary"}
+            >
+              {showUpload ? <CloseIcon /> : <UploadIcon />}
+              {showUpload ? "Close" : "Upload courier sheet"}
+            </button>
+          </>
         }
       />
 
       {inbox && <CourierInbox inbox={inbox} onChanged={reload} />}
+
+      {dispatching && (
+        <NewCourierDispatch
+          onClose={() => setDispatching(false)}
+          // Straight into Collect & Sign (user decision, 2026-12-11).
+          onCreated={(id) => router.push(`/courier/${id}?sign=1`)}
+        />
+      )}
 
       {showUpload && (
         <div className="mb-6">
@@ -324,7 +344,7 @@ export default function CourierPage() {
         ) : sheets.length === 0 ? (
           <p className="px-4 py-6 text-sm text-ink-muted">
             {(counts.ALL ?? 0) === 0 && !v.q && !v.from && !v.to
-              ? "No courier trip sheets yet. Upload one to start."
+              ? "No courier trip sheets yet. Upload one, or build one with New courier dispatch."
               : !v.q && !v.from && !v.to && status === "ALL"
                 ? v.tab === "active"
                   ? "No active courier trip sheets."
@@ -363,6 +383,7 @@ export default function CourierPage() {
                         <Link href={`/courier/${s.id}`} className="text-ink-black hover:underline" onClick={(e) => e.stopPropagation()}>
                           {s.courierSheetNo}
                         </Link>
+                        {s.source === "MANUAL" && <TripSourceBadge source="MANUAL" className="ml-2 align-middle" />}
                       </td>
                       <td className="px-4 py-3 text-ink-muted whitespace-nowrap">{formatSheetDate(s.sheetDate)}</td>
                       <td className="px-4 py-3 text-ink-black" title={(s.customers ?? []).length > 1 ? s.customers!.join(", ") : undefined}>
@@ -394,6 +415,7 @@ export default function CourierPage() {
                   <Link href={`/courier/${s.id}`} className="block flex-1 min-w-0 px-4 py-2.5 hover:bg-ink-surface/50">
                     <div className="flex items-center gap-2">
                       <span className="font-mono text-sm text-ink-black">{s.courierSheetNo}</span>
+                      {s.source === "MANUAL" && <TripSourceBadge source="MANUAL" />}
                       <span className="text-xs text-ink-muted flex-1 min-w-0 truncate whitespace-nowrap">{formatSheetDate(s.sheetDate)}</span>
                       <CourierStatusBadge status={s.status} />
                     </div>

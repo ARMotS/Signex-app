@@ -462,6 +462,8 @@ model CourierCompany {
   createdAt     DateTime @default(now())
   updatedAt     DateTime @updatedAt
 
+  courierTripSheets CourierTripSheet[]
+
   @@unique([tenantId, nameKey])
   // Composite-FK target for the courier dispatches that will name one.
   @@unique([tenantId, id])
@@ -1314,8 +1316,17 @@ model CourierTripSheet {
   /// From the filename (cts-200189-p5 → 200189). Unique per scope.
   courierSheetNo        String
   sheetDate             DateTime      @db.Date
-  /// Not in the client's export; typed at import or at signing.
+  /// Not in the client's export; typed at import or at signing. On a manual
+  /// dispatch, the chosen courier company's name as it was then.
   courierCompany        String?
+  /// EXCEL: imported from the Trip application's sheet. MANUAL: built in
+  /// Signex (Courier → New courier dispatch, lib/courier-dispatch.ts) — it has
+  /// no original file, and its number is an SGX- number.
+  source                TripSource    @default(EXCEL)
+  /// MANUAL only: the courier company picked from Contacts → Courier companies.
+  /// Restrict, so nothing drops the link by accident: deleting a courier company
+  /// detaches its dispatches first (deleteCourierCompany); they keep the name.
+  courierCompanyId      String?
   courierService        String?
   courierContact        String?
   /// The customers, for display: the one name, or "FIRST + 2 more" when the
@@ -1392,15 +1403,17 @@ model CourierTripSheet {
   createdAt             DateTime      @default(now())
   updatedAt             DateTime      @updatedAt
 
-  invoices  CourierTripSheetInvoice[]
-  customers CourierTripSheetCustomer[]
+  invoices             CourierTripSheetInvoice[]
+  customers            CourierTripSheetCustomer[]
   // Restrict, as Stop's: the composite FK includes the required tenantId.
-  contact   Contact?                   @relation(fields: [tenantId, contactId], references: [tenantId, id], onDelete: Restrict, onUpdate: NoAction)
+  contact              Contact?                   @relation(fields: [tenantId, contactId], references: [tenantId, id], onDelete: Restrict, onUpdate: NoAction)
+  courierCompanyRecord CourierCompany?            @relation(fields: [tenantId, courierCompanyId], references: [tenantId, id], onDelete: Restrict, onUpdate: NoAction)
 
   @@unique([tenantId, courierSheetNo])
   @@unique([tenantId, id])
   @@index([tenantId, status])
   @@index([tenantId, sheetDate])
+  @@index([tenantId, courierCompanyId])
 }
 
 model CourierTripSheetInvoice {
@@ -1592,6 +1605,7 @@ enum AuditAction {
   TRIP_DRAFT_CREATE
   TRIP_DRAFT_DELETE
   TRIP_EDIT
+  COURIER_DISPATCH_CREATE
   CREDIT_NOTE_CORRECT
 }
 
@@ -1871,14 +1885,14 @@ model CreditNote {
   /// (lib/credit-note-input.ts: "invoiceNo", "lines", …). A re-read of a
   /// re-saved file keeps their values; "Read again" replaces them (the panel
   /// asks first). Printed on the sign-off page.
-  correctedFields     String[]         @default([])
+  correctedFields  String[]  @default([])
   /// Who last corrected the note (the panel's "typed in by hand by …").
-  correctedBy         String?
+  correctedBy      String?
   /// Who typed each field: { "invoiceNo": "Alice", "vatAmount": "Bob" }.
   /// The sign-off page names each field's own typist, not the last one.
-  correctedFieldBy    Json?
+  correctedFieldBy Json?
   /// With readAt, the version a correction or a sign-off is conditional on.
-  correctedAt         DateTime?
+  correctedAt      DateTime?
 
   // ── Sign-off (lib/credit-signoff.ts) ──
   /// The name the dispatcher typed.
