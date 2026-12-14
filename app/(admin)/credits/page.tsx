@@ -231,6 +231,8 @@ interface PageExtra {
   /** On the Invoice not in Signex tab: one entry per invoice (first 100). */
   missingInvoiceList?: MissingInvoice[];
   missingInvoiceTotal?: number;
+  missingInvoiceNoteTotal?: number;
+  missingInvoiceMultiple?: number;
 }
 
 export default function CreditsPage() {
@@ -302,7 +304,8 @@ export default function CreditsPage() {
   const tab: TabKey = filters.status.length === 1 ? (filters.status[0] as TabKey) : "";
   const tabCount = (key: TabKey): number | null => {
     if (!key) return null;
-    if (key === INVOICE_MISSING) return list.extra?.missingInvoices?.notes ?? null;
+    // Counted in invoices, as the tab is named and its panel lists them.
+    if (key === INVOICE_MISSING) return list.extra?.missingInvoices?.invoices ?? null;
     return counts ? counts[key] : null;
   };
 
@@ -518,6 +521,8 @@ export default function CreditsPage() {
         <MissingInvoicesPanel
           invoices={list.extra.missingInvoiceList}
           total={list.extra.missingInvoiceTotal ?? list.extra.missingInvoiceList.length}
+          noteTotal={list.extra.missingInvoiceNoteTotal}
+          multiple={list.extra.missingInvoiceMultiple ?? 0}
           csvHref={`${list.csvHref}&group=invoice`}
           onOpenNote={setOpenId}
           onUploaded={(text) => {
@@ -827,6 +832,8 @@ function creditBulkRow(r: CreditBulkRow): BulkRow {
 function MissingInvoicesPanel({
   invoices,
   total,
+  noteTotal,
+  multiple,
   csvHref,
   onOpenNote,
   onUploaded,
@@ -834,6 +841,10 @@ function MissingInvoicesPanel({
 }: {
   invoices: MissingInvoice[];
   total: number;
+  /** Credit notes behind those invoices (absent from a server on the previous bundle). */
+  noteTotal?: number;
+  /** Invoices credited by more than one note. */
+  multiple: number;
   csvHref: string;
   onOpenNote: (id: string) => void;
   onUploaded: (text: string) => void;
@@ -884,7 +895,18 @@ function MissingInvoicesPanel({
         <div>
           <p className="font-mono text-sm text-ink-black">
             {total} invoice{total === 1 ? "" : "s"} credited but not in Signex
+            {noteTotal !== undefined && noteTotal !== total && (
+              <span className="text-ink-muted">
+                {" "}
+                · {noteTotal} credit note{noteTotal === 1 ? "" : "s"}
+              </span>
+            )}
           </p>
+          {multiple > 0 && (
+            <p className="text-xs text-[color:var(--tone-amber-fg)] mt-0.5">
+              {multiple} invoice{multiple === 1 ? " is" : "s are"} credited by more than one note — marked below. A copy brought in twice can be deleted from the list.
+            </p>
+          )}
           <p className="text-xs text-ink-muted mt-0.5">
             Credited in the accounting software without reaching a trip. Upload each PDF, or save it to the invoice folder, to bring it in.
           </p>
@@ -901,7 +923,12 @@ function MissingInvoicesPanel({
             <li key={m.invoiceNoNormalized} className="flex flex-wrap items-center gap-x-4 gap-y-1.5 px-4 py-2.5 text-sm">
               <DocChip kind="INV" number={m.invoiceNo} tone="amber" />
               <span className="min-w-0 flex-1 truncate">{m.customerName ?? "—"}</span>
-              <span className="inline-flex flex-wrap gap-1">
+              <span className="inline-flex flex-wrap items-center gap-1">
+                {m.notes.length > 1 && (
+                  <span className="status tone-amber" title="Credited by more than one note">
+                    {m.notes.length} notes
+                  </span>
+                )}
                 {m.notes.map((n) => (
                   <button key={n.id} type="button" onClick={() => onOpenNote(n.id)} className="cursor-pointer" title="Open the credit note">
                     <DocChip kind="CN" number={n.creditNo ?? "?"} tone="ref" />
