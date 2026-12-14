@@ -1472,8 +1472,15 @@ export async function deleteFileById(
   tenantId: string,
   itemId: string
 ): Promise<void> {
-  const token = await requireToken(tenantId);
+  return deleteFileWithToken(await requireToken(tenantId), itemId);
+}
 
+/**
+ * deleteFileById with the scope's token already in hand: for a caller holding
+ * a database transaction, which must not wait on a second pooled connection
+ * for the token (with a small pool that wait never ends). 404 is success.
+ */
+export async function deleteFileWithToken(token: string, itemId: string): Promise<void> {
   const url = `${GRAPH_API_URL}/me/drive/items/${itemId}`;
   const res = await graphFetch(url, {
     method: "DELETE",

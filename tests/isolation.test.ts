@@ -7501,6 +7501,125 @@ suite("cross-ADMIN isolation", () => {
       expect(register).toContain("Thabo Mokoena");
       expect(register).not.toContain("Someone In B");
     });
+
+    // ── Deleting credit notes (and their PDFs) ──
+    it("delete: the caller's own notes only, their own PDFs, signed ones only when confirmed, nothing half deleted", async () => {
+      const route = await import("@/app/api/credit-notes/delete/route");
+      const post = (body: object) => route.POST(req("/api/credit-notes/delete", { method: "POST", body }));
+      const base = { status: "RECEIVED" as const, sourceFolder: "Originals" };
+      const live = await db().creditNote.create({
+        data: {
+          tenantId: f.a.tenantId,
+          ...base,
+          creditNo: "408801",
+          creditNoNormalized: "408801",
+          creditNoClaim: "408801",
+          sourceItemId: "del-live",
+          sourceFilename: "CR-408801 copy.pdf",
+          lines: { create: [{ lineNo: 1, description: "Battery", qty: 1 }] },
+        },
+      });
+      const signed = await db().creditNote.create({
+        data: {
+          tenantId: f.a.tenantId,
+          creditNo: "408802",
+          creditNoNormalized: "408802",
+          creditNoClaim: "408802",
+          status: "SIGNED",
+          signedAt: new Date(Date.now() - 3600_000),
+          signedByName: "Thabo",
+          sourceItemId: "del-signed-original",
+          sourceFilename: "CR-408802.pdf",
+          sourceFolder: "Signed",
+          originalRemoved: true,
+          signedFileId: "del-signed-copy",
+          signedFilename: "CN408802_INV384281_COL.pdf",
+        },
+      });
+      // Signed a moment ago, its signed copy not filed yet.
+      const filing = await db().creditNote.create({
+        data: {
+          tenantId: f.a.tenantId,
+          creditNo: "408803",
+          creditNoNormalized: "408803",
+          creditNoClaim: "408803",
+          status: "SIGNED",
+          signedAt: new Date(),
+          sourceItemId: "del-filing",
+          sourceFilename: "CR-408803.pdf",
+          sourceFolder: "Originals",
+        },
+      });
+
+      const fetchMock = vi.mocked(fetch);
+      const original = fetchMock.getMockImplementation()!;
+      const deletes: { url: string; token: string | null }[] = [];
+      let failSignedCopy = true;
+      fetchMock.mockImplementation(async (url: any, init: any) => {
+        const u = String(url);
+        if (init?.method === "DELETE") {
+          const auth: string | undefined = init?.headers?.Authorization;
+          deletes.push({ url: u, token: auth ? auth.replace("Bearer ", "") : null });
+          if (u.endsWith("items/del-signed-copy") && failSignedCopy) return new Response("boom", { status: 500 });
+          return new Response(null, { status: 204 });
+        }
+        return original(url, init);
+      });
+
+      try {
+        // B: A's notes are simply not there; nothing is deleted anywhere.
+        useSession(adminSession(f.b));
+        const theirs = await (await post({ ids: [live.id, signed.id], confirmSigned: true })).json();
+        expect(theirs.results).toEqual([
+          { id: live.id, outcome: "not_found" },
+          { id: signed.id, outcome: "not_found" },
+        ]);
+        expect(deletes).toEqual([]);
+        useSession(driverSession(f.a));
+        expect((await post({ ids: [live.id] })).status).toBe(403);
+
+        useSession(adminSession(f.a));
+        expect((await post({ ids: Array.from({ length: 26 }, (_, i) => `x${i}`) })).status).toBe(400);
+        expect((await post({ ids: [] })).status).toBe(400);
+
+        // Not confirmed: the live note goes (its PDF too, with A's own token);
+        // the signed one is asked about, the one being filed is held.
+        const first = await (await post({ ids: [live.id, signed.id, filing.id], reason: "Duplicate of 408800" })).json();
+        expect(first.results).toEqual([
+          expect.objectContaining({ id: live.id, outcome: "deleted", files: 1 }),
+          expect.objectContaining({ id: signed.id, outcome: "needs_confirm" }),
+          expect.objectContaining({ id: filing.id, outcome: "needs_confirm" }),
+        ]);
+        expect(deletes).toEqual([{ url: expect.stringMatching(/items\/del-live$/), token: "access-token-A" }]);
+        expect(await db().creditNote.findFirst({ where: { id: live.id } })).toBeNull();
+        expect(await db().creditNoteLine.count({ where: { creditNoteId: live.id } })).toBe(0);
+        const audit = await db().auditLog.findFirstOrThrow({ where: { tenantId: f.a.tenantId, entity: "credit_note", entityId: live.id } });
+        expect(audit.action).toBe("FILE_DELETE");
+        expect(audit.metadata).toMatchObject({ creditNo: "408801", status: "RECEIVED", filenames: ["CR-408801 copy.pdf"], reason: "Duplicate of 408800" });
+
+        // Confirmed, but the signed copy will not delete: nothing of it goes.
+        deletes.length = 0;
+        const failed = await (await post({ ids: [signed.id, filing.id], confirmSigned: true })).json();
+        expect(failed.results).toEqual([
+          expect.objectContaining({ id: signed.id, outcome: "failed", error: expect.stringContaining("Nothing was deleted") }),
+          expect.objectContaining({ id: filing.id, outcome: "busy" }),
+        ]);
+        expect(await db().creditNote.findFirst({ where: { id: signed.id } })).not.toBeNull();
+        expect(await db().creditNote.findFirst({ where: { id: filing.id } })).not.toBeNull();
+        // The original was replaced by the signed copy: only the copy is asked for.
+        expect(deletes.map((d) => d.url)).toEqual([expect.stringMatching(/items\/del-signed-copy$/)]);
+
+        failSignedCopy = false;
+        const second = await (await post({ ids: [signed.id], confirmSigned: true })).json();
+        expect(second.results).toEqual([expect.objectContaining({ id: signed.id, outcome: "deleted", files: 1 })]);
+        expect(await db().creditNote.findFirst({ where: { id: signed.id } })).toBeNull();
+        // Its number is free again.
+        expect(await db().creditNote.count({ where: { creditNoClaim: "408802" } })).toBe(0);
+      } finally {
+        fetchMock.mockImplementation(original);
+        await db().creditNote.deleteMany({ where: { id: { in: [live.id, signed.id, filing.id] } } });
+      }
+    });
   });
   // ── Courier: Active / Completed, and delete from the list ──────
   describe("who a collection receipt names", () => {

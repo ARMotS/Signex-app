@@ -11,6 +11,7 @@ import { isChainWarning, issuesNeedingReason } from "@/lib/credit-warnings";
 import { INVOICE_MISSING, type MissingInvoice } from "@/lib/missing-invoices";
 import ConfirmDialog from "@/components/ui/ConfirmDialog";
 import BulkEditDialog, { type BulkColumn, type BulkRow } from "@/components/admin/BulkEditDialog";
+import DeleteCreditNotesDialog, { type DeletableNote } from "@/components/admin/DeleteCreditNotesDialog";
 import { MAX_BULK_ROWS, type BulkRowResult } from "@/lib/bulk-edit";
 import PageHeader from "@/components/ui/PageHeader";
 import {
@@ -197,6 +198,17 @@ const ago = (iso: string | null) => {
   return new Date(iso).toLocaleString("en-ZA", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" });
 };
 
+function TrashIcon() {
+  return (
+    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <polyline points="3 6 5 6 21 6" />
+      <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
+      <path d="M10 11v6M14 11v6" />
+      <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2" />
+    </svg>
+  );
+}
+
 function StatusBadge({ status }: { status: Status }) {
   return (
     <Badge tone={creditNoteTone(status)} dot>
@@ -234,25 +246,46 @@ export default function CreditsPage() {
   const [uploading, setUploading] = useState(false);
   const [openId, setOpenId] = useState<string | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
-  /** Notes ticked for the bulk edit — live ones only (signed and rejected notes are records). */
-  const [selected, setSelected] = useState<Set<string>>(new Set());
+  /** Notes ticked: any can be deleted; the bulk edit takes the live ones (signed and rejected notes are records). */
+  const [selected, setSelected] = useState<Map<string, CreditRow>>(new Map());
+  /** The notes the delete dialog is open on. */
+  const [deleting, setDeleting] = useState<DeletableNote[] | null>(null);
   const [bulk, setBulk] = useState<BulkRow[] | null>(null);
   const [bulkLoading, setBulkLoading] = useState(false);
   const isLive = (r: CreditRow) => r.status === "RECEIVED" || r.status === "NEEDS_REVIEW";
-  const liveOnPage = rows.filter(isLive);
-  const toggle = (id: string) =>
+  const tickedLive = [...selected.values()].filter(isLive);
+  const toggle = (r: CreditRow) =>
     setSelected((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else if (next.size < MAX_BULK_ROWS) next.add(id);
+      const next = new Map(prev);
+      if (next.has(r.id)) next.delete(r.id);
+      else if (next.size < MAX_BULK_ROWS) next.set(r.id, r);
       return next;
     });
+  const deletable = (r: CreditRow): DeletableNote => ({
+    id: r.id,
+    creditNo: r.creditNo,
+    sourceFilename: r.sourceFilename,
+    status: r.status,
+    customerName: r.customerName,
+  });
+  /** After a delete: the gone notes leave the selection and the list reloads. */
+  const afterDelete = (ids: string[]) => {
+    if (ids.length === 0) return;
+    setSelected((prev) => {
+      const next = new Map(prev);
+      for (const id of ids) next.delete(id);
+      return next;
+    });
+    if (openId && ids.includes(openId)) setOpenId(null);
+    flash(true, ids.length === 1 ? "Credit note deleted." : `${ids.length} credit notes deleted.`);
+    load();
+  };
 
   /** Open the bulk grid on the ticked notes, or on every note needing review. */
   const openBulk = async (which: "selected" | "needsReview") => {
     setBulkLoading(true);
     try {
-      const query = which === "selected" ? `ids=${encodeURIComponent([...selected].join(","))}` : "needsReview=1";
+      const query = which === "selected" ? `ids=${encodeURIComponent(tickedLive.map((r) => r.id).join(","))}` : "needsReview=1";
       const res = await fetch(`/api/credit-notes/bulk?${query}`);
       const data = await res.json();
       if (!res.ok) return flash(false, data.error || "The credit notes could not be loaded");
@@ -520,104 +553,126 @@ export default function CreditsPage() {
                 <th className="pl-4 pr-1 py-2.5 w-8">
                   <input
                     type="checkbox"
-                    checked={liveOnPage.length > 0 && liveOnPage.every((r) => selected.has(r.id))}
-                    disabled={liveOnPage.length === 0}
+                    checked={rows.length > 0 && rows.every((r) => selected.has(r.id))}
                     onChange={(e) =>
                       setSelected((prev) => {
-                        const next = new Set(prev);
-                        for (const r of liveOnPage) {
+                        const next = new Map(prev);
+                        for (const r of rows) {
                           if (!e.target.checked) next.delete(r.id);
-                          else if (next.size < MAX_BULK_ROWS) next.add(r.id);
+                          else if (next.size < MAX_BULK_ROWS) next.set(r.id, r);
                         }
                         return next;
                       })
                     }
                     className="w-3.5 h-3.5 accent-[#00C07F] cursor-pointer"
-                    aria-label="Tick every credit note on this page still waiting to be signed"
-                    title="Tick every note on this page still waiting to be signed"
+                    aria-label="Tick every credit note on this page"
+                    title="Tick every credit note on this page"
                   />
                 </th>
-                <th className="px-4 py-2.5">Credit no</th>
-                <th className="px-4 py-2.5">Date</th>
-                <th className="px-4 py-2.5">Invoice</th>
-                <th className="px-4 py-2.5">Customer</th>
-                <th className="px-4 py-2.5">About the invoice</th>
-                <th className="px-4 py-2.5 text-right">Total</th>
-                <th className="px-4 py-2.5">Status</th>
+                <th className="px-3 py-2.5">Credit note</th>
+                <th className="px-3 py-2.5">Invoice</th>
+                <th className="px-3 py-2.5">Customer</th>
+                <th className="px-3 py-2.5 text-right">Total</th>
+                <th className="px-3 py-2.5">Status</th>
+                <th className="pl-1 pr-3 py-2.5 w-9"><span className="sr-only">Delete</span></th>
               </tr>
             </thead>
             <tbody>
-              {rows.map((r) => (
-                <tr
-                  key={r.id}
-                  onClick={() => setOpenId(r.id)}
-                  className={`border-b border-ink-border last:border-0 hover:bg-ink-surface cursor-pointer ${selected.has(r.id) ? "bg-ink-green-dim/20" : ""}`}
-                >
-                  <td className="pl-4 pr-1 py-2.5 w-8" onClick={(e) => e.stopPropagation()}>
-                    {isLive(r) && (
+              {rows.map((r) => {
+                // What the invoice warnings say, once each; a live "not in
+                // Signex" stands in for the stored "not on record".
+                const chain = [...new Set((r.chainWarnings ?? []).map((w) => w.code))].filter(
+                  (code) => !(r.invoiceMissing && code === "INVOICE_UNKNOWN")
+                );
+                const notes: { text: string; title?: string; tone: "amber" | "red" }[] = [];
+                if (r.status === "SIGNED" && r.filingError) notes.push({ text: "Filing pending", title: r.filingError, tone: "amber" });
+                if (r.status === "SIGNED" && (r.emailStatus === "FAILED" || r.emailStatus === "NO_EMAIL")) {
+                  notes.push({ text: r.emailStatus === "NO_EMAIL" ? "No email address" : "Email failed", title: r.emailError ?? undefined, tone: "amber" });
+                }
+                if (isLive(r) && r.reviewCount > 0) notes.push({ text: `${r.reviewCount} to check`, tone: "amber" });
+                if (r.fileError) notes.push({ text: "File moved", title: r.fileError, tone: "red" });
+                return (
+                  <tr
+                    key={r.id}
+                    onClick={() => setOpenId(r.id)}
+                    className={`group border-b border-ink-border last:border-0 hover:bg-ink-surface cursor-pointer align-top ${selected.has(r.id) ? "bg-ink-green-dim/20" : ""}`}
+                  >
+                    <td className="pl-4 pr-1 py-2.5 w-8" onClick={(e) => e.stopPropagation()}>
                       <input
                         type="checkbox"
                         checked={selected.has(r.id)}
-                        onChange={() => toggle(r.id)}
+                        onChange={() => toggle(r)}
                         className="w-3.5 h-3.5 accent-[#00C07F] cursor-pointer"
                         aria-label={`Tick credit note ${r.creditNo ?? r.sourceFilename}`}
                       />
-                    )}
-                  </td>
-                  <td className="px-4 py-2.5 font-mono text-ink-black whitespace-nowrap">
-                    {r.creditNo ? (
-                      <DocChip kind="CN" number={r.creditNo} tone={creditNoteTone(r.status)} />
-                    ) : (
-                      <span className="text-ink-muted">{r.sourceFilename}</span>
-                    )}
-                    {r.fileError && <span className="ml-1 text-ink-red" title={r.fileError}>!</span>}
-                  </td>
-                  <td className="px-4 py-2.5 font-mono text-ink-muted whitespace-nowrap">{formatDate(r.creditDate)}</td>
-                  <td className="px-4 py-2.5 whitespace-nowrap">
-                    {r.invoiceNo ? <DocChip kind="INV" number={r.invoiceNo} tone="ref" /> : "—"}
-                  </td>
-                  <td className="px-4 py-2.5">{r.customerName ? <Highlight text={r.customerName} query={filters.q} /> : "—"}</td>
-                  <td className="px-4 py-2.5">
-                    {/* Warnings only: they never hold a note back. */}
-                    {r.invoiceMissing || (r.chainWarnings && r.chainWarnings.length > 0) ? (
-                      <span className="inline-flex flex-wrap gap-1">
-                        {r.invoiceMissing && (
-                          <Badge tone="amber" title="Signex has no record of this invoice — it was credited without reaching a trip. Bring it in from the Invoice not in Signex tab.">
-                            Invoice not in Signex
-                          </Badge>
-                        )}
-                        {/* Said once: the live check above covers a stored "not on record". */}
-                        {[...new Set((r.chainWarnings ?? []).map((w) => w.code))].filter((code) => !(r.invoiceMissing && code === "INVOICE_UNKNOWN")).map((code) => (
-                          <Badge
-                            key={code}
-                            tone="amber"
-                            title={r.chainWarnings!.filter((w) => w.code === code).map((w) => w.message).join("\n")}
-                          >
-                            {CHAIN_WARNING_SHORT[code] ?? code}
-                          </Badge>
-                        ))}
-                      </span>
-                    ) : (
-                      <span className="text-[11px] font-mono text-ink-muted">—</span>
-                    )}
-                  </td>
-                  <td className="px-4 py-2.5 font-mono text-right whitespace-nowrap">{money(r.total)}</td>
-                  <td className="px-4 py-2.5 whitespace-nowrap">
-                    <StatusBadge status={r.status} />
-                    {r.status === "SIGNED" && r.filingError && (
-                      <Badge tone="amber" title={r.filingError} className="ml-2">Filing pending</Badge>
-                    )}
-                    {r.status === "SIGNED" && (r.emailStatus === "FAILED" || r.emailStatus === "NO_EMAIL") && (
-                      <Badge tone="amber" title={r.emailError ?? undefined} className="ml-2">
-                        {r.emailStatus === "NO_EMAIL" ? "No email address" : "Email failed"}
-                      </Badge>
-                    )}
-                    {r.status !== "SIGNED" && r.status !== "REJECTED" && r.reviewCount > 0 && (
-                      <span className="ml-2 text-[11px] font-mono text-ink-amber">{r.reviewCount} to check</span>
-                    )}
-                  </td>
-                </tr>
-              ))}
+                    </td>
+                    {/* The note: number, then date and the file it came in as —
+                        two copies of one note show side by side here. */}
+                    <td className="px-3 py-2.5 min-w-0">
+                      {r.creditNo ? (
+                        <DocChip kind="CN" number={r.creditNo} tone={creditNoteTone(r.status)} />
+                      ) : (
+                        <span className="text-xs font-mono text-ink-muted">No credit no</span>
+                      )}
+                      <p className="mt-1 text-[11px] font-mono text-ink-muted truncate max-w-[16rem]" title={r.sourceFilename}>
+                        {r.creditDate ? `${formatDate(r.creditDate)} · ` : ""}{r.sourceFilename}
+                      </p>
+                    </td>
+                    <td className="px-3 py-2.5 whitespace-nowrap">
+                      {r.invoiceNo ? <DocChip kind="INV" number={r.invoiceNo} tone="ref" /> : <span className="text-ink-muted">—</span>}
+                      {/* Warnings only: they never hold a note back. */}
+                      {(r.invoiceMissing || chain.length > 0) && (
+                        <p
+                          className="mt-1 text-[11px] font-mono text-ink-amber"
+                          title={[
+                            ...(r.invoiceMissing ? ["Signex has no record of this invoice — it was credited without reaching a trip."] : []),
+                            ...(r.chainWarnings ?? []).filter((w) => chain.includes(w.code)).map((w) => w.message),
+                          ].join("\n")}
+                        >
+                          {[
+                            ...(r.invoiceMissing ? ["Invoice not in Signex"] : []),
+                            ...chain.map((code) => CHAIN_WARNING_SHORT[code] ?? code),
+                          ].join(" · ")}
+                        </p>
+                      )}
+                    </td>
+                    <td className="px-3 py-2.5 max-w-[16rem]">
+                      {r.customerName ? (
+                        <span className="block truncate" title={r.customerName}>
+                          <Highlight text={r.customerName} query={filters.q} />
+                        </span>
+                      ) : (
+                        <span className="text-ink-muted">—</span>
+                      )}
+                      {r.accountNo && <p className="mt-0.5 text-[11px] font-mono text-ink-muted">Acc {r.accountNo}</p>}
+                    </td>
+                    <td className="px-3 py-2.5 font-mono text-right whitespace-nowrap">{money(r.total)}</td>
+                    <td className="px-3 py-2.5 whitespace-nowrap">
+                      <StatusBadge status={r.status} />
+                      {notes.length > 0 && (
+                        <p className="mt-1 text-[11px] font-mono">
+                          {notes.map((n, i) => (
+                            <span key={n.text} title={n.title} className={n.tone === "red" ? "text-ink-red" : "text-ink-amber"}>
+                              {i > 0 && <span className="text-ink-muted"> · </span>}
+                              {n.text}
+                            </span>
+                          ))}
+                        </p>
+                      )}
+                    </td>
+                    <td className="pl-1 pr-3 py-2 w-9" onClick={(e) => e.stopPropagation()}>
+                      <button
+                        onClick={() => setDeleting([deletable(r)])}
+                        className="act act-icon opacity-40 group-hover:opacity-100 focus:opacity-100"
+                        aria-label={`Delete credit note ${r.creditNo ?? r.sourceFilename}`}
+                        title="Delete this credit note and its PDF"
+                      >
+                        <TrashIcon />
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
           {selected.size > 0 && (
@@ -627,16 +682,27 @@ export default function CreditsPage() {
                 {selected.size >= MAX_BULK_ROWS ? ` (at most ${MAX_BULK_ROWS} at once)` : ""}
               </p>
               <div className="flex items-center gap-2">
-                <button onClick={() => setSelected(new Set())} className="act">
+                <button onClick={() => setSelected(new Map())} className="act">
                   Clear
                 </button>
-                <button onClick={() => openBulk("selected")} disabled={bulkLoading} className="act act-primary">
-                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                    <path d="M12 20h9" />
-                    <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" />
-                  </svg>
-                  {bulkLoading ? "Loading…" : "Edit ticked"}
+                <button onClick={() => setDeleting([...selected.values()].map(deletable))} className="act act-danger">
+                  <TrashIcon />
+                  Delete ticked
                 </button>
+                {tickedLive.length > 0 && (
+                  <button
+                    onClick={() => openBulk("selected")}
+                    disabled={bulkLoading}
+                    className="act act-primary"
+                    title="Signed and rejected notes are records: only the ones waiting to be signed are edited"
+                  >
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <path d="M12 20h9" />
+                      <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" />
+                    </svg>
+                    {bulkLoading ? "Loading…" : tickedLive.length < selected.size ? `Edit ticked (${tickedLive.length})` : "Edit ticked"}
+                  </button>
+                )}
               </div>
             </div>
           )}
@@ -656,7 +722,24 @@ export default function CreditsPage() {
         </div>
       )}
 
-      {openId && <CreditDetailPanel id={openId} onClose={() => setOpenId(null)} onChanged={load} />}
+      {openId && (
+        <CreditDetailPanel
+          id={openId}
+          onClose={() => setOpenId(null)}
+          onChanged={load}
+          onDelete={(note) => setDeleting([note])}
+        />
+      )}
+
+      {deleting && (
+        <DeleteCreditNotesDialog
+          notes={deleting}
+          onClose={(ids) => {
+            setDeleting(null);
+            afterDelete(ids);
+          }}
+        />
+      )}
 
       {bulk && (
         <BulkEditDialog
@@ -686,7 +769,7 @@ export default function CreditsPage() {
           onClose={(saved) => {
             setBulk(null);
             if (saved) {
-              setSelected(new Set());
+              setSelected(new Map());
               load();
             }
           }}
@@ -847,7 +930,18 @@ function MissingInvoicesPanel({
 
 // ─── One note ────────────────────────────────────────────────────────────
 
-function CreditDetailPanel({ id, onClose, onChanged }: { id: string; onClose: () => void; onChanged: () => void }) {
+function CreditDetailPanel({
+  id,
+  onClose,
+  onChanged,
+  onDelete,
+}: {
+  id: string;
+  onClose: () => void;
+  onChanged: () => void;
+  /** Opens the delete dialog on this note (it closes the panel once deleted). */
+  onDelete: (note: DeletableNote) => void;
+}) {
   const [note, setNote] = useState<CreditDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -962,6 +1056,19 @@ function CreditDetailPanel({ id, onClose, onChanged }: { id: string; onClose: ()
                 <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
               </svg>
               {busy === "reread" ? "Reading…" : "Read again"}
+            </button>
+          )}
+          {note && (
+            <button
+              onClick={() =>
+                onDelete({ id: note.id, creditNo: note.creditNo, sourceFilename: note.sourceFilename, status: note.status, customerName: note.deliverToName })
+              }
+              disabled={!!busy || editing}
+              className="act act-danger"
+              title="Delete this credit note and its PDF — for a copy the folder brought in twice"
+            >
+              <TrashIcon />
+              Delete
             </button>
           )}
           <button onClick={onClose} className="act act-icon" aria-label="Close">
