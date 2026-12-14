@@ -245,6 +245,10 @@ export const GET = withAuth(async (request: NextRequest) => {
       ...(showMissing && {
         missingInvoiceList: missingList.slice(0, MISSING_LIST_CAP),
         missingInvoiceTotal: missingList.length,
+        // Notes behind those invoices, and invoices credited more than once
+        // (often one note brought in twice under different file names).
+        missingInvoiceNoteTotal: missingList.reduce((n, m) => n + m.notes.length, 0),
+        missingInvoiceMultiple: missingList.filter((m) => m.notes.length > 1).length,
       }),
     });
   }
