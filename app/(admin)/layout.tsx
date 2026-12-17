@@ -9,7 +9,7 @@ import { LiveSyncProvider } from "@/hooks/useLiveSync";
 import type { NavBadges } from "@/lib/nav-badges";
 
 /** A COMPANY_ADMIN's own pages: they work with no branch chosen. */
-const COMPANY_ADMIN_HOME_PAGES = ["/my-branches", "/usage", "/my-admins", "/devices"];
+const COMPANY_ADMIN_HOME_PAGES = ["/my-branches", "/usage", "/reports", "/my-admins", "/devices"];
 
 /** A badge never grows wider than three characters. */
 const badgeText = (n: number) => (n > 99 ? "99+" : String(n));
@@ -180,6 +180,20 @@ const navItems = [
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
         <path d="M3 3v18h18" />
         <path d="M7 15l4-4 3 3 5-6" />
+      </svg>
+    ),
+  },
+  {
+    // COMPANY_ADMIN (its branches) and SUPER_ADMIN (every branch): a month
+    // across branches, as one workbook.
+    label: "Month-end",
+    href: "/reports",
+    oversight: true,
+    icon: (
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+        <rect x="3" y="4" width="18" height="17" rx="2" />
+        <path d="M3 9h18M8 2v4M16 2v4" />
+        <path d="M8 14h3M8 17h6" />
       </svg>
     ),
   },

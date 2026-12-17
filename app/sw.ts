@@ -37,6 +37,13 @@ const serwist = new Serwist({
       matcher: ({ url }) => url.pathname.startsWith("/api/trip-sheet/export/"),
       handler: new NetworkOnly(),
     },
+    // A month-end report — never from a cache: it reads several branches and
+    // can take past the catch-all's 10s timeout, which would answer with a
+    // copy up to a day old, figures and all, as if current.
+    {
+      matcher: ({ url }) => url.pathname.startsWith("/api/reports/"),
+      handler: new NetworkOnly(),
+    },
     // A collection slip — never from a cache: it is the collection as it
     // stands, and an old copy would send a driver for items since changed.
     {

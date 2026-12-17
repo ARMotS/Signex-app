@@ -45,6 +45,7 @@ const ADMIN_ROUTES = [
   "/my-admins",
   "/my-branches",
   "/usage",
+  "/reports",
   "/devices",
 ];
 
@@ -53,8 +54,8 @@ const SUPER_ADMIN_ONLY_ROUTES = ["/users", "/companies"];
 /** A COMPANY_ADMIN's own pages: its allocated admins, and its branches side by side. */
 const COMPANY_ADMIN_ONLY_ROUTES = ["/my-admins", "/my-branches"];
 
-/** Usage across branches: a company admin's branches, or every branch for the super admin. */
-const OVERSIGHT_ROUTES = ["/usage"];
+/** Looking across branches (usage, month-end reports): a company admin's branches, or every branch for the super admin. */
+const OVERSIGHT_ROUTES = ["/usage", "/reports"];
 
 const DRIVER_ROUTES = ["/run", "/sign", "/collect"];
 
@@ -264,6 +265,7 @@ export const config = {
     "/my-admins/:path*",
     "/my-branches/:path*",
     "/usage/:path*",
+    "/reports/:path*",
     "/devices/:path*",
     "/run/:path*",
     "/sign/:path*",

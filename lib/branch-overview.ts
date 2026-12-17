@@ -25,6 +25,8 @@ import { AuthError, type SessionContext } from "./tenant";
 export interface BranchRef {
   tenantId: string;
   name: string;
+  /** The branch scope's own name, when `name` is its trading name: tells two branches of one company apart. */
+  scopeName?: string;
   companyId: string | null;
   companyName: string | null;
 }
@@ -45,6 +47,7 @@ export async function branchesVisibleTo(ctx: Pick<SessionContext, "role" | "user
     return branches.map((b) => ({
       tenantId: b.tenantId,
       name: b.companyName || b.name,
+      scopeName: b.name,
       companyId: own?.company?.id ?? null,
       companyName: own?.company?.name ?? null,
     }));
@@ -59,6 +62,7 @@ export async function branchesVisibleTo(ctx: Pick<SessionContext, "role" | "user
     return tenants.map((t) => ({
       tenantId: t.id,
       name: t.companyName || t.name,
+      scopeName: t.name,
       companyId: t.company?.id ?? null,
       companyName: t.company?.name ?? null,
     }));
