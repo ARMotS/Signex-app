@@ -1784,6 +1784,17 @@ export interface CollectionRecord {
 /** Completed trips read per collections list (those holding collections, newest first). */
 const ARCHIVE_READ_CAP = 500;
 
+/**
+ * Completed trips read for a closed period (archiveSettleDays): a busy branch
+ * closes ~15 trips with collections a day, so a month plus the trips that
+ * settle after it — read oldest first, the month's own come first.
+ */
+const CLOSED_PERIOD_ARCHIVE_CAP = 2000;
+
+/** Collections returned at most: a list on screen, and a closed period's report. */
+const LIST_LIMIT = 2000;
+const CLOSED_PERIOD_LIMIT = 10_000;
+
 export interface CollectionQuery {
   type?: CollectionType;
   status?: CollectionStatus;
@@ -1799,11 +1810,29 @@ export interface CollectionQuery {
   onlyCompleted?: boolean;
   limit?: number;
   /**
+   * For a closed period (the month-end report): read archived trips completed
+   * from `since` to `until` plus this many days, OLDEST first, up to
+   * CLOSED_PERIOD_ARCHIVE_CAP. The default read takes the newest trips, so for
+   * an earlier month every trip completed since would use up the read before
+   * that month's own trips were reached. A trip closed later than this, or
+   * past the cap, is found through its collection rows, which outlive it. Also
+   * raises the ceiling on `limit` to CLOSED_PERIOD_LIMIT.
+   */
+  archiveSettleDays?: number;
+  /**
    * Set to true when a ceiling cut the read short (live rows, archived trips,
    * or the merged list): rows older than those returned exist. Lets a list say
    * "narrow the dates" instead of silently ending.
    */
-  report?: { capped: boolean };
+  report?: {
+    capped: boolean;
+    /**
+     * A closed period whose archive read hit its ceiling: the completion time
+     * of the last trip read. Trips closed after it were not read, and one may
+     * still hold a collection from the period.
+     */
+    archiveReadThrough?: Date;
+  };
 }
 
 /**
@@ -1833,7 +1862,9 @@ export async function listCollections(
     limit = 500,
   } = query;
 
-  const cap = Math.min(Math.max(limit, 1), 2000);
+  const settle = query.archiveSettleDays;
+  const closedPeriod = settle !== undefined && !!until;
+  const cap = Math.min(Math.max(limit, 1), closedPeriod ? CLOSED_PERIOD_LIMIT : LIST_LIMIT);
 
   const inRange = (at: Date | null): boolean => {
     if (!since && !until) return true;
@@ -1939,37 +1970,86 @@ export async function listCollections(
   // and by a generous completedAt window first, so this never walks a scope's
   // whole history. A collection is closed out on the trip that carried it, so
   // an archive row completed before the window opened cannot hold one inside it.
+  const archiveCap = closedPeriod ? CLOSED_PERIOD_ARCHIVE_CAP : ARCHIVE_READ_CAP;
+  // Not the whole row: `stops` (every run's full stop list, as JSON) is the
+  // bulk of it and nothing here reads it.
+  const archiveSelect = {
+    id: true,
+    tripSheetId: true,
+    driverId: true,
+    driverName: true,
+    uploadedAt: true,
+    sourceFilename: true,
+    completedAt: true,
+    collections: true,
+  } as const;
   const archives = await db.completedTripSheet.findMany({
     where: {
       totalCollections: { gt: 0 },
       ...(driverId && { driverId }),
       ...(tripSheetId && { tripSheetId }),
-      ...(since && { completedAt: { gte: since } }),
+      ...((since || closedPeriod) && {
+        completedAt: {
+          ...(since && { gte: since }),
+          ...(closedPeriod && { lt: new Date(until!.getTime() + settle! * 86_400_000) }),
+        },
+      }),
     },
-    orderBy: { completedAt: "desc" },
-    take: ARCHIVE_READ_CAP,
-    // Not the whole row: `stops` (every run's full stop list, as JSON) is the
-    // bulk of it and nothing here reads it.
-    select: {
-      id: true,
-      tripSheetId: true,
-      driverId: true,
-      driverName: true,
-      uploadedAt: true,
-      sourceFilename: true,
-      collections: true,
-    },
+    orderBy: { completedAt: closedPeriod ? "asc" : "desc" },
+    take: archiveCap,
+    select: archiveSelect,
   });
 
-  if (query.report && archives.length >= ARCHIVE_READ_CAP) query.report.capped = true;
+  if (query.report && archives.length >= archiveCap) {
+    query.report.capped = true;
+    if (closedPeriod) query.report.archiveReadThrough = archives[archives.length - 1].completedAt;
+  }
+
+  // A trip closed after that read (left open for months, or past its cap): the
+  // collection's own row, detached at completion, says which trip carried it.
+  // Without this a month's total would drop once such a trip was closed.
+  if (closedPeriod) {
+    const detached = await db.collection.findMany({
+      where: {
+        tripSheetId: null,
+        completedTripSheetId: { not: null },
+        collectedAt: { ...(since && { gte: since }), lt: until },
+        ...(type && { type }),
+        ...(status && { status }),
+      },
+      distinct: ["completedTripSheetId"],
+      select: { completedTripSheetId: true },
+    });
+    const seen = new Set(archives.map((a) => a.id));
+    const late = detached.flatMap((c) => (c.completedTripSheetId && !seen.has(c.completedTripSheetId) ? [c.completedTripSheetId] : []));
+    if (late.length) {
+      archives.push(
+        ...(await db.completedTripSheet.findMany({
+          where: { id: { in: late }, ...(driverId && { driverId }), ...(tripSheetId && { tripSheetId }) },
+          select: archiveSelect,
+        }))
+      );
+    }
+  }
+
+  // What the list keeps, decided once: the lookups below are for kept
+  // entries only. A closed month reads every trip completed up to two months
+  // after it, and most of their collections fall outside the window.
+  const keeps = (c: ArchivedCollection): boolean => {
+    if (type && c.type !== type) return false;
+    if (status && c.status !== status) return false;
+    const collectedAt = c.collectedAt ? new Date(c.collectedAt) : null;
+    if (onlyCompleted && !collectedAt) return false;
+    return inRange(collectedAt);
+  };
+  const frozenOf = (a: (typeof archives)[number]): ArchivedCollection[] =>
+    (Array.isArray(a.collections) ? (a.collections as unknown as ArchivedCollection[]) : []).filter(keeps);
 
   // The rows outlive their trips (detached at completion), so an archived
   // entry's invoice is one lookup away through its collectionId.
   const frozenFacts = await liveCollectionFacts(
     tenantId,
-    archives.flatMap((a) =>
-      (Array.isArray(a.collections) ? (a.collections as unknown as ArchivedCollection[]) : []).map((c) => c.collectionId)
-    )
+    archives.flatMap((a) => frozenOf(a).map((c) => c.collectionId))
   );
 
   // The snapshot froze totals, not lines; the lines live on with the row, and
@@ -1989,17 +2069,8 @@ export async function listCollections(
   }
 
   for (const archive of archives) {
-    const frozen = Array.isArray(archive.collections)
-      ? (archive.collections as unknown as ArchivedCollection[])
-      : [];
-
-    for (const c of frozen) {
-      if (type && c.type !== type) continue;
-      if (status && c.status !== status) continue;
-
+    for (const c of frozenOf(archive)) {
       const collectedAt = c.collectedAt ? new Date(c.collectedAt) : null;
-      if (onlyCompleted && !collectedAt) continue;
-      if (!inRange(collectedAt)) continue;
 
       records.push({
         id: null,

@@ -81,6 +81,13 @@ describe("page routing by role", () => {
     expect(await landing("/usage", "driver")).toBe("/run");
   });
 
+  it("opens the month-end report to the company admin and the super admin only", async () => {
+    expect(await landing("/reports", "company_admin")).toBeNull();
+    expect(await landing("/reports", "super_admin")).toBeNull();
+    expect(await landing("/reports", "admin")).toBe("/dashboard");
+    expect(await landing("/reports", "driver")).toBe("/run");
+  });
+
   it("lets each role through to its own pages", async () => {
     expect(await landing("/dashboard", "admin")).toBeNull();
     expect(await landing("/dashboard", "super_admin")).toBeNull();

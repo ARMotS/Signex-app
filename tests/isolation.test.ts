@@ -9544,6 +9544,345 @@ suite("cross-ADMIN isolation", () => {
       expect(body.branches.find((b: { tenantId: string }) => b.tenantId === r.tenantId).companyName).toBe("Company N");
     });
 
+    // ── The month-end report: the same branch list, read one branch at a time.
+    describe("month-end report", () => {
+      const report = async (query: string, session: ReturnType<typeof adminSession>) => {
+        const mod = await import("@/app/api/reports/month-end/route");
+        useSession(session);
+        return mod.GET(req(`/api/reports/month-end?${query}`));
+      };
+      const json = async (query: string, session: ReturnType<typeof adminSession>) => {
+        const res = await report(query, session);
+        return { status: res.status, body: await res.json() };
+      };
+      const ids = (body: { branches: { tenantId: string }[] }) => body.branches.map((b) => b.tenantId).sort();
+
+      beforeAll(async () => {
+        // November 2026 in P, Q and R (R is not the lead's), and October in P.
+        const note = (tenantId: string, no: string, creditDate: string) =>
+          db().creditNote.create({
+            data: {
+              tenantId,
+              creditNo: no,
+              creditNoNormalized: no,
+              creditNoClaim: no,
+              creditDate: new Date(creditDate),
+              total: "115.00",
+              status: "SIGNED",
+              sourceItemId: `month-end-${no}`,
+              sourceFilename: `CR-${no}.pdf`,
+              sourceFolder: "Signed",
+            },
+          });
+        await note(p.tenantId, "881001", "2026-11-10");
+        await note(p.tenantId, "881003", "2026-10-31");
+        await note(r.tenantId, "881002", "2026-11-12");
+        await db().invoice.create({
+          data: { tenantId: q.tenantId, invoiceNo: "IV-770001", invoiceNoNormalized: "770001", pdfFilename: "IV-770001.pdf", invoiceDate: new Date("2026-11-03") },
+        });
+        await db().invoice.create({
+          data: { tenantId: r.tenantId, invoiceNo: "IV-770002", invoiceNoNormalized: "770002", pdfFilename: "IV-770002.pdf", invoiceDate: new Date("2026-11-04") },
+        });
+      });
+
+      it("is the company admin's and the super admin's alone", async () => {
+        for (const session of [adminSession(f.a), driverSession(f.a)]) {
+          expect((await report("month=2026-11", session)).status).toBe(403);
+        }
+      });
+
+      it("reads only the lead's branches, each from its own records, by the document's own date", async () => {
+        for (const viewing of [null, p.tenantId]) {
+          const { status, body } = await json("month=2026-11&tzOffset=-120", asLead(viewing));
+          expect(status).toBe(200);
+          expect(ids(body)).toEqual([p.tenantId, q.tenantId].sort());
+          const of = (id: string) => body.branches.find((b: { tenantId: string }) => b.tenantId === id);
+          // P's October note is not in November; Q's invoice is.
+          expect(of(p.tenantId).credits).toMatchObject({ total: 1, signed: 1, value: 115 });
+          expect(of(q.tenantId).invoices).toMatchObject({ total: 1, signed: null });
+          expect(of(q.tenantId).credits.total).toBe(0);
+          const raw = JSON.stringify(body);
+          for (const hidden of [r.tenantId, f.b.tenantId, "Branch R2"]) expect(raw, hidden).not.toContain(hidden);
+        }
+      });
+
+      it("a branch outside the caller's list is 404, never read", async () => {
+        for (const other of [r.tenantId, f.b.tenantId, f.superAdmin.tenantId, homeN, "no-such-branch"]) {
+          expect((await report(`month=2026-11&branches=${p.tenantId},${other}`, asLead())).status, other).toBe(404);
+        }
+        const onlyP = await json(`month=2026-11&branches=${p.tenantId}`, asLead());
+        expect(ids(onlyP.body)).toEqual([p.tenantId]);
+        // Only P was read, but the choices are still every branch of the lead's, and only those.
+        expect(onlyP.body.available.map((b: { tenantId: string }) => b.tenantId).sort()).toEqual([p.tenantId, q.tenantId].sort());
+        expect((await report("month=2026-13", asLead())).status).toBe(400);
+      });
+
+      it("the workbook holds the lead's branches only, and is audited in each branch's own log", async () => {
+        const XLSX = await import("xlsx");
+        const res = await report("month=2026-11&format=xlsx&tzOffset=-120", asLead());
+        expect(res.status).toBe(200);
+        const book = XLSX.read(new Uint8Array(await res.arrayBuffer()), { type: "array" });
+        expect(book.SheetNames).toEqual(["Summary", "Invoices", "Collections", "Courier", "Credit notes"]);
+        const rows = (name: string) => XLSX.utils.sheet_to_json<Record<string, unknown>>(book.Sheets[name]);
+        expect(rows("Credit notes").map((r) => [r["Branch"], String(r["Credit No"])])).toEqual([["Branch P2", "881001"]]);
+        expect(rows("Invoices").map((r) => [r["Branch"], r["Invoice No"]])).toEqual([["Branch Q2", "IV-770001"]]);
+        const all = JSON.stringify(book.SheetNames.map((n) => XLSX.utils.sheet_to_json(book.Sheets[n], { header: 1 })));
+        for (const hidden of ["881002", "IV-770002", "Branch R2"]) expect(all, hidden).not.toContain(hidden);
+
+        // One entry in each reported branch's own log (who acted comes from the
+        // request's cookie, which these mocked sessions do not carry): row
+        // counts only, never an amount.
+        const exports = await db().auditLog.findMany({ where: { entity: "month_end_report" }, select: { tenantId: true, metadata: true } });
+        expect(exports.map((e) => e.tenantId).sort()).toEqual([p.tenantId, q.tenantId].sort());
+        const ofP = exports.find((e) => e.tenantId === p.tenantId)!.metadata as { rows: Record<string, number> };
+        expect(ofP.rows).toEqual({ invoices: 0, collections: 0, courier: 0, credits: 1 });
+        expect(JSON.stringify(exports)).not.toContain("115");
+      });
+
+      it("an earlier month keeps its archived collections however many trips closed since", async () => {
+        // Q: an October collection on a trip closed 2 November, then 501 trips
+        // closed in December. Read newest-first with its cap of 500, the
+        // December trips used the read up before October's was reached.
+        const archived = (completedAt: Date, collections: object[]) => ({
+          tenantId: q.tenantId,
+          tripSheetId: `month-end-${completedAt.getTime()}-${collections.length}`,
+          driverId: "month-end-driver",
+          driverName: "Month End Driver",
+          sourceFilename: "month-end.xls",
+          uploadedAt: completedAt,
+          uploadedBy: q.adminId,
+          completedAt,
+          totalStops: 1,
+          signedStops: 1,
+          totalCollections: Math.max(1, collections.length),
+          stops: [],
+          collections: collections as Prisma.InputJsonValue,
+        });
+        const october = {
+          collectionNo: "CR-OCT-1",
+          type: "CREDIT_RETURN",
+          upliftSubtype: null,
+          originalInvoiceNo: null,
+          status: "COLLECTED",
+          exceptionReason: null,
+          notes: null,
+          expectedQty: 2,
+          collectedQty: 2,
+          customerName: "October Customer",
+          stopNumber: 1,
+          signedByName: "Sipho",
+          collectedAt: "2026-10-30T09:00:00.000Z",
+          sourceFilePath: null,
+          signedFileId: null,
+          signedFilePath: null,
+        };
+        await db().completedTripSheet.create({ data: archived(new Date("2026-11-02T08:00:00Z"), [october]) });
+        await db().completedTripSheet.createMany({
+          data: Array.from({ length: 501 }, (_, i) => archived(new Date(Date.UTC(2026, 11, 1, 6, 0, i)), [])),
+        });
+        try {
+          const { body } = await json(`month=2026-10&tzOffset=-120&branches=${q.tenantId}`, asLead());
+          expect(body.branches[0].collections).toMatchObject({ total: 1, collected: 1, creditReturns: 1 });
+          expect(body.branches[0].notes.join(" ")).not.toContain("Collections");
+          // Its month only: November's report does not hold it.
+          const nov = await json(`month=2026-11&tzOffset=-120&branches=${q.tenantId}`, asLead());
+          expect(nov.body.branches[0].collections.total).toBe(0);
+        } finally {
+          await db().completedTripSheet.deleteMany({ where: { tenantId: q.tenantId, driverId: "month-end-driver" } });
+        }
+      });
+
+      it("a collection whose trip was closed months later stays in the month it was collected", async () => {
+        // Collected in September, the trip closed on 10 December: past the 62
+        // days of closed trips read, so only the collection's own row names it.
+        const collectedAt = new Date("2026-09-20T09:00:00Z");
+        const closedAt = new Date("2026-12-10T08:00:00Z");
+        const row = await db().collection.create({
+          data: {
+            tenantId: q.tenantId,
+            collectionNo: "CR-SEP-1",
+            type: "CREDIT_RETURN",
+            status: "COLLECTED",
+            customerName: "September Customer",
+            collectedAt,
+          },
+        });
+        const trip = await db().completedTripSheet.create({
+          data: {
+            tenantId: q.tenantId,
+            tripSheetId: "month-end-late",
+            driverId: "month-end-driver",
+            driverName: "Month End Driver",
+            sourceFilename: "month-end-late.xls",
+            uploadedAt: collectedAt,
+            uploadedBy: q.adminId,
+            completedAt: closedAt,
+            totalStops: 1,
+            signedStops: 1,
+            totalCollections: 1,
+            stops: [],
+            collections: [
+              {
+                collectionId: row.id,
+                collectionNo: "CR-SEP-1",
+                type: "CREDIT_RETURN",
+                status: "COLLECTED",
+                customerName: "September Customer",
+                stopNumber: 1,
+                collectedAt: collectedAt.toISOString(),
+              },
+            ] as Prisma.InputJsonValue,
+          },
+        });
+        await db().collection.update({ where: { id: row.id }, data: { completedTripSheetId: trip.id } });
+        try {
+          const of = async (month: string, branch: string) =>
+            (await json(`month=${month}&tz=Africa/Johannesburg&branches=${branch}`, asLead())).body.branches[0].collections.total;
+          expect(await of("2026-09", q.tenantId)).toBe(1);
+          // In no other month, and in no other branch.
+          expect(await of("2026-12", q.tenantId)).toBe(0);
+          expect(await of("2026-09", p.tenantId)).toBe(0);
+        } finally {
+          await db().collection.delete({ where: { id: row.id } });
+          await db().completedTripSheet.delete({ where: { id: trip.id } });
+        }
+      });
+
+      it("an original gone from the folder is not known, and a blocked courier sheet is no courier", async () => {
+        // P with a ready index: 880001's original is there with a signed copy;
+        // 880002's original left the folder in OneDrive itself (the row still
+        // names its PDF); 880003 is delivered in-house, and a courier sheet
+        // naming it was blocked for exactly that.
+        const { encryptToken } = await import("@/lib/crypto");
+        const account = await db().cloudAccount.create({
+          data: {
+            tenantId: p.tenantId,
+            provider: "onedrive",
+            accessToken: encryptToken("access-month-end"),
+            refreshToken: encryptToken("refresh-month-end"),
+            tokenExpiry: new Date(Date.now() + 3_600_000),
+            invoiceFolderItemId: "me-invoices",
+            invoiceIndexFolderId: "me-invoices",
+            invoiceSignedFolderId: "me-signed",
+            invoiceIndexReadyAt: new Date(),
+          },
+        });
+        const file = (parentId: string, filename: string) => ({
+          tenantId: p.tenantId,
+          itemId: `${parentId}-${filename}`,
+          parentId,
+          filename,
+          nameKey: filename.toLowerCase(),
+          modifiedAt: new Date(),
+        });
+        await db().invoiceFolderFile.createMany({
+          data: [
+            file("me-invoices", "IV-880001.pdf"),
+            file("me-signed", "IV-880001.pdf"),
+            file("me-invoices", "IV-880003.pdf"),
+            file("me-invoices", "IV-880004.pdf"),
+            file("me-signed", "IV-880004.pdf"),
+          ],
+        });
+        const invoice = (no: string) => ({
+          tenantId: p.tenantId,
+          invoiceNo: `IV-${no}`,
+          invoiceNoNormalized: no,
+          pdfFilename: `IV-${no}.pdf`,
+          invoiceDate: new Date("2026-11-20"),
+        });
+        await db().invoice.createMany({
+          data: [
+            invoice("880001"),
+            invoice("880002"),
+            invoice("880003"),
+            invoice("880004"),
+            // Deleted in Signex and never dated: in no month, but counted in the note.
+            { ...invoice("880005"), pdfFilename: null, invoiceDate: null },
+          ],
+        });
+        const sheet = (no: string, status: "NEEDS_ATTENTION" | "AWAITING_COLLECTION", invoiceNo: string) =>
+          db().courierTripSheet.create({
+            data: {
+              tenantId: p.tenantId,
+              courierSheetNo: no,
+              sheetDate: new Date("2026-11-21"),
+              customerName: "Month End Customer",
+              sourceFileName: `cts-${no}-p5.xlsx`,
+              importedById: p.adminId,
+              status,
+              waybills: [`W${no}`],
+              invoices: { create: [{ lineNo: 1, invoiceNo: `IV-${invoiceNo}`, invoiceNoNormalized: invoiceNo, waybillNo: `W${no}` }] },
+            },
+          });
+        // 880003's sheet was blocked; 880004's still waits, but a driver signed it
+        // in-house since and nobody has opened the Courier page to re-check it.
+        const blocked = await sheet("780001", "NEEDS_ATTENTION", "880003");
+        const waiting = await sheet("780002", "AWAITING_COLLECTION", "880004");
+        const note = (no: string, invoiceNo: string, status: "RECEIVED" | "SIGNED") =>
+          db().creditNote.create({
+            data: {
+              tenantId: p.tenantId,
+              creditNo: no,
+              creditNoNormalized: no,
+              creditNoClaim: no,
+              invoiceNoNormalized: invoiceNo,
+              creditDate: new Date("2026-12-02"),
+              total: "10.00",
+              status,
+              sourceItemId: `month-end-chain-${no}`,
+              sourceFilename: `CR-${no}.pdf`,
+              sourceFolder: "Originals",
+            },
+          });
+        // 880001's note is not signed yet: not a credit. 880004's is.
+        const notes = [await note("882001", "880001", "RECEIVED"), await note("882004", "880004", "SIGNED")];
+        try {
+          const { body } = await json(`month=2026-11&branches=${p.tenantId}`, asLead());
+          const [mine] = body.branches;
+          expect(mine.invoices).toMatchObject({ total: 4, signed: 2, byCourier: 0, credited: 1, undated: 1 });
+          expect(mine.notes.join(" ")).toMatch(/1 invoice's original is no longer in the invoice folder/);
+
+          const XLSX = await import("xlsx");
+          const res = await report(`month=2026-11&branches=${p.tenantId}&format=xlsx`, asLead());
+          const book = XLSX.read(new Uint8Array(await res.arrayBuffer()), { type: "array" });
+          const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(book.Sheets["Invoices"]);
+          const of = (no: string) => rows.find((r) => r["Invoice No"] === `IV-${no}`)!;
+          expect(of("880001")["Signed"]).toBe("Yes");
+          expect(of("880002")["Signed"]).toBe("Unknown");
+          expect(of("880002")["Status"] ?? "").toBe("");
+          expect(of("880003")["Signed"]).toBe("No");
+          // Not on a courier sheet is not "in-house": only a signed copy says it was delivered.
+          expect(of("880003")["Delivery"]).toBe("Not delivered");
+          expect(of("880001")["Delivery"]).toBe("In-house");
+          expect(of("880002")["Delivery"] ?? "").toBe("");
+          expect(of("880003")["Courier sheet"] ?? "").toBe("");
+          // Signed beside a sheet still waiting: it went in-house.
+          expect([of("880004")["Delivery"], of("880004")["Courier sheet"] ?? ""]).toEqual(["In-house", ""]);
+          expect(of("880001")["Credit notes"]).toBe("882001 (not signed)");
+          expect(of("880004")["Credit notes"]).toBe("882004");
+        } finally {
+          await db().creditNote.deleteMany({ where: { id: { in: notes.map((n) => n.id) } } });
+          await db().courierTripSheet.deleteMany({ where: { id: { in: [blocked.id, waiting.id] } } });
+          await db().invoice.deleteMany({
+            where: { tenantId: p.tenantId, invoiceNoNormalized: { in: ["880001", "880002", "880003", "880004", "880005"] } },
+          });
+          await db().invoiceFolderFile.deleteMany({ where: { tenantId: p.tenantId } });
+          await db().cloudAccount.delete({ where: { id: account.id } });
+        }
+      });
+
+      it("the super admin reports on every branch", async () => {
+        const { status, body } = await json("month=2026-11", superAdminSession(f));
+        expect(status).toBe(200);
+        const all = ids(body);
+        for (const t of [p.tenantId, q.tenantId, r.tenantId, f.a.tenantId, f.b.tenantId]) expect(all).toContain(t);
+        expect(all).not.toContain(homeN);
+        expect(all).not.toContain(f.superAdmin.tenantId);
+        expect(body.branches.find((b: { tenantId: string }) => b.tenantId === r.tenantId).credits.total).toBe(1);
+      });
+    });
+
     it("a removed allocation takes the branch off every view at once", async () => {
       await db().companyAdminAllocation.deleteMany({ where: { companyAdminId: lead.id, adminId: q.adminId } });
       try {
@@ -9552,6 +9891,9 @@ suite("cross-ADMIN isolation", () => {
         expect((await get(`/api/company/activity?branch=${q.tenantId}`, asLead())).status).toBe(404);
         expect(JSON.stringify((await get("/api/company/activity", asLead())).body)).not.toContain("Q upload");
         expect((await get("/api/usage", asLead())).body.branches.map((b: { tenantId: string }) => b.tenantId)).toEqual([p.tenantId]);
+        const { GET: monthEnd } = await import("@/app/api/reports/month-end/route");
+        useSession(asLead());
+        expect((await monthEnd(req(`/api/reports/month-end?month=2026-11&branches=${q.tenantId}`))).status).toBe(404);
       } finally {
         await db().companyAdminAllocation.create({
           data: { companyId: companyN, companyAdminId: lead.id, adminId: q.adminId, branchTenantId: q.tenantId },
@@ -9565,6 +9907,9 @@ suite("cross-ADMIN isolation", () => {
         expect((await get("/api/company/overview", asLead())).body.branches).toEqual([]);
         expect((await get("/api/company/activity", asLead())).body).toMatchObject({ entries: [], total: 0 });
         expect((await get("/api/usage", asLead())).body.branches).toEqual([]);
+        const { GET: monthEnd } = await import("@/app/api/reports/month-end/route");
+        useSession(asLead());
+        expect((await (await monthEnd(req("/api/reports/month-end?month=2026-11"))).json()).branches).toEqual([]);
       } finally {
         await db().company.update({ where: { id: companyN }, data: { isActive: true } });
       }

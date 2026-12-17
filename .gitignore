@@ -72,3 +72,9 @@ signex-trips.json
 
 # originals saved by db:fix-printed-times (client documents)
 /printed-time-backup/
+
+# client documents dropped in the project root for testing: never committed
+# (fixtures are anonymised copies under tests/fixtures/)
+/*.[pP][dD][fF]
+/*.[xX][lL][sS]
+/*.[xX][lL][sS][xX]

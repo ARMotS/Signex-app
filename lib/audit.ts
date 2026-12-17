@@ -85,16 +85,23 @@ async function requestContext(): Promise<{
  * Log an audit event. Fire-and-forget — never throws.
  */
 export async function logAudit(entry: AuditEntry): Promise<void> {
+  await logAudits([entry]);
+}
+
+/**
+ * Several entries from one request, in ONE insert: who and where are read
+ * once. For an act that touches many scopes at once (the month-end export
+ * writes one entry per branch), so the entries do not each take a database
+ * connection at the end of a long request. Never throws, as logAudit.
+ */
+export async function logAudits(entries: AuditEntry[]): Promise<void> {
+  if (!entries.length) return;
   try {
     const ctx = await requestContext();
-    const actor = entry.actor !== undefined ? entry.actor : ctx.actor;
-    const fromSession = entry.actor === undefined && actor !== null;
-
-    // SCOPE-EXEMPT: AuditLog.tenantId is nullable so pre-session events (failed
-    // logins) can be recorded. The value is taken from the caller's resolved
-    // scope, never from a request, and is written explicitly here.
-    await UNSAFE_unscopedPrisma.auditLog.create({
-      data: {
+    const rows = entries.map((entry) => {
+      const actor = entry.actor !== undefined ? entry.actor : ctx.actor;
+      const fromSession = entry.actor === undefined && actor !== null;
+      return {
         action: entry.action,
         entity: entry.entity,
         entityId: entry.entityId,
@@ -107,8 +114,13 @@ export async function logAudit(entry: AuditEntry): Promise<void> {
         userAgent: ctx.userAgent,
         deviceId: entry.deviceId !== undefined ? entry.deviceId : ctx.deviceId,
         ...(entry.metadata && { metadata: entry.metadata as Prisma.InputJsonValue }),
-      },
+      };
     });
+    // SCOPE-EXEMPT: AuditLog.tenantId is nullable so pre-session events (failed
+    // logins) can be recorded. The value is taken from the caller's resolved
+    // scope, never from a request, and is written explicitly here.
+    if (rows.length === 1) await UNSAFE_unscopedPrisma.auditLog.create({ data: rows[0] });
+    else await UNSAFE_unscopedPrisma.auditLog.createMany({ data: rows });
   } catch (err) {
     // Never throw from audit logging — it's supplementary
     console.error("[Audit] Failed to log:", err);

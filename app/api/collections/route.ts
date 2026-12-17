@@ -7,6 +7,7 @@ import { withAuth } from "@/lib/api-handler";
 import { logAudit } from "@/lib/audit";
 import { readInvoiceNoPattern } from "@/lib/config";
 import { collectionLifecycle, collectionReasonText } from "@/lib/collection-confirm";
+import { COLLECTION_EXPORT_HEADERS, collectionExportRow } from "@/lib/collection-export";
 import { normalizeInvoiceNo, type InvoiceNoPattern } from "@/lib/invoice-number";
 import { applyFilter, dateWindowOf, facetsOf, pageOf, parseFilterState, parsePageSize, toCsv, type FilterAccessors } from "@/lib/record-filter";
 
@@ -65,33 +66,9 @@ const accessors = (pattern: InvoiceNoPattern): FilterAccessors<CollectionRecord>
   number: (r) => r.collectionNo,
 });
 
-const CSV_HEADERS = [
-  "Collection No", "Type", "Subtype", "Original Invoice", "Customer", "Status", "Expected", "Collected",
-  "Not as listed", "Reason", "Driver", "Trip date", "Trip sheet", "Signed By", "Collected At",
-  "Signed Document", "Receipt Email",
-];
-
-function csvRow(r: CollectionRecord) {
-  return [
-    r.collectionNo,
-    r.type === "CREDIT_RETURN" ? "Credit Return" : "Uplift",
-    r.upliftSubtype ?? "",
-    r.originalInvoiceNo ?? "",
-    r.customerName,
-    r.status,
-    r.itemsListed ?? r.expectedQty ?? "",
-    r.itemsCollected ?? r.collectedQty ?? "",
-    r.hasVariance ? "Yes" : "",
-    collectionReasonText(r),
-    r.driverName ?? "",
-    r.tripDate ?? "",
-    r.tripName ?? "",
-    r.signedByName ?? "",
-    r.collectedAt?.toISOString() ?? "",
-    r.signedFilePath ?? "",
-    r.emailStatus ?? "",
-  ];
-}
+// Shared with the month-end report (lib/collection-export.ts).
+const CSV_HEADERS = COLLECTION_EXPORT_HEADERS;
+const csvRow = (r: CollectionRecord) => collectionExportRow(r);
 
 /** A date-only query param, read as the start of that UTC day. */
 function parseDate(raw: string | null): Date | undefined {
